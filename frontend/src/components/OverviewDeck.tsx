@@ -6,6 +6,7 @@ import {
   ArrowRightFromLine,
   ArrowUpRight,
   BookMarked,
+  CheckCircle2,
   Clock,
   Copy,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   Layers,
   Loader2,
   MessageSquare,
+  Pin,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -39,6 +41,7 @@ import type {
   AnchorHit,
   ArchiveGuideCategory,
   ArchiveGuideRecord,
+  FileRecord,
   GraphResponse,
   OverviewResponse,
   ProjectActionType,
@@ -59,8 +62,11 @@ import {
   copyToClipboard,
   describeResurfaceReason,
   formatBytes,
+  formatDateTime,
+  formatDateWithRelative,
   formatNumber,
   formatRelativeTime,
+  isIsoRecentDays,
   resolveFileThumbUrl,
 } from "../lib/format";
 import { AtlasMarkdown } from "./AtlasMarkdown";
@@ -113,6 +119,62 @@ interface OverviewDeckProps {
   onProjectAction: (projectId: string, action: ProjectActionType, snoozeDays?: number) => Promise<void>;
   onJumpSession: (sessionId: string, coordinate?: number | null, anchorId?: string | null) => void;
   onSwitchView: (tab: ViewTab) => void;
+}
+
+type ProjectSummaryEnriched = ProjectSummary & {
+  recent_count_7d?: number | null;
+  hero_mtime_iso?: string | null;
+  hero_updated_at?: string | null;
+  hero_date_ymd?: string | null;
+  hero_days_ago?: number | null;
+  hero_is_verified?: boolean | null;
+  hero_is_pinned?: boolean | null;
+  hero_entry_title?: string | null;
+  representative_title?: string | null;
+  representative_mtime_iso?: string | null;
+};
+
+function cleanRepresentativeOutcomeLabel(
+  rawLabel: string | null | undefined,
+  fallbackName: string | null | undefined,
+  projectName: string
+): string {
+  const pick = (rawLabel ?? "").trim() || (fallbackName ?? "").trim();
+  if (!pick) return "";
+
+  let text = pick
+    .replace(/^file:\/\/\/?/i, "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  // Strip Windows drive paths, UNC paths, or noisy multi-segment raw file paths
+  const looksLikeRawPath =
+    /^[A-Za-z]:[\\/]/.test(text) ||
+    text.startsWith("\\\\") ||
+    /^[^\s/\\]+(?:[\\/][^\s/\\]+){2,}$/.test(text) ||
+    /^[^\s/\\]+[\\/][^\s/\\]+\.[A-Za-z0-9]{1,6}$/.test(text);
+
+  if (looksLikeRawPath) {
+    const segs = text.replace(/\\/g, "/").split("/").filter(Boolean);
+    text = segs[segs.length - 1] ?? text;
+  } else {
+    // Also strip embedded raw Windows drive or deep relative path tokens inside prose
+    text = text
+      .replace(/[A-Za-z]:[\\/][^\s,，;；)）]+/g, (m) => {
+        const segs = m.replace(/\\/g, "/").split("/").filter(Boolean);
+        return segs[segs.length - 1] ?? "";
+      })
+      .replace(/(?:^|\s)[^\s/\\]+(?:[\\/][^\s/\\]+){2,}/g, (m) => {
+        const leadSpace = /^\s/.test(m) ? " " : "";
+        const segs = m.trim().replace(/\\/g, "/").split("/").filter(Boolean);
+        return `${leadSpace}${segs[segs.length - 1] ?? ""}`;
+      })
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+
+  return cleanPreviewText(text, projectName) || text;
 }
 
 function formatAnchorCoordLabel(anchor: AnchorHit): { label: string; value: number | null } {
@@ -345,11 +407,19 @@ export function OverviewDeck({
     return map;
   }, [allProjects]);
 
+  const canonicalFileById = useMemo(() => {
+    const map = new Map<string, FileRecord>();
+    for (const f of overview?.recent_canonical_files ?? []) {
+      if (f.id) map.set(f.id, f);
+    }
+    return map;
+  }, [overview?.recent_canonical_files]);
+
   const overviewHeroMap = useMemo(() => {
-    const map = new Map<string, ProjectSummary>();
-    for (const p of overview?.active_radar ?? []) map.set(p.id, p);
+    const map = new Map<string, ProjectSummaryEnriched>();
+    for (const p of overview?.active_radar ?? []) map.set(p.id, p as ProjectSummaryEnriched);
     for (const p of overview?.resurface_orbit ?? []) {
-      if (!map.has(p.id)) map.set(p.id, p);
+      if (!map.has(p.id)) map.set(p.id, p as ProjectSummaryEnriched);
     }
     return map;
   }, [overview]);
@@ -359,13 +429,25 @@ export function OverviewDeck({
       ? allProjects
           .filter((p) => !p.parent_id && !optimisticShelved[p.id])
           .map((p) => {
+            const ep = p as ProjectSummaryEnriched;
             const ov = overviewHeroMap.get(p.id);
-            if (!ov) return p;
+            if (!ov) return ep;
             return {
-              ...p,
-              hero_visual_url: p.hero_visual_url || ov.hero_visual_url,
-              hero_visual_label: p.hero_visual_label || ov.hero_visual_label,
-              hero_file_id: p.hero_file_id || ov.hero_file_id,
+              ...ep,
+              hero_visual_url: ep.hero_visual_url || ov.hero_visual_url,
+              hero_visual_label: ep.hero_visual_label || ov.hero_visual_label,
+              hero_file_id: ep.hero_file_id || ov.hero_file_id,
+              hero_mtime_iso: ep.hero_mtime_iso || ov.hero_mtime_iso,
+              hero_updated_at: ep.hero_updated_at || ov.hero_updated_at,
+              hero_date_ymd: ep.hero_date_ymd || ov.hero_date_ymd,
+              hero_days_ago: ep.hero_days_ago ?? ov.hero_days_ago,
+              hero_is_verified: ep.hero_is_verified ?? ov.hero_is_verified,
+              hero_is_pinned: ep.hero_is_pinned ?? ov.hero_is_pinned,
+              hero_entry_title: ep.hero_entry_title || ov.hero_entry_title,
+              representative_title: ep.representative_title || ov.representative_title,
+              representative_mtime_iso:
+                ep.representative_mtime_iso || ov.representative_mtime_iso,
+              recent_count_7d: ep.recent_count_7d ?? ov.recent_count_7d,
             };
           })
       : (() => {
@@ -759,7 +841,11 @@ export function OverviewDeck({
                         ? "muted"
                         : "accent";
 
+                const extProj = proj as ProjectSummaryEnriched;
                 const heroFileId = proj.hero_file_id || proj.canonical_file_ids?.[0] || null;
+                const matchedHeroFile = heroFileId
+                  ? canonicalFileById.get(heroFileId) ?? null
+                  : null;
                 const heroThumbUrl =
                   resolveFileThumbUrl({
                     thumbUrl: proj.hero_visual_url,
@@ -774,6 +860,51 @@ export function OverviewDeck({
                     : null);
                 // Cap persistent colored pills strictly at <= 1 (Treisman/Wolfe Single-Channel Law!)
                 const isFormallyCompleted = proj.status === "completed";
+
+                const activityDateLabel =
+                  formatDateWithRelative(proj.last_activity_at, {
+                    alwaysIncludeYear: true,
+                  }) || formatRelativeTime(proj.last_activity_at);
+                const recentCount7d = Math.max(
+                  0,
+                  Number(extProj.recent_count_7d ?? proj.velocity_7d ?? 0) || 0
+                );
+                const isRecent7d =
+                  recentCount7d > 0 || isIsoRecentDays(proj.last_activity_at, 7);
+
+                const representativeLabel = cleanRepresentativeOutcomeLabel(
+                  extProj.hero_entry_title ||
+                    extProj.representative_title ||
+                    proj.hero_visual_label,
+                  matchedHeroFile?.human_summary || matchedHeroFile?.name,
+                  proj.name
+                );
+                const heroMtimeIso =
+                  extProj.hero_mtime_iso ||
+                  extProj.representative_mtime_iso ||
+                  extProj.hero_updated_at ||
+                  matchedHeroFile?.mtime_iso ||
+                  null;
+                const heroDateLabel = formatDateWithRelative(heroMtimeIso, {
+                  alwaysIncludeYear: true,
+                  dateYmd: extProj.hero_date_ymd,
+                  daysAgo: extProj.hero_days_ago,
+                });
+                const isHeroRecent7d = isIsoRecentDays(
+                  heroMtimeIso,
+                  7,
+                  undefined,
+                  extProj.hero_days_ago ?? undefined
+                );
+                const isHeroPinned = Boolean(extProj.hero_is_pinned);
+                const isHeroVerified = Boolean(
+                  extProj.hero_is_verified ||
+                    matchedHeroFile?.verification_tier === "human_verified" ||
+                    matchedHeroFile?.review_state === "verified" ||
+                    matchedHeroFile?.review_state === "approved" ||
+                    matchedHeroFile?.adoption_state === "submitted" ||
+                    matchedHeroFile?.adoption_state === "adopted"
+                );
 
                 return (
                   <motion.div
@@ -851,7 +982,8 @@ export function OverviewDeck({
                                 triggerUniversalPeek(
                                   {
                                     fileId: heroFileId,
-                                    name: proj.hero_visual_label || proj.name,
+                                    name: representativeLabel || proj.name,
+                                    mtimeIso: heroMtimeIso,
                                     projectId: proj.id,
                                     projectName: proj.short_label || proj.name,
                                     humanSummary:
@@ -863,7 +995,7 @@ export function OverviewDeck({
                                 );
                               }}
                               onMouseLeave={() => scheduleDismissUniversalPeek()}
-                              className="h-[144px] w-full rounded-[9px] bg-[var(--atlas-surface-subtle)]/75 dark:bg-[var(--atlas-surface-elevated)]/65 border border-[var(--atlas-border)] flex items-center justify-center p-1.5 overflow-hidden"
+                              className="h-[144px] w-full rounded-[9px] bg-[var(--atlas-surface-subtle)]/75 [.dark_&]:bg-[var(--atlas-surface-elevated)]/65 border border-[var(--atlas-border)] flex items-center justify-center p-1.5 overflow-hidden"
                             >
                               {heroThumbUrl ? (
                                 <InlineFileThumb
@@ -912,7 +1044,7 @@ export function OverviewDeck({
                                   {proj.name}
                                 </h3>
                                 {isFormallyCompleted && (
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/14 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 shrink-0">
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/14 text-emerald-700 [.dark_&]:text-emerald-300 border border-emerald-500/30 shrink-0">
                                     阶段定稿
                                   </span>
                                 )}
@@ -922,6 +1054,48 @@ export function OverviewDeck({
                                 <p className="mt-1 text-xs text-[var(--atlas-ink-secondary)] line-clamp-2 leading-relaxed">
                                   {cleanPreviewText(proj.summary, proj.name)}
                                 </p>
+                              )}
+
+                              {representativeLabel && (
+                                <div className="mt-1 flex items-center gap-1 min-w-0 text-[10.5px] text-[var(--atlas-ink-muted)]">
+                                  <span className="inline-flex items-center gap-1 shrink-0 text-[var(--atlas-ink-secondary)]">
+                                    {isHeroPinned ? (
+                                      <Pin className="w-2.5 h-2.5 text-[var(--atlas-accent)] shrink-0" />
+                                    ) : isHeroVerified ? (
+                                      <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600 [.dark_&]:text-emerald-400 shrink-0" />
+                                    ) : null}
+                                    <span>
+                                      {isHeroPinned
+                                        ? "置顶成果"
+                                        : isHeroVerified
+                                          ? "核定成果"
+                                          : "代表成果"}
+                                      ：
+                                    </span>
+                                  </span>
+                                  <span
+                                    className="truncate text-[var(--atlas-ink-secondary)]"
+                                    title={representativeLabel}
+                                  >
+                                    {representativeLabel}
+                                  </span>
+                                  {heroDateLabel && (
+                                    <span
+                                      title={
+                                        heroMtimeIso
+                                          ? `成果更新时间：${formatDateTime(heroMtimeIso)}`
+                                          : undefined
+                                      }
+                                      className={`shrink-0 font-mono text-[10px] tabular-nums whitespace-nowrap ${
+                                        isHeroRecent7d
+                                          ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                                          : "text-[var(--atlas-ink-muted)]"
+                                      }`}
+                                    >
+                                      · {heroDateLabel}
+                                    </span>
+                                  )}
+                                </div>
                               )}
 
                               {children.length > 0 ? (
@@ -985,7 +1159,7 @@ export function OverviewDeck({
                             <div className="flex items-center gap-2 min-w-0">
                               <Sparkline30d
                                 values={proj.sparkline_30d}
-                                width={52}
+                                width={44}
                                 height={14}
                                 color={
                                   proj.verify_tier >= 0.85
@@ -993,9 +1167,36 @@ export function OverviewDeck({
                                     : "var(--atlas-accent)"
                                 }
                               />
-                              <span className="inline-flex items-center gap-1 text-[10px] text-[var(--atlas-ink-muted)] truncate tabular-nums">
-                                <Clock className="w-2.5 h-2.5 shrink-0" />
-                                {formatRelativeTime(proj.last_activity_at)}
+                              <span
+                                title={
+                                  proj.last_activity_at
+                                    ? `最近更新：${formatDateTime(proj.last_activity_at)}${
+                                        recentCount7d > 0
+                                          ? ` · 近 7 天更新 ${formatNumber(recentCount7d)} 项`
+                                          : ""
+                                      }`
+                                    : undefined
+                                }
+                                className={`inline-flex items-center gap-1 font-mono text-[10px] truncate tabular-nums ${
+                                  isRecent7d
+                                    ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                                    : "text-[var(--atlas-ink-muted)]"
+                                }`}
+                              >
+                                {isRecent7d ? (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Clock className="w-2.5 h-2.5 shrink-0" />
+                                )}
+                                <span className="whitespace-nowrap">{activityDateLabel}</span>
+                                {recentCount7d > 0 && (
+                                  <span className="whitespace-nowrap opacity-90">
+                                    · +{formatNumber(recentCount7d)}
+                                  </span>
+                                )}
                               </span>
                             </div>
 
@@ -1055,7 +1256,8 @@ export function OverviewDeck({
                                 triggerUniversalPeek(
                                   {
                                     fileId: heroFileId,
-                                    name: proj.hero_visual_label || proj.name,
+                                    name: representativeLabel || proj.name,
+                                    mtimeIso: heroMtimeIso,
                                     projectId: proj.id,
                                     projectName: proj.short_label || proj.name,
                                     humanSummary:
@@ -1114,7 +1316,7 @@ export function OverviewDeck({
                                 {proj.name}
                               </h3>
                               {isFormallyCompleted && (
-                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/14 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 shrink-0">
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/14 text-emerald-700 [.dark_&]:text-emerald-300 border border-emerald-500/30 shrink-0">
                                   阶段定稿
                                 </span>
                               )}
@@ -1126,9 +1328,45 @@ export function OverviewDeck({
                               </p>
                             )}
 
-                            {proj.hero_visual_label && (
-                              <div className="mt-1 text-[11px] font-mono text-[var(--atlas-ink-muted)] truncate">
-                                代表成果：{proj.hero_visual_label}
+                            {representativeLabel && (
+                              <div className="mt-1 flex items-center gap-1.5 min-w-0 text-[11px] text-[var(--atlas-ink-muted)]">
+                                <span className="inline-flex items-center gap-1 shrink-0 text-[var(--atlas-ink-secondary)]">
+                                  {isHeroPinned ? (
+                                    <Pin className="w-2.5 h-2.5 text-[var(--atlas-accent)] shrink-0" />
+                                  ) : isHeroVerified ? (
+                                    <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600 [.dark_&]:text-emerald-400 shrink-0" />
+                                  ) : null}
+                                  <span>
+                                    {isHeroPinned
+                                      ? "置顶成果"
+                                      : isHeroVerified
+                                        ? "核定成果"
+                                        : "代表成果"}
+                                    ：
+                                  </span>
+                                </span>
+                                <span
+                                  className="truncate text-[var(--atlas-ink-secondary)]"
+                                  title={representativeLabel}
+                                >
+                                  {representativeLabel}
+                                </span>
+                                {heroDateLabel && (
+                                  <span
+                                    title={
+                                      heroMtimeIso
+                                        ? `成果更新时间：${formatDateTime(heroMtimeIso)}`
+                                        : undefined
+                                    }
+                                    className={`shrink-0 font-mono text-[10px] tabular-nums whitespace-nowrap ${
+                                      isHeroRecent7d
+                                        ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                                        : "text-[var(--atlas-ink-muted)]"
+                                    }`}
+                                  >
+                                    · {heroDateLabel}
+                                  </span>
+                                )}
                               </div>
                             )}
 
@@ -1244,7 +1482,14 @@ export function OverviewDeck({
                               />
                             </div>
 
-                            <div className="flex flex-col items-end gap-0.5" title="近 30 天科研推进轨迹">
+                            <div
+                              className="flex flex-col items-end gap-0.5"
+                              title={
+                                proj.last_activity_at
+                                  ? `近 30 天推进轨迹 · 最近更新 ${formatDateTime(proj.last_activity_at)}`
+                                  : "近 30 天推进轨迹"
+                              }
+                            >
                               <Sparkline30d
                                 values={proj.sparkline_30d}
                                 width={64}
@@ -1255,10 +1500,28 @@ export function OverviewDeck({
                                     : "var(--atlas-accent)"
                                 }
                               />
-                              <span className="inline-flex items-center gap-1 text-[10px] text-[var(--atlas-ink-muted)]">
-                                <Clock className="w-2.5 h-2.5" />
-                                {formatRelativeTime(proj.last_activity_at)}
+                              <span
+                                className={`inline-flex items-center gap-1 font-mono text-[10px] tabular-nums whitespace-nowrap ${
+                                  isRecent7d
+                                    ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                                    : "text-[var(--atlas-ink-muted)]"
+                                }`}
+                              >
+                                {isRecent7d ? (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Clock className="w-2.5 h-2.5 shrink-0" />
+                                )}
+                                <span>{activityDateLabel}</span>
                               </span>
+                              {recentCount7d > 0 && (
+                                <span className="font-mono text-[9.5px] tabular-nums text-emerald-700/90 [.dark_&]:text-emerald-300/90 whitespace-nowrap">
+                                  近 7 天 +{formatNumber(recentCount7d)} 项
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1376,7 +1639,7 @@ export function OverviewDeck({
                               </h3>
                             </div>
                             {resEv?.peer_short_label && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-dashed border-amber-500/40 shrink-0">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/12 text-amber-700 [.dark_&]:text-amber-300 border border-dashed border-amber-500/40 shrink-0">
                                 <GitBranch className="w-2.5 h-2.5" />
                                 <span>⇢ {resEv.peer_short_label}</span>
                               </span>
@@ -1423,14 +1686,45 @@ export function OverviewDeck({
 
                         {/* Balanced Bottom Bar: Left Activity/File Telemetry + Right Vector-Icon Secondary Actions */}
                         <div className="relative z-10 mt-2 pt-1.5 border-t border-[var(--atlas-border)]/60 flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-[10.5px] font-mono text-[var(--atlas-ink-muted)] tabular-nums truncate min-w-0">
-                            <Clock className="w-2.5 h-2.5 shrink-0" />
-                            <span>{formatRelativeTime(proj.last_activity_at)}</span>
-                            <span>·</span>
-                            <span>{formatNumber(proj.doc_count || 0)} 文档</span>
-                            <span>·</span>
-                            <span>{formatNumber(proj.file_count || 0)} 文件</span>
-                          </span>
+                          {(() => {
+                            const resurfDateLabel =
+                              formatDateWithRelative(proj.last_activity_at, {
+                                alwaysIncludeYear: true,
+                              }) || formatRelativeTime(proj.last_activity_at);
+                            const resurfRecent = isIsoRecentDays(proj.last_activity_at, 7);
+                            return (
+                              <span
+                                title={
+                                  proj.last_activity_at
+                                    ? `最近更新：${formatDateTime(proj.last_activity_at)}`
+                                    : undefined
+                                }
+                                className="inline-flex items-center gap-1.5 text-[10px] font-mono text-[var(--atlas-ink-muted)] tabular-nums truncate min-w-0"
+                              >
+                                <span
+                                  className={`inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                                    resurfRecent
+                                      ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                                      : ""
+                                  }`}
+                                >
+                                  {resurfRecent ? (
+                                    <span
+                                      className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <Clock className="w-2.5 h-2.5 shrink-0" />
+                                  )}
+                                  <span>{resurfDateLabel}</span>
+                                </span>
+                                <span>·</span>
+                                <span className="truncate">
+                                  {formatNumber(proj.file_count || 0)} 文件
+                                </span>
+                              </span>
+                            );
+                          })()}
 
                           <div className="flex items-center gap-1.5 shrink-0">
                             <IconActionBtn
@@ -1604,8 +1898,12 @@ export function OverviewDeck({
                       <span className="text-[10.5px] font-semibold text-[var(--atlas-verified)]">
                         {g.category_label_zh}
                       </span>
-                      <span className="font-mono text-[10px] text-[var(--atlas-ink-muted)] tabular-nums">
-                        {loadingGuideId === g.id ? "读取中..." : formatRelativeTime(g.updated_at)}
+                      <span className="font-mono text-[10px] text-[var(--atlas-ink-muted)] tabular-nums whitespace-nowrap">
+                        {loadingGuideId === g.id
+                          ? "读取中..."
+                          : formatDateWithRelative(g.updated_at, {
+                              alwaysIncludeYear: true,
+                            }) || formatRelativeTime(g.updated_at)}
                       </span>
                     </div>
                     <div className="mt-0.5 text-xs font-medium text-[var(--atlas-ink)] line-clamp-1">

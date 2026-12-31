@@ -21,6 +21,7 @@ import {
   GitBranch,
   HardDrive,
   Hexagon,
+  Layers,
   Loader2,
 } from "lucide-react";
 import {
@@ -34,15 +35,21 @@ import { atlasApi } from "../lib/api";
 import { resolveFileFormat } from "../lib/fileFormats";
 import {
   ARCHETYPE_LABELS,
+  cleanPreviewText,
   copyToClipboard,
   dispatchCopyPathToast,
+  extractNormalizedExt,
   formatBytes,
+  formatDateTime,
+  formatDateWithRelative,
   formatHumanSummary,
   formatNumber,
   formatRelativeTime,
   groupMultiVersionFileRecords,
   isConflictFileRecord,
+  isIsoRecentDays,
   resolveDeliverableRoleBadge,
+  type FileVersionEntry,
   type FileVersionGroup,
 } from "../lib/format";
 import {
@@ -65,7 +72,11 @@ import type {
   FolderSignalFilter,
   ListGridViewMode,
 } from "../types/ui";
-import { EmptyGeometry, GeometricSkeleton } from "./Glyphs";
+import { EmptyGeometry, FileTypeGlyph, GeometricSkeleton } from "./Glyphs";
+import {
+  dispatchOpenPaginatedPreview,
+  triggerExternalOpenAtPage,
+} from "./PaginatedDocumentModal";
 import {
   CopyPathButton,
   dismissUniversalPeekImmediate,
@@ -76,13 +87,13 @@ import {
 import {
   handleAltClickStructure,
   StructureTriggerButton,
+  summonProjectStructure,
 } from "./ProjectStructurePopover";
 import {
   DatasetSuiteCard,
   partitionFilesIntoSuitesAndSingles,
 } from "./DatasetSuiteCard";
 import {
-  FileGridTile,
   FolderGridTile,
   UniversalViewModeToggle,
   usePersistedViewMode,
@@ -101,7 +112,365 @@ interface FolderExplorerProps {
   onOpenSlides: (fileId: string, initialSlideNo?: number, title?: string) => void;
 }
 
-type CollapsedFileGroup = FileVersionGroup<FileRecord>;
+type EnrichedFolderFile = FileRecord & {
+  version_group_id?: string | null;
+  artifact_family_id?: string | null;
+  family_key?: string | null;
+  sibling_count?: number | null;
+  version_count?: number | null;
+  cross_format_count?: number | null;
+  entry_id?: string | null;
+  entry_title?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean | null;
+};
+
+type CollapsedFileGroup = FileVersionGroup<FileRecord> & {
+  crossFormatCount: number;
+  duplicateCount: number;
+  versionGroupId: string | null;
+  remoteSiblingTotal: number;
+  effectiveStackTotal: number;
+};
+
+const PROJECT_WORKSPACE_MODE_KEY = "atlas_project_workspace_mode_v1";
+
+function openParentProjectEntriesWorkspace(
+  e: React.MouseEvent,
+  projectId: string,
+  fallbackTitle?: string | null
+): void {
+  e.stopPropagation();
+  e.preventDefault();
+  dismissUniversalPeekImmediate();
+  try {
+    window.localStorage.setItem(PROJECT_WORKSPACE_MODE_KEY, "entries");
+  } catch {
+    // Ignore storage access errors
+  }
+  summonProjectStructure({
+    projectId,
+    fallbackTitle: fallbackTitle ?? projectId,
+    clientX: e.clientX,
+    clientY: e.clientY,
+    mode: "cursor",
+    fullscreen: false,
+  });
+}
+
+function readFileVersionGroupId(file: FileRecord): string | null {
+  const ef = file as EnrichedFolderFile;
+  const meta = (file.metadata ?? {}) as Record<string, unknown>;
+  for (const cand of [
+    ef.version_group_id,
+    ef.artifact_family_id,
+    ef.family_key,
+    meta.version_group_id,
+    meta.artifact_family_id,
+    meta.family_key,
+  ]) {
+    if (typeof cand === "string" && cand.trim().length > 0) {
+      return cand.trim();
+    }
+  }
+  return null;
+}
+
+function readRemoteSiblingTotal(file: FileRecord): number {
+  const ef = file as EnrichedFolderFile;
+  const meta = (file.metadata ?? {}) as Record<string, unknown>;
+  const nums = [
+    ef.sibling_count,
+    ef.version_count,
+    typeof meta.sibling_count === "number" ? meta.sibling_count : null,
+    typeof meta.version_group_size === "number" ? meta.version_group_size : null,
+    typeof meta.version_count === "number" ? meta.version_count : null,
+  ].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 1);
+  return nums.length > 0 ? Math.max(...nums) : 0;
+}
+
+const STRUCTURAL_INDEX_PROTECT_RE =
+  /(?:^|[\s_-])(?:fig(?:ure)?|chap(?:ter)?|sec(?:tion)?|part|slide|site|sample|spec(?:imen)?|point|area|run|exp|test|case|step|table|tab|panel|img|image|scan|map|pos|loc|region|layer|slot|no|num)\s*\d*$|第\s*\d*\s*[章节部分节图表格点位次]?$|[图表点位次卷期组批号]\s*$/i;
+
+function normalizeFolderFamilyStem(name: string): {
+  stem: string;
+  revisionStem: string;
+} {
+  const dot = name.lastIndexOf(".");
+  let working = (dot > 0 ? name.slice(0, dot) : name).trim();
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = working
+      .replace(/\.sync-conflict-[^\s]+/gi, "")
+      .replace(/\s*(?:\(\d+\)|（\d+）)$/g, "")
+      .replace(
+        /(?:^|[\s_-])(?:copy|副本|backup|bak|old|draft|final|revised|rev|修改版|最终版|定稿)[\s_-]*\d*$/gi,
+        ""
+      )
+      .replace(/(?:^|[\s_-])v\d+(?:\.\d+)*$/gi, "")
+      .replace(/[\s_-]+$/g, "");
+    if (next !== working) working = next;
+    else break;
+  }
+  const baseStem = working.replace(/[\s_-]+/g, " ").trim().toLowerCase();
+
+  const stripped = working
+    .replace(
+      /(?:[\s_-]+(?!19\d{2}$|20\d{2}$)\d{1,2}|(?<=[\u4e00-\u9fa5A-Za-z])\d{1,2})$/,
+      ""
+    )
+    .replace(/[\s_-]+/g, " ")
+    .trim();
+
+  const cjkCount = (stripped.match(/[\u4e00-\u9fa5]/g) ?? []).length;
+  const isSafeRevision =
+    stripped.length > 0 &&
+    stripped.toLowerCase() !== baseStem &&
+    !STRUCTURAL_INDEX_PROTECT_RE.test(stripped) &&
+    (cjkCount >= 2 || stripped.length >= 4);
+
+  return {
+    stem: baseStem,
+    revisionStem: isSafeRevision ? stripped.toLowerCase() : baseStem,
+  };
+}
+
+function areCrossFormatCompatible(extA: string, extB: string): boolean {
+  if (!extA || !extB || extA === extB) return false;
+  const pair = [extA, extB].sort().join("|");
+  const compatiblePairs = new Set<string>([
+    ".doc|.docx",
+    ".doc|.pdf",
+    ".docx|.pdf",
+    ".docx|.rtf",
+    ".odt|.pdf",
+    ".pdf|.ppt",
+    ".pdf|.pptx",
+    ".ppt|.pptx",
+    ".htm|.md",
+    ".html|.md",
+    ".md|.pdf",
+    ".csv|.xls",
+    ".csv|.xlsx",
+    ".xls|.xlsx",
+  ]);
+  return compatiblePairs.has(pair);
+}
+
+const CJK_REV_DOC_EXTS = new Set<string>([
+  ".docx",
+  ".doc",
+  ".pdf",
+  ".pptx",
+  ".ppt",
+  ".xlsx",
+  ".xls",
+  ".md",
+  ".rtf",
+  ".odt",
+]);
+
+function groupFolderFilesWithFamilies(files: FileRecord[]): CollapsedFileGroup[] {
+  if (files.length === 0) return [];
+
+  // Start from the existing baseline version grouping, then union with:
+  // 1) explicit backend version_group_id / artifact_family_id,
+  // 2) exact full_sha256 / content_hash copies within this folder,
+  // 3) compatible cross-format exports (.docx+.pdf, .pptx+.pdf, .md+.html, .xlsx+.csv),
+  // 4) CJK >=2-char numbered revisions (e.g., 报表.xlsx + 报表1.xlsx).
+  const baseGroups = groupMultiVersionFileRecords(files);
+  const idxById = new Map<string, number>();
+  files.forEach((f, i) => idxById.set(f.id, i));
+
+  const parent = files.map((_, i) => i);
+  const find = (i: number): number => {
+    let cur = i;
+    while (parent[cur] !== cur) {
+      parent[cur] = parent[parent[cur]];
+      cur = parent[cur];
+    }
+    return cur;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  for (const bg of baseGroups) {
+    const cIdx = idxById.get(bg.canonical.id);
+    if (cIdx === undefined) continue;
+    for (const h of bg.history) {
+      const hIdx = idxById.get(h.file.id);
+      if (hIdx !== undefined) union(cIdx, hIdx);
+    }
+  }
+
+  const byVerGroup = new Map<string, number>();
+  const byHash = new Map<string, number>();
+  const byStemIndices = new Map<string, number[]>();
+  const byCjkRevKey = new Map<string, number[]>();
+
+  files.forEach((f, idx) => {
+    const vg = readFileVersionGroupId(f);
+    if (vg) {
+      const prev = byVerGroup.get(vg);
+      if (prev !== undefined) union(prev, idx);
+      else byVerGroup.set(vg, idx);
+    }
+
+    const hash = (f.full_sha256 || f.content_hash || "").trim();
+    if (hash) {
+      const prev = byHash.get(hash);
+      if (prev !== undefined) union(prev, idx);
+      else byHash.set(hash, idx);
+    }
+
+    const ext = extractNormalizedExt(f.ext || f.name);
+    const { stem, revisionStem } = normalizeFolderFamilyStem(f.name);
+    const dirPrefix = (f.parent_dir || "").toLowerCase();
+
+    if (stem.length >= 2) {
+      const sk = `${dirPrefix}::${stem}`;
+      const list = byStemIndices.get(sk) ?? [];
+      list.push(idx);
+      byStemIndices.set(sk, list);
+    }
+
+    if (CJK_REV_DOC_EXTS.has(ext) && revisionStem.length >= 2) {
+      const rk = `${dirPrefix}::${revisionStem}|${ext}`;
+      const list = byCjkRevKey.get(rk) ?? [];
+      list.push(idx);
+      byCjkRevKey.set(rk, list);
+    }
+  });
+
+  // Union compatible cross-format exports sharing the exact same normalized stem in the folder
+  for (const indices of byStemIndices.values()) {
+    if (indices.length < 2) continue;
+    for (let i = 0; i < indices.length; i += 1) {
+      const extI = extractNormalizedExt(files[indices[i]].ext || files[indices[i]].name);
+      for (let j = i + 1; j < indices.length; j += 1) {
+        const extJ = extractNormalizedExt(files[indices[j]].ext || files[indices[j]].name);
+        if (areCrossFormatCompatible(extI, extJ)) {
+          union(indices[i], indices[j]);
+        }
+      }
+    }
+  }
+
+  // Union CJK/ASCII numbered revision siblings of the same document extension
+  for (const indices of byCjkRevKey.values()) {
+    if (indices.length < 2) continue;
+    const first = indices[0];
+    for (let i = 1; i < indices.length; i += 1) {
+      union(first, indices[i]);
+    }
+  }
+
+  const clusters = new Map<number, FileRecord[]>();
+  files.forEach((f, idx) => {
+    const r = find(idx);
+    const list = clusters.get(r) ?? [];
+    list.push(f);
+    clusters.set(r, list);
+  });
+
+  const out: CollapsedFileGroup[] = [];
+  for (const bucket of clusters.values()) {
+    const sorted = [...bucket].sort((a, b) => {
+      const aSub =
+        a.adoption_state === "submitted" || a.deliverable_role === "submitted_final"
+          ? 1
+          : 0;
+      const bSub =
+        b.adoption_state === "submitted" || b.deliverable_role === "submitted_final"
+          ? 1
+          : 0;
+      if (aSub !== bSub) return bSub - aSub;
+      if (Boolean(a.is_canonical) !== Boolean(b.is_canonical)) {
+        return a.is_canonical ? -1 : 1;
+      }
+      const aConf = isConflictFileRecord(a) ? 1 : 0;
+      const bConf = isConflictFileRecord(b) ? 1 : 0;
+      if (aConf !== bConf) return aConf - bConf;
+      const aRegen = a.is_regenerable ? 1 : 0;
+      const bRegen = b.is_regenerable ? 1 : 0;
+      if (aRegen !== bRegen) return aRegen - bRegen;
+      if ((a.verify_weight ?? 0) !== (b.verify_weight ?? 0)) {
+        return (b.verify_weight ?? 0) - (a.verify_weight ?? 0);
+      }
+      return (b.mtime_iso || "").localeCompare(a.mtime_iso || "");
+    });
+
+    const canonical = sorted[0];
+    const canonExt = extractNormalizedExt(canonical.ext || canonical.name);
+    const canonHash = (canonical.full_sha256 || canonical.content_hash || "").trim();
+
+    const history: Array<FileVersionEntry<FileRecord>> = sorted.slice(1).map((f) => {
+      const fExt = extractNormalizedExt(f.ext || f.name);
+      const fHash = (f.full_sha256 || f.content_hash || "").trim();
+      const tag = isConflictFileRecord(f)
+        ? "冲突副本"
+        : canonHash && fHash && canonHash === fHash
+          ? "完全重复"
+          : fExt && canonExt && fExt !== canonExt
+            ? `跨格式 (${fExt.replace(/^\./, "").toUpperCase()})`
+            : "历史版本";
+      return { file: f, tag };
+    });
+
+    const crossFormatCount = history.filter((h) => {
+      const hExt = extractNormalizedExt(h.file.ext || h.file.name);
+      return Boolean(hExt && canonExt && hExt !== canonExt);
+    }).length;
+    const duplicateCount = history.filter((h) => h.tag === "完全重复").length;
+    const versionGroupId =
+      bucket.map((f) => readFileVersionGroupId(f)).find((v) => v !== null) ?? null;
+    const remoteSiblingTotal = bucket.reduce(
+      (maxN, f) => Math.max(maxN, readRemoteSiblingTotal(f)),
+      0
+    );
+
+    out.push({
+      key: versionGroupId ? `vg:${versionGroupId}::${canonical.id}` : `grp:${canonical.id}`,
+      canonical,
+      history,
+      isConflictGroup: bucket.some((f) => isConflictFileRecord(f)),
+      isDuplicateGroup: duplicateCount > 0,
+      crossFormatCount,
+      duplicateCount,
+      versionGroupId,
+      remoteSiblingTotal,
+      effectiveStackTotal: Math.max(1 + history.length, remoteSiblingTotal),
+    });
+  }
+
+  out.sort((a, b) => {
+    if (Boolean(a.canonical.is_canonical) !== Boolean(b.canonical.is_canonical)) {
+      return a.canonical.is_canonical ? -1 : 1;
+    }
+    if ((a.canonical.verify_weight ?? 0) !== (b.canonical.verify_weight ?? 0)) {
+      return (b.canonical.verify_weight ?? 0) - (a.canonical.verify_weight ?? 0);
+    }
+    return (b.canonical.mtime_iso || "").localeCompare(a.canonical.mtime_iso || "");
+  });
+
+  return out;
+}
+
+function formatStackSummaryLabel(group: CollapsedFileGroup, totalLocal: number): string {
+  if (group.crossFormatCount > 0 && group.history.length > group.crossFormatCount) {
+    return `共 ${totalLocal} 份（含跨格式）`;
+  }
+  if (group.crossFormatCount > 0) {
+    return `共 ${totalLocal} 种格式`;
+  }
+  if (group.duplicateCount > 0 && group.duplicateCount === group.history.length) {
+    return `共 ${totalLocal} 份副本`;
+  }
+  return `共 ${totalLocal} 版`;
+}
 
 const SIGNAL_FILTERS: Array<{ id: FolderSignalFilter; label: string }> = [
   { id: "core", label: "主要文件" },
@@ -576,6 +945,25 @@ const MemoFolderFileRow = memo(function MemoFolderFileRow({
     [file.name, file.ext, file.rel_path]
   );
 
+  const extFile = file as EnrichedFolderFile;
+  const fileDateLabel =
+    formatDateWithRelative(file.mtime_iso, {
+      alwaysIncludeYear: true,
+      dateYmd: extFile.date_ymd,
+      daysAgo: extFile.days_ago,
+    }) || formatRelativeTime(file.mtime_iso);
+  const isFileRecent7d = isIsoRecentDays(
+    file.mtime_iso,
+    7,
+    extFile.is_recent_7d ?? undefined,
+    extFile.days_ago ?? undefined
+  );
+  const stackSummaryLabel = formatStackSummaryLabel(group, allVersions.length);
+  const remoteOnlyCount =
+    group.history.length === 0 && (group.remoteSiblingTotal > 1 || Boolean(group.versionGroupId))
+      ? group.remoteSiblingTotal
+      : 0;
+
   const handleMouseEnter = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       triggerUniversalPeek(
@@ -749,9 +1137,30 @@ const MemoFolderFileRow = memo(function MemoFolderFileRow({
               </pre>
             )}
 
-            <div className="mt-1 flex flex-wrap items-center gap-3 text-[10.5px] tabular-nums text-[var(--atlas-ink-muted)]">
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] tabular-nums text-[var(--atlas-ink-muted)]">
               <span>{formatBytes(file.size_bytes)}</span>
-              <span>{formatRelativeTime(file.mtime_iso)}</span>
+              {fileDateLabel && (
+                <span
+                  title={
+                    file.mtime_iso
+                      ? `修改时间：${formatDateTime(file.mtime_iso)}`
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-1 font-mono whitespace-nowrap ${
+                    isFileRecent7d
+                      ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                      : "text-[var(--atlas-ink-muted)]"
+                  }`}
+                >
+                  {isFileRecent7d && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{fileDateLabel}</span>
+                </span>
+              )}
               {file.page_count && resolvedFmt.isPaginated && (
                 <span>{file.page_count} 页</span>
               )}
@@ -760,7 +1169,7 @@ const MemoFolderFileRow = memo(function MemoFolderFileRow({
                   <span
                     data-ver-z-scrubber="true"
                     onClick={(e) => e.stopPropagation()}
-                    title="滚轮或 Alt+滚轮沿 Z 轴回溯历史版本（无需展开长列表）"
+                    title="滚轮或 Alt+滚轮切换同组跨格式/历史版本"
                     className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-[var(--atlas-accent-soft)]/70 border border-[var(--atlas-accent)]/35 font-mono text-[10px] text-[var(--atlas-accent)] select-none"
                   >
                     <button
@@ -773,9 +1182,7 @@ const MemoFolderFileRow = memo(function MemoFolderFileRow({
                     </button>
                     <span>
                       {safeZIdx + 1}/{allVersions.length} ·{" "}
-                      {safeZIdx === 0
-                        ? `共 ${allVersions.length} 版`
-                        : activeEntry.tag}
+                      {safeZIdx === 0 ? stackSummaryLabel : activeEntry.tag}
                     </span>
                     <button
                       type="button"
@@ -789,11 +1196,20 @@ const MemoFolderFileRow = memo(function MemoFolderFileRow({
                     </button>
                   </span>
 
+                  {group.effectiveStackTotal > allVersions.length && (
+                    <span
+                      title="当前目录之外还存在同组副本"
+                      className="text-[10px] text-[var(--atlas-ink-muted)] whitespace-nowrap"
+                    >
+                      跨目录共 {group.effectiveStackTotal} 份
+                    </span>
+                  )}
+
                   <IconActionBtn
                     size="xs"
                     active={clusterOpen}
                     icon={<GitBranch className="w-3 h-3" />}
-                    label={clusterOpen ? "收拢历史版本" : "展开历史版本"}
+                    label={clusterOpen ? "收拢同组版本与副本" : "展开同组版本与副本"}
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleCluster(group.key);
@@ -801,12 +1217,42 @@ const MemoFolderFileRow = memo(function MemoFolderFileRow({
                   />
                 </div>
               )}
+              {group.history.length === 0 && (remoteOnlyCount > 1 || group.versionGroupId) && (
+                <span
+                  title="存在同版本组或跨格式关联副本"
+                  className="inline-flex items-center gap-1 text-[10px] text-[var(--atlas-ink-muted)] whitespace-nowrap"
+                >
+                  <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                  <span>
+                    {remoteOnlyCount > 1
+                      ? `同组共 ${remoteOnlyCount} 份副本`
+                      : "含跨目录同源副本"}
+                  </span>
+                </span>
+              )}
             </div>
           </div>
         </div>
 
         {/* Vector-Icon Row Actions (Label on Hover Only) */}
         <div className="flex items-center gap-1 shrink-0">
+          {file.project_id && (
+            <IconActionBtn
+              icon={<Layers className="w-3.5 h-3.5" />}
+              label={
+                linkedProj
+                  ? `打开项目条目：${linkedProj.short_label || linkedProj.name}`
+                  : "打开项目条目工作区"
+              }
+              onClick={(e) =>
+                openParentProjectEntriesWorkspace(
+                  e,
+                  file.project_id!,
+                  linkedProj?.name || file.name
+                )
+              }
+            />
+          )}
           <StructureTriggerButton
             projectId={file.project_id}
             targetFileId={file.id}
@@ -902,8 +1348,19 @@ const MemoFolderFileRow = memo(function MemoFolderFileRow({
                     )}
                     {tag}
                   </span>
-                  <span className="text-[10px] tabular-nums text-[var(--atlas-ink-muted)] shrink-0">
-                    {formatBytes(oldFile.size_bytes)} · {formatRelativeTime(oldFile.mtime_iso)}
+                  <span className="text-[10px] font-mono tabular-nums text-[var(--atlas-ink-muted)] shrink-0 whitespace-nowrap">
+                    {formatBytes(oldFile.size_bytes)} ·{" "}
+                    <span
+                      className={
+                        isIsoRecentDays(oldFile.mtime_iso, 7)
+                          ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                          : ""
+                      }
+                    >
+                      {formatDateWithRelative(oldFile.mtime_iso, {
+                        alwaysIncludeYear: true,
+                      }) || formatRelativeTime(oldFile.mtime_iso)}
+                    </span>
                   </span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -926,6 +1383,532 @@ const MemoFolderFileRow = memo(function MemoFolderFileRow({
           })}
         </div>
       )}
+    </div>
+  );
+});
+
+/* ---------------------------------------------------------------------------
+ * Memoized Grid File Card (<MemoFolderFileGridCard />) with exact YYYY-MM-DD
+ * date clarity, cross-format/version stack count, and Project Entry jump
+ * --------------------------------------------------------------------------- */
+interface MemoFolderFileGridCardProps {
+  group: CollapsedFileGroup;
+  isSelected: boolean;
+  isHighlighted: boolean;
+  jumpPulseActive: boolean;
+  linkedProj: ProjectSummary | null;
+  onSelect: () => void;
+  onOpenSlides: (fileId: string, initialSlideNo?: number, title?: string) => void;
+  onOpenAction: (kind: OpenActionKind, payload: { path?: string }) => void;
+  registerRowEl: (fileId: string, el: HTMLDivElement | null) => void;
+}
+
+const MemoFolderFileGridCard = memo(function MemoFolderFileGridCard({
+  group,
+  isSelected,
+  isHighlighted,
+  jumpPulseActive,
+  linkedProj,
+  onSelect,
+  onOpenSlides,
+  onOpenAction,
+  registerRowEl,
+}: MemoFolderFileGridCardProps) {
+  const [verIdx, setVerIdx] = useState(0);
+  const [fanOpen, setFanOpen] = useState(false);
+
+  const allVersions = useMemo(
+    () => [{ file: group.canonical, tag: "最新采纳" }, ...group.history],
+    [group.canonical, group.history]
+  );
+  const hasMultiVersions = allVersions.length >= 2;
+  const safeVerIdx = Math.max(0, Math.min(allVersions.length - 1, verIdx));
+  const activeEntry = allVersions[safeVerIdx] ?? allVersions[0];
+  const file = activeEntry.file;
+  const extFile = file as EnrichedFolderFile;
+
+  const resolvedFmt = useMemo(
+    () => resolveFileFormat(file.name, file.ext, file.rel_path),
+    [file.name, file.ext, file.rel_path]
+  );
+  const summary = useMemo(
+    () =>
+      formatHumanSummary({
+        humanSummary: file.human_summary,
+        oneLineAbstract: file.one_line_abstract,
+        name: file.name,
+        ext: file.ext,
+        relPath: file.rel_path,
+        verificationTier: file.verification_tier,
+        archetype: file.archetype,
+        deliverableRole: file.deliverable_role,
+      }),
+    [
+      file.human_summary,
+      file.one_line_abstract,
+      file.name,
+      file.ext,
+      file.rel_path,
+      file.verification_tier,
+      file.archetype,
+      file.deliverable_role,
+    ]
+  );
+  const roleBadge = useMemo(
+    () =>
+      resolveDeliverableRoleBadge({
+        deliverableRole: file.deliverable_role,
+        roleBadge: file.role_badge,
+        verificationTier: file.verification_tier,
+        archetype: file.archetype,
+        reviewState: file.review_state,
+        adoptionState: file.adoption_state,
+        isCanonical: file.is_canonical,
+        name: file.name,
+        relPath: file.rel_path,
+        humanSummary: summary,
+      }),
+    [
+      file.deliverable_role,
+      file.role_badge,
+      file.verification_tier,
+      file.archetype,
+      file.review_state,
+      file.adoption_state,
+      file.is_canonical,
+      file.name,
+      file.rel_path,
+      summary,
+    ]
+  );
+
+  const fileDateLabel =
+    formatDateWithRelative(file.mtime_iso, {
+      alwaysIncludeYear: true,
+      dateYmd: extFile.date_ymd,
+      daysAgo: extFile.days_ago,
+    }) || formatRelativeTime(file.mtime_iso);
+  const isFileRecent7d = isIsoRecentDays(
+    file.mtime_iso,
+    7,
+    extFile.is_recent_7d ?? undefined,
+    extFile.days_ago ?? undefined
+  );
+  const stackSummaryLabel = formatStackSummaryLabel(group, allVersions.length);
+  const isSubmittedFinal = roleBadge.tone === "submitted_final";
+  const isMutedTier =
+    roleBadge.tone === "ai_trash" ||
+    roleBadge.tone === "env_dep" ||
+    file.archetype === "binary_lib";
+  const projectLabel = linkedProj ? linkedProj.short_label || linkedProj.name : null;
+
+  const activatePreviewOrOpen = useCallback(
+    (e?: React.MouseEvent) => {
+      if (e && (e.ctrlKey || e.metaKey)) {
+        void triggerExternalOpenAtPage({
+          absPath: file.abs_path,
+          relPath: file.rel_path,
+          fileId: file.id,
+        });
+        return;
+      }
+      const normExt = (file.ext || "").toLowerCase();
+      if (normExt === ".pptx") {
+        dismissUniversalPeekImmediate();
+        onOpenSlides(file.id, 1, file.name);
+        return;
+      }
+      if (file.id || file.rel_path || file.abs_path) {
+        dispatchOpenPaginatedPreview({
+          fileId: file.id,
+          name: file.name,
+          relPath: file.rel_path,
+          absPath: file.abs_path,
+          ext: file.ext,
+          projectId: file.project_id,
+          projectName: projectLabel,
+          initialPage: 1,
+          totalPages: file.page_count,
+          formatFamily: resolvedFmt.family,
+        });
+      } else if (file.abs_path) {
+        onOpenAction("default_app", { path: file.abs_path });
+      }
+    },
+    [file, projectLabel, resolvedFmt.family, onOpenSlides, onOpenAction]
+  );
+
+  return (
+    <div
+      ref={(el) => registerRowEl(group.canonical.id, el)}
+      className="relative isolate h-full"
+    >
+      {allVersions.length >= 3 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 translate-x-[5px] translate-y-[5px] rounded-[11px] border border-[var(--atlas-border-strong)]/65 bg-[var(--atlas-surface-subtle)] -z-20"
+        />
+      )}
+      {allVersions.length >= 2 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 translate-x-[2.5px] translate-y-[2.5px] rounded-[11px] border border-[var(--atlas-border-strong)]/80 bg-[var(--atlas-surface-elevated)] -z-10"
+        />
+      )}
+
+      <div
+        role="button"
+        tabIndex={0}
+        onMouseEnter={(e) => {
+          triggerUniversalPeek(
+            {
+              fileId: file.id,
+              name: file.name,
+              relPath: file.rel_path,
+              absPath: file.abs_path,
+              ext: file.ext,
+              sizeBytes: file.size_bytes,
+              mtimeIso: file.mtime_iso,
+              projectId: file.project_id,
+              projectName: linkedProj?.name ?? null,
+              verificationTier: file.verification_tier,
+              archetype: file.archetype,
+              deliverableRole: file.deliverable_role,
+              roleBadge: file.role_badge,
+              reviewState: file.review_state,
+              adoptionState: file.adoption_state,
+              isCanonical: file.is_canonical,
+              humanSummary: file.human_summary,
+              oneLineAbstract: file.one_line_abstract,
+              extractedTextPreview: file.extracted_text_preview,
+              thumbUrl: file.thumb_url,
+              pageCount: file.page_count,
+            },
+            e.currentTarget
+          );
+        }}
+        onMouseLeave={() => scheduleDismissUniversalPeek()}
+        onClick={(e) => {
+          if (
+            handleAltClickStructure(e, {
+              projectId: file.project_id,
+              targetFileId: file.id,
+              fallbackTitle: linkedProj?.name || file.name,
+            })
+          ) {
+            return;
+          }
+          onSelect();
+        }}
+        onDoubleClick={() => {
+          const lowExt = (file.ext || "").toLowerCase();
+          if (lowExt === ".pptx") {
+            onOpenSlides(file.id, 1, file.name);
+          } else if (
+            resolvedFmt.isVisualThumb ||
+            resolvedFmt.isPaginated ||
+            [
+              ".png",
+              ".jpg",
+              ".jpeg",
+              ".webp",
+              ".gif",
+              ".bmp",
+              ".svg",
+              ".tif",
+              ".tiff",
+              ".psd",
+              ".emd",
+              ".pdf",
+              ".docx",
+              ".doc",
+            ].includes(lowExt)
+          ) {
+            activatePreviewOrOpen();
+          } else {
+            onOpenAction("default_app", { path: file.abs_path });
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            activatePreviewOrOpen();
+          }
+        }}
+        className={`group/ftile relative h-full rounded-[11px] border p-2.5 flex flex-col justify-between gap-2 cursor-pointer select-none transition-all ${
+          isHighlighted && jumpPulseActive
+            ? "border-amber-400 ring-2 ring-amber-400/75 bg-amber-500/[0.08]"
+            : isSelected || isHighlighted
+              ? "border-[var(--atlas-accent)] ring-1 ring-[var(--atlas-accent)]/45 bg-[var(--atlas-accent-soft)]/25"
+              : isSubmittedFinal
+                ? "border-emerald-500/55 bg-[var(--atlas-surface)] hover:border-emerald-500 hover:shadow-md"
+                : isMutedTier
+                  ? "border-[var(--atlas-border)] bg-[var(--atlas-surface)]/75 opacity-80 hover:opacity-100"
+                  : "border-[var(--atlas-border)] bg-[var(--atlas-surface)] hover:border-[var(--atlas-accent)] hover:shadow-md"
+        }`}
+      >
+        <div
+          onClick={(e) => {
+            if (e.altKey) return;
+            e.stopPropagation();
+            onSelect();
+            activatePreviewOrOpen(e);
+          }}
+          className="relative h-[124px] w-full rounded-[8px] bg-[var(--atlas-surface-subtle)]/70 [.dark_&]:bg-[var(--atlas-surface-elevated)]/65 border border-[var(--atlas-border)]/75 flex items-center justify-center p-1.5 overflow-hidden"
+        >
+          <InlineFileThumb
+            fileId={file.id}
+            thumbUrl={file.thumb_url}
+            name={file.name}
+            ext={file.ext}
+            relPath={file.rel_path}
+            absPath={file.abs_path}
+            workspaceId={file.workspace_id}
+            projectId={file.project_id}
+            inFolderExplorer
+            clickableJump={false}
+            widthPx={216}
+            heightPx={112}
+            fitNaturalHeight
+            showExtBadge={false}
+            fallbackIcon={
+              <div className="flex flex-col items-center justify-center gap-1.5">
+                <FileTypeGlyph
+                  name={file.name}
+                  ext={file.ext}
+                  relPath={file.rel_path}
+                  size={40}
+                />
+                <span
+                  style={{ color: resolvedFmt.accentColor }}
+                  className="font-mono text-[9.5px] font-bold tracking-wider"
+                >
+                  {resolvedFmt.shortTag}
+                </span>
+              </div>
+            }
+            className="!rounded-[6px] shadow-xs"
+          />
+
+          <div className="absolute left-1.5 bottom-1.5 flex items-center gap-1">
+            {resolvedFmt.isPaginated && file.page_count && file.page_count > 0 ? (
+              <span className="pointer-events-none px-1.5 py-0.2 rounded font-mono text-[9.5px] font-medium bg-[var(--atlas-surface)]/92 text-[var(--atlas-ink-secondary)] border border-[var(--atlas-border)] shadow-2xs tabular-nums">
+                {file.page_count} 页
+              </span>
+            ) : null}
+
+            {hasMultiVersions && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded font-mono text-[9.5px] font-semibold bg-[var(--atlas-surface)]/95 text-[var(--atlas-accent)] border border-[var(--atlas-accent)]/45 shadow-xs tabular-nums"
+              >
+                <button
+                  type="button"
+                  disabled={safeVerIdx <= 0}
+                  onClick={() => setVerIdx((v) => Math.max(0, v - 1))}
+                  className="p-0.5 hover:text-[var(--atlas-ink)] disabled:opacity-30"
+                  title="上一版本"
+                >
+                  <ChevronLeft className="w-2.5 h-2.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFanOpen((v) => !v)}
+                  title="点击展开或收拢同组跨格式/历史版本"
+                  className="px-0.5 hover:underline"
+                >
+                  {safeVerIdx + 1}/{allVersions.length} ·{" "}
+                  {safeVerIdx === 0 ? stackSummaryLabel : activeEntry.tag}
+                </button>
+                <button
+                  type="button"
+                  disabled={safeVerIdx >= allVersions.length - 1}
+                  onClick={() =>
+                    setVerIdx((v) => Math.min(allVersions.length - 1, v + 1))
+                  }
+                  className="p-0.5 hover:text-[var(--atlas-ink)] disabled:opacity-30"
+                  title="下一版本"
+                >
+                  <ChevronRight className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          <span
+            style={{
+              color: resolvedFmt.accentColor,
+              backgroundColor: "var(--atlas-surface)",
+            }}
+            className="pointer-events-none absolute left-1.5 top-1.5 px-1.5 py-0.2 rounded font-mono text-[8.5px] font-bold border border-[var(--atlas-border)]/80 opacity-92 shadow-2xs"
+          >
+            {resolvedFmt.shortTag}
+          </span>
+
+          {/* Hover-Only Top-Right Quick Actions: Project Entries + Structure + Copy + Open */}
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover/ftile:opacity-100 transition-opacity"
+          >
+            {file.project_id && (
+              <IconActionBtn
+                size="xs"
+                icon={<Layers className="w-3 h-3" />}
+                label={
+                  linkedProj
+                    ? `打开项目条目：${linkedProj.short_label || linkedProj.name}`
+                    : "打开项目条目工作区"
+                }
+                onClick={(e) =>
+                  openParentProjectEntriesWorkspace(
+                    e,
+                    file.project_id!,
+                    linkedProj?.name || file.name
+                  )
+                }
+                className="!w-6 !h-6 !p-0 !bg-[var(--atlas-surface)]/95 shadow-xs"
+              />
+            )}
+            {(file.project_id || file.id) && (
+              <StructureTriggerButton
+                projectId={file.project_id}
+                targetFileId={file.id}
+                fallbackTitle={projectLabel || file.name}
+                iconOnly
+                className="!w-6 !h-6 !p-0 !bg-[var(--atlas-surface)]/95 shadow-xs"
+              />
+            )}
+            <CopyPathButton
+              absPath={file.abs_path}
+              relPath={file.rel_path}
+              fileId={file.id}
+              fileName={file.name}
+              workspaceId={file.workspace_id}
+              projectId={file.project_id}
+              showAtlasFolder={false}
+              iconOnly
+              className="!w-6 !h-6 !p-0 !bg-[var(--atlas-surface)]/95 shadow-xs"
+            />
+            {file.ext.toLowerCase() === ".pptx" ? (
+              <IconActionBtn
+                size="xs"
+                tone="orbit"
+                icon={<LanternSlideIcon size={12} />}
+                label="逐页浏览 PPT"
+                onClick={() => onOpenSlides(file.id, 1, file.name)}
+                className="!w-6 !h-6 !p-0 !bg-[var(--atlas-surface)]/95 shadow-xs"
+              />
+            ) : (
+              <IconActionBtn
+                size="xs"
+                icon={<ExternalLink className="w-3 h-3" />}
+                label="打开原文件"
+                onClick={() => onOpenAction("default_app", { path: file.abs_path })}
+                className="!w-6 !h-6 !p-0 !bg-[var(--atlas-surface)]/95 shadow-xs"
+              />
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-start gap-1.5 min-w-0">
+            {isSubmittedFinal ? (
+              <span
+                className="mt-1 w-2 h-2 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shadow-[0_0_6px_rgba(16,185,129,0.7)] shrink-0"
+                title="正式提交定稿"
+              />
+            ) : group.isConflictGroup ? (
+              <AlertTriangle className="mt-0.5 w-3 h-3 text-[var(--atlas-danger)] shrink-0" />
+            ) : file.is_canonical || file.review_state === "verified" ? (
+              <span
+                className="mt-1 w-1.5 h-1.5 rounded-full bg-[var(--atlas-verified)] shrink-0"
+                title="当前代表版本"
+              />
+            ) : null}
+            <span className="text-xs font-semibold text-[var(--atlas-ink)] group-hover/ftile:text-[var(--atlas-accent)] line-clamp-2 break-all leading-snug">
+              {cleanPreviewText(file.name) || file.name}
+            </span>
+          </div>
+
+          {fanOpen && hasMultiVersions && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="mt-1 pt-1 border-t border-dashed border-[var(--atlas-border)] space-y-1 max-h-28 overflow-y-auto atlas-thin-scroll"
+            >
+              {allVersions.map((ver, idx) => {
+                const active = idx === safeVerIdx;
+                return (
+                  <button
+                    key={ver.file.id}
+                    type="button"
+                    onClick={() => setVerIdx(idx)}
+                    onDoubleClick={() =>
+                      onOpenAction("default_app", { path: ver.file.abs_path })
+                    }
+                    className={`w-full text-left px-1.5 py-1 rounded text-[10px] flex items-center justify-between gap-1 transition-colors ${
+                      active
+                        ? "bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] font-semibold"
+                        : "hover:bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-secondary)]"
+                    }`}
+                  >
+                    <span className="truncate">{ver.file.name}</span>
+                    <span className="font-mono text-[9px] opacity-75 shrink-0">
+                      {idx === 0 ? "最新" : ver.tag}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-[var(--atlas-ink-muted)] tabular-nums">
+            {fileDateLabel ? (
+              <span
+                title={
+                  file.mtime_iso
+                    ? `修改时间：${formatDateTime(file.mtime_iso)}`
+                    : undefined
+                }
+                className={`inline-flex items-center gap-1 font-mono whitespace-nowrap ${
+                  isFileRecent7d
+                    ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                    : "text-[var(--atlas-ink-muted)]"
+                }`}
+              >
+                {isFileRecent7d && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{fileDateLabel}</span>
+              </span>
+            ) : (
+              <span>{formatBytes(file.size_bytes)}</span>
+            )}
+            <span className="truncate max-w-[90px]">
+              {projectLabel ? (
+                <span className="text-[var(--atlas-accent)]/90 font-medium">
+                  {projectLabel}
+                </span>
+              ) : (
+                formatBytes(file.size_bytes)
+              )}
+            </span>
+          </div>
+
+          {!hasMultiVersions && (group.remoteSiblingTotal > 1 || group.versionGroupId) && (
+            <div className="inline-flex items-center gap-1 text-[9.5px] text-[var(--atlas-ink-muted)] tabular-nums">
+              <GitBranch className="w-2.5 h-2.5 shrink-0" />
+              <span>
+                {group.remoteSiblingTotal > 1
+                  ? `同组共 ${group.remoteSiblingTotal} 份副本`
+                  : "含跨目录同源副本"}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 });
@@ -1326,16 +2309,24 @@ export function FolderExplorer({
     }
   };
 
-  const { folderSuites, groupedFiles, rawFilteredCount, collapsedHistoryCount } = useMemo(() => {
+  const {
+    folderSuites,
+    groupedFiles,
+    rawFilteredCount,
+    collapsedHistoryCount,
+    collapsedCrossFormatCount,
+  } = useMemo(() => {
     const hashCounts = new Map<string, number>();
     for (const f of files) {
-      if (f.content_hash) {
-        hashCounts.set(f.content_hash, (hashCounts.get(f.content_hash) ?? 0) + 1);
+      const h = (f.full_sha256 || f.content_hash || "").trim();
+      if (h) {
+        hashCounts.set(h, (hashCounts.get(h) ?? 0) + 1);
       }
     }
 
     const filtered = files.filter((f) => {
-      const isDup = Boolean(f.content_hash && (hashCounts.get(f.content_hash) ?? 0) > 1);
+      const h = (f.full_sha256 || f.content_hash || "").trim();
+      const isDup = Boolean(h && (hashCounts.get(h) ?? 0) > 1);
       return matchesSignalFilter(f, signalFilter, isDup);
     });
 
@@ -1344,16 +2335,41 @@ export function FolderExplorer({
       signalFilter === "clutter" ? null : folderBackendSuites
     );
 
-    const groups = groupMultiVersionFileRecords(singleFiles);
+    const groups = groupFolderFilesWithFamilies(singleFiles);
     const collapsedCount = groups.reduce((acc, g) => acc + g.history.length, 0);
+    const crossFmtCount = groups.reduce((acc, g) => acc + g.crossFormatCount, 0);
 
     return {
       folderSuites: resolvedSuites,
       groupedFiles: groups,
       rawFilteredCount: filtered.length,
       collapsedHistoryCount: collapsedCount,
+      collapsedCrossFormatCount: crossFmtCount,
     };
   }, [files, signalFilter, folderBackendSuites]);
+
+  const activeFolderProject = useMemo(() => {
+    const countByPid = new Map<string, number>();
+    for (const f of files) {
+      if (f.project_id) {
+        countByPid.set(f.project_id, (countByPid.get(f.project_id) ?? 0) + 1);
+      }
+    }
+    let bestPid: string | null = null;
+    let bestCount = 0;
+    for (const [pid, cnt] of countByPid) {
+      if (cnt > bestCount) {
+        bestPid = pid;
+        bestCount = cnt;
+      }
+    }
+    if (!bestPid && currentPath) {
+      const allCachedNodes = Object.values(childrenCache).flat();
+      const matchedNode = allCachedNodes.find((n) => n.rel_path === currentPath);
+      if (matchedNode?.project_id) bestPid = matchedNode.project_id;
+    }
+    return bestPid ? projectMap.get(bestPid) ?? null : null;
+  }, [files, currentPath, childrenCache, projectMap]);
 
   // R10: Smoothly scroll jumped/highlighted file row to center viewport once directory rows render
   useEffect(() => {
@@ -1848,6 +2864,19 @@ export function FolderExplorer({
             </div>
 
             <div className="flex flex-wrap items-center gap-1 shrink-0">
+              {activeFolderProject && (
+                <IconActionBtn
+                  icon={<Layers className="w-3.5 h-3.5" />}
+                  label={`打开项目条目：${activeFolderProject.short_label || activeFolderProject.name}`}
+                  onClick={(e) =>
+                    openParentProjectEntriesWorkspace(
+                      e,
+                      activeFolderProject.id,
+                      activeFolderProject.name
+                    )
+                  }
+                />
+              )}
               <CopyPathButton
                 absPath={currentAbsDir}
                 showAtlasFolder={false}
@@ -1884,7 +2913,9 @@ export function FolderExplorer({
               )}
               {collapsedHistoryCount > 0 && !loadingTree && (
                 <span className="px-2 py-0.5 rounded-full bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] font-medium">
-                  已折叠 {collapsedHistoryCount} 个旧版本/重复副本
+                  {collapsedCrossFormatCount > 0
+                    ? `已折叠 ${collapsedHistoryCount} 份跨格式/旧版/副本`
+                    : `已折叠 ${collapsedHistoryCount} 个旧版本/重复副本`}
                 </span>
               )}
             </div>
@@ -1971,55 +3002,17 @@ export function FolderExplorer({
                       );
 
                     return (
-                      <FileGridTile
+                      <MemoFolderFileGridCard
                         key={group.key}
-                        fileId={file.id}
-                        name={file.name}
-                        ext={file.ext}
-                        relPath={file.rel_path}
-                        absPath={file.abs_path}
-                        workspaceId={file.workspace_id}
-                        projectId={file.project_id}
-                        projectName={
-                          linkedProj
-                            ? linkedProj.short_label || linkedProj.name
-                            : null
-                        }
-                        sizeBytes={file.size_bytes}
-                        mtimeIso={file.mtime_iso}
-                        pageCount={file.page_count}
-                        thumbUrl={file.thumb_url}
-                        verificationTier={file.verification_tier}
-                        archetype={file.archetype}
-                        deliverableRole={file.deliverable_role}
-                        roleBadge={file.role_badge}
-                        reviewState={file.review_state}
-                        adoptionState={file.adoption_state}
-                        isCanonical={file.is_canonical}
-                        humanSummary={file.human_summary}
-                        oneLineAbstract={file.one_line_abstract}
-                        extractedTextPreview={file.extracted_text_preview}
-                        historyCount={group.history.length}
-                        versions={
-                          group.history.length > 0
-                            ? [
-                                { ...group.canonical, tag: "最新采纳" },
-                                ...group.history.map((h) => ({
-                                  ...h.file,
-                                  tag: h.tag,
-                                })),
-                              ]
-                            : undefined
-                        }
-                        hasConflict={group.isConflictGroup}
+                        group={group}
                         isSelected={idx === selectedRowIdx}
                         isHighlighted={isHighlighted}
                         jumpPulseActive={jumpPulseActive}
-                        inFolderExplorer
+                        linkedProj={linkedProj}
                         onSelect={() => setSelectedRowIdx(idx)}
                         onOpenSlides={onOpenSlides}
                         onOpenAction={onOpenAction}
-                        registerEl={registerRowEl}
+                        registerRowEl={registerRowEl}
                       />
                     );
                   })}

@@ -114,6 +114,26 @@ Background memory is **not** automatically injected into conversations. Call the
 
 ---
 
+## Human-AI Project Entry Curation
+
+When the user pastes a **Project Entry Organization Prompt** (from Research Atlas's "复制给 AI 整理" button) or asks an agent to clean up a messy project into structured entries, curate `project_entries` via `scripts/atlas-ctl.mjs` (calls `http://127.0.0.1:8765/api/projects/{project_id}/entries` when running, with automatic Python CLI fallback):
+
+- **3-Tier Authority Rule (`human > agent > auto`)**:
+  - `origin="human"` is authoritative: **never overwrite** human-edited titles, summaries, `human_note`, pin/verify/archive flags, or human-confirmed merges unless the user explicitly asks to change them.
+  - `origin="agent"` overrides `auto` clustering and persists across re-indexing. Always pass `--origin agent` (default) when curating entries.
+  - `origin="auto"` entries are safe to rename, summarize, group, or merge into clean semantic units (`workstream`, `deliverable`, `manual`, `dataset`, `session_group`); keep regenerable/build intermediates out of top-level entries.
+- **Strictly Read-Only on User Files**: Curation writes only to `<ATLAS_HOME>/atlas.db`—never move, rename, or modify files inside user directories.
+- **Curation Commands** (`entries-list`, `entries-upsert`, `entries-update`, `entries-merge`; aliases `entries list|upsert|update|merge`):
+  ```bash
+  node --no-warnings "<SKILL_DIR>/scripts/atlas-ctl.mjs" entries-list <project_id>
+  node --no-warnings "<SKILL_DIR>/scripts/atlas-ctl.mjs" entries-upsert <project_id> --title "Entry Title" --entry-key "stable-key" --summary "Concise one-line scope." --file-ids "file-id-1,file-id-2" --origin agent
+  node --no-warnings "<SKILL_DIR>/scripts/atlas-ctl.mjs" entries-update <project_id> <entry_id> --summary "Updated scope." --add-file-ids "file-id-3" --origin agent
+  node --no-warnings "<SKILL_DIR>/scripts/atlas-ctl.mjs" entries-merge <project_id> --target <target_entry_id> --sources "<src_id_1>,<src_id_2>" --title "Canonical Title" --origin agent
+  ```
+- Inspect existing entries with `entries-list` first, apply minimal targeted merges/upserts respecting `origin="human"`, then re-run `entries-list` to verify and summarize what changed.
+
+---
+
 ## Citation & Domain Hygiene
 - Cite exact verified coordinates: `[Title](conversation://<native_id>)` (`step N`), `codex://threads/<native_id>` (`ord N`), and clickable `file:///` paths.
 - Use `domain="all"`, `domain="general"`, or `domain="research"` to match the active workspace scope.

@@ -23,6 +23,13 @@ from PIL import Image, ImageDraw, ImageFile, ImageFont
 warnings.filterwarnings("ignore", category=UserWarning, module="PIL")
 logging.getLogger("tifffile").setLevel(logging.ERROR)
 
+from .artifact_families import (
+    MEDIA_SPAM_PATH_MARKERS as _SPAM_PATH_MARKERS,
+    compute_media_family_key_and_title,
+    deduplicate_media_rows,
+    is_media_spam_path as _af_is_media_spam_path,
+    load_override_registry,
+)
 from . import config as _cfg
 from .config import (
     DEFAULT_EMBEDDING_DIM,
@@ -68,24 +75,8 @@ warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
 Image.MAX_IMAGE_PIXELS = max(int(MAX_THUMBNAIL_PIXELS), UNIVERSAL_MAX_IMAGE_PIXELS)
 
 # ---------------------------------------------------------------------------
-# Noise & priority heuristics grounded in folder-audit.md §5
+# Noise & priority heuristics (spam/junk delegated to `artifact_families.py`)
 # ---------------------------------------------------------------------------
-
-_SPAM_PATH_MARKERS: tuple[str, ...] = (
-    "/.codex-build/",
-    "/figures/v2/",
-    "/qa_audit",
-    "/docx_render_check/",
-    "/.tmp_pdfium/",
-    "/.mse-plot/",
-    "/.chart-data-",
-    "/.dsh-vision-router/",
-    "/.codex_v19_merge_work/",
-    "/ch4_work/",
-    "/seminar/参考/writing/",
-    "/exports/",
-    "/_tmp",
-)
 
 _HIGH_VALUE_FIG_MARKERS: tuple[str, ...] = (
     "/publication_figures/",
@@ -162,13 +153,7 @@ _RAPID_OCR_TRIED = False
 
 
 def _is_media_spam_path(rel_path: str) -> bool:
-    norm = "/" + rel_path.replace("\\", "/").strip("/").lower() + "/"
-    if SYNC_CONFLICT_MARKER in norm:
-        return True
-    for marker in _SPAM_PATH_MARKERS:
-        if marker in norm:
-            return True
-    return False
+    return _af_is_media_spam_path(rel_path)
 
 
 def _infer_media_modality(
@@ -3459,84 +3444,21 @@ def _compute_fov_key_and_title(
     parent_dir: str,
     modality: str,
     signal: str,
+    *,
+    file_id: str = "",
+    overrides: Any = None,
 ) -> tuple[str, str]:
-    """Deterministically group same physical Field-of-View across detectors/overlays."""
-    stem = _fast_stem(name)
-    pdir_norm = parent_dir.replace("\\", "/").strip("/")
-    pdir_low = pdir_norm.lower()
-    rel_norm = rel_path.replace("\\", "/")
-
-    # 1. FEI / Talos TEM numbered frames: `0386 - 18000 x HAADF-DF-BF ...`, `0005 - 1.06 Mx HAADF ...`, & `330 mm`
-    m_tn = _RE_ORG_TEM_NUM.match(stem)
-    if m_tn:
-        fno, val_s, pref_km, unit_x, unit_mm = m_tn.groups()
-        if unit_mm:
-            return (f"tem::{pdir_low}::{fno}::{val_s}mm", f"SAED #{fno} · {val_s} mm")
-        try:
-            mag_v = float(val_s)
-            if (pref_km or "").lower() == "m":
-                mag_v *= 1_000_000.0
-            elif (pref_km or "").lower() == "k":
-                mag_v *= 1_000.0
-            mag_lbl = format_magnification_label(mag_v)
-            key_mag = f"{int(round(mag_v))}x" if mag_v >= 100.0 else f"{mag_v:g}x"
-        except Exception:
-            mag_lbl = f"{val_s}{pref_km or ''}×"
-            key_mag = f"{val_s}{pref_km or ''}x"
-        return (f"tem::{pdir_low}::{fno}::{key_mag}", f"FOV #{fno} · {mag_lbl}")
-
-    # 2. Dated TEM/STEM frames: `20251210 0008 HAADF.tif` + `20251210 0008 ColorMix-net.tif`
-    m_td = _RE_ORG_TEM_DATE.match(stem)
-    if m_td:
-        d8, fno = m_td.groups()
-        return (f"temd::{pdir_low}::{d8}::{fno}", f"FOV #{fno} · {d8[:4]}-{d8[4:6]}-{d8[6:]}")
-
-    # 3. Oxford EBSD / SEM-EDS hierarchical Specimen/Site directory stack
-    if "Specimen" in rel_norm or "specimen" in rel_norm:
-        m_sp = _RE_ORG_SITE_PATH.search(rel_norm)
-        if m_sp:
-            site_root, spec_n, site_n = m_sp.groups()
-            return (f"site::{site_root.lower()}", f"Specimen {spec_n} · Site {site_n}")
-
-    # 4. Oxford EBSD / SEM-EDS report files (`Project YYYYMMDD Specimen 1 Site 1 Map Data 1...`)
-    if "Site" in stem or "site" in stem:
-        m_sn = _RE_ORG_SITE_NAME.search(stem)
-        if m_sn and (modality in ("ebsd", "sem") or signal in ("ebsd", "eds", "sem")):
-            spec_n, site_n, map_n = m_sn.groups()
-            key = f"site::{pdir_low}::s{spec_n or '0'}::site{site_n}::m{map_n or '0'}"
-            title = f"SEM Site {site_n}" + (f" · Map {map_n}" if map_n else "")
-            return (key, title)
-
-    # 5. SEM Electron Image N
-    if stem.startswith(("Electron", "electron")):
-        m_ei = _RE_ORG_EI_NAME.match(stem)
-        if m_ei:
-            ei_n = m_ei.group(1)
-            return (f"sem_ei::{pdir_low}::{ei_n}", f"SEM Site #{ei_n}")
-
-    # 6. Olympus OM + DIR_measurements cross-folder pairing (`sample_100x.tif` <-> `DIR_measurements/.../sample_100x_v001_DIR_overlay.tif`)
-    if "dir_measurements/" in pdir_low:
-        idx_dm = pdir_low.find("/dir_measurements/")
-        root_before_dir = pdir_low[:idx_dm] if idx_dm != -1 else ""
-        m_dir = _RE_ORG_OM_DIR_OVERLAY.match(stem)
-        base = m_dir.group(1).strip() if m_dir else stem
-        return (f"om_dir::{root_before_dir}::{base.lower()}", f"OM {base[:34]}")
-
-    # 7. Olympus OM + MobileSAM `A_full_source.png` <-> `A_full_overlay.png`
-    if modality == "om" or signal in ("om", "overlay"):
-        m_pair = _RE_ORG_OM_STEM_PAIR.match(stem)
-        if m_pair:
-            base = m_pair.group(1).strip()
-            return (f"om_seg::{pdir_low}::{base.lower()}", f"OM {base[:34]}")
-
-    # 8. Olympus OM raw + 副本 / 副本测量 / 未偏光 (shares `om_dir::` key space so DIR_measurements overlays merge cleanly!)
-    if modality == "om":
-        base_om = _RE_ORG_OM_COPY_SUFFIX.sub("", stem).strip()
-        if base_om:
-            return (f"om_dir::{pdir_low}::{base_om.lower()}", f"OM {base_om[:34]}")
-
-    # 9. Standalone micrograph / plot / figure
-    return (f"single::{media_id}", stem[:42])
+    """Deterministically group same physical Field-of-View or multi-format figure family via `artifact_families`."""
+    return compute_media_family_key_and_title(
+        media_id,
+        name,
+        rel_path,
+        parent_dir,
+        modality,
+        signal,
+        file_id=file_id,
+        overrides=overrides,
+    )
 
 
 def _parse_sample_condition(rel_path: str, name: str, caption: str, project_id: str | None) -> tuple[str, str | None]:
@@ -3642,7 +3564,7 @@ def _shorten_instrument_label(vendor: str | None, model: str | None) -> str:
     return raw[:28]
 
 
-_ORGANIC_SNAPSHOT_CACHE: dict[str, tuple[tuple[int, str, int, int], dict[str, Any]]] = {}
+_ORGANIC_SNAPSHOT_CACHE: dict[str, tuple[tuple[int, str, int, int, int], dict[str, Any]]] = {}
 _RE_META_CAM_LEN = re.compile(r'"camera_length_mm"\s*:\s*([0-9.]+)')
 
 
@@ -3794,12 +3716,20 @@ def _get_organic_corpus_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         occ_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM media_occurrences;").fetchone()["c"])
     except sqlite3.OperationalError:
         occ_cnt = 0
-    ver_key = (int(sig_row["c"] or 0), str(sig_row["mx"] or ""), sl_cnt, occ_cnt)
+    ov_sig = 0
+    for ov_tbl in ("file_decisions", "project_entries", "artifact_overrides"):
+        try:
+            ov_sig = (ov_sig * 1009) + int(conn.execute(f"SELECT COUNT(*) AS c FROM {ov_tbl};").fetchone()["c"])
+        except sqlite3.OperationalError:
+            pass
+    ver_key = (int(sig_row["c"] or 0), str(sig_row["mx"] or ""), sl_cnt, occ_cnt, ov_sig)
 
     if db_file:
         cached = _ORGANIC_SNAPSHOT_CACHE.get(db_file)
         if cached and cached[0] == ver_key:
             return cached[1]
+
+    ov_reg = load_override_registry(conn)
 
     proj_meta: dict[str, dict[str, Any]] = {}
     children_of: dict[str, list[str]] = {}
@@ -3855,38 +3785,22 @@ def _get_organic_corpus_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
 
     total_raw_assets = len(rows)
 
-    # Step 1: Universal Deduplication by true full_sha256 FIRST, then content_hash, then (size_bytes, dhash)
-    def _rep_rank(r: sqlite3.Row) -> tuple[int, int, int, int]:
-        rel_l = str(r["rel_path"] or "").replace("\\", "/").lower()
-        nm = str(r["name"] or "")
-        is_mirror = 1 if ("/modified/" in rel_l or "副本" in nm or "- copy" in nm.lower()) else 0
-        has_cap = 0 if (str(r["verified_caption"] or "").strip() or str(r["inherited_caption"] or "").strip()) else 1
-        is_canon = 0 if int(r["is_canonical"] or 0) == 1 else 1
-        return (is_mirror, has_cap, is_canon, len(rel_l))
+    # Filter spam/QA/hidden-dot-dir/rejected media unless explicitly pinned by human/agent override
+    clean_rows = [
+        r
+        for r in rows
+        if (
+            ov_reg.is_human_or_agent_pinned(str(r["file_id"]))
+            or (
+                not ov_reg.is_rejected(str(r["file_id"]))
+                and not ov_reg.is_hidden_or_archived(str(r["file_id"]))
+                and not _is_media_spam_path(str(r["rel_path"] or ""))
+            )
+        )
+    ]
 
-    dedup_buckets: dict[str, list[sqlite3.Row]] = {}
-    for r in rows:
-        fsha = str(r["full_sha256"] or r["file_full_sha256"] or "").strip()
-        ch = str(r["content_hash"] or "").strip()
-        dh = str(r["dhash"] or "").strip()
-        sz = int(r["size_bytes"] or 0)
-        if fsha:
-            dk = f"fsha:{fsha}"
-        elif ch:
-            dk = f"sha:{ch}"
-        elif dh and sz > 0:
-            dk = f"dh:{sz}:{dh}"
-        else:
-            dk = f"id:{r['id']}"
-        dedup_buckets.setdefault(dk, []).append(r)
-
-    unique_rows: list[tuple[sqlite3.Row, int]] = []
-    for grp in dedup_buckets.values():
-        if len(grp) == 1:
-            unique_rows.append((grp[0], 0))
-        else:
-            grp_sorted = sorted(grp, key=_rep_rank)
-            unique_rows.append((grp_sorted[0], len(grp_sorted) - 1))
+    # Step 1: Universal Deduplication via unified `artifact_families` (`full_sha256` -> `content_hash` -> `(size, dhash)` -> `(name, size)`)
+    unique_rows = deduplicate_media_rows(clean_rows, overrides=ov_reg)
 
     # Step 1b: Batch-load multi-candidate media_occurrences (<2 ms!)
     occ_by_mid: dict[str, list[dict[str, Any]]] = {}
@@ -4086,7 +4000,16 @@ def _get_organic_corpus_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         coord_space = str(r["coordinate_space"] or "").strip() or _infer_coordinate_space(
             mod_l, name, rel_path, is_diffraction=(is_diff_meta or sig_code == "saed"), signal_code=sig_code
         )
-        fov_key, fov_title = _compute_fov_key_and_title(mid, name, rel_path, parent_dir, mod_l, sig_code)
+        fov_key, fov_title = _compute_fov_key_and_title(
+            mid,
+            name,
+            rel_path,
+            parent_dir,
+            mod_l,
+            sig_code,
+            file_id=str(r["file_id"]),
+            overrides=ov_reg,
+        )
         sample_cond, acq_date = _parse_sample_condition(rel_path, name, clean_cap or raw_ctx_hint, pid)
         mag_num, mag_label, scale_tier = _parse_magnification_scale(
             sig_code,

@@ -91,6 +91,27 @@ Background memory is **not** automatically injected. Call these core tools activ
    node --no-warnings "$CTL" reconcile --export-map
    ```
 
+---
+
+## Human-AI Project Entry Curation
+
+When the user pastes a **Project Entry Organization Prompt** (from Research Atlas's "复制给 AI 整理" button) or asks Codex to organize a project into clean semantic entries, manage `project_entries` via `scripts/atlas-ctl.mjs` (uses `http://127.0.0.1:8765/api/projects/{project_id}/entries` when up, with automatic Python CLI fallback):
+
+- **3-Tier Authority Rule (`human > agent > auto`)**:
+  - `origin="human"` is authoritative: **never overwrite** human-edited titles, summaries, `human_note`, pin/verify/archive state, or human-confirmed merges unless explicitly requested.
+  - `origin="agent"` overrides `auto` clustering and persists across re-indexing. Always pass `--origin agent` (default).
+  - `origin="auto"` entries may be renamed, summarized, or merged into clean semantic units (`workstream`, `deliverable`, `manual`, `dataset`, `session_group`); keep build/process intermediates out of top-level entries.
+- **Read-Only Workspace Safety**: Curation updates only `<ATLAS_HOME>/atlas.db`—never move, rename, or modify files inside user directories.
+- **CLI Workflow** (`entries-list`, `entries-upsert`, `entries-update`, `entries-merge`; aliases `entries list|upsert|update|merge`):
+  ```bash
+  CTL="$HOME/.codex/skills/research-atlas/scripts/atlas-ctl.mjs"
+  node --no-warnings "$CTL" entries-list <project_id>
+  node --no-warnings "$CTL" entries-upsert <project_id> --title "Entry Title" --entry-key "stable-key" --summary "Concise one-line scope." --file-ids "file-id-1,file-id-2" --origin agent
+  node --no-warnings "$CTL" entries-update <project_id> <entry_id> --summary "Updated scope." --add-file-ids "file-id-3" --origin agent
+  node --no-warnings "$CTL" entries-merge <project_id> --target <target_entry_id> --sources "<src_id_1>,<src_id_2>" --title "Canonical Title" --origin agent
+  ```
+- Run `entries-list` first to inspect current entries and `origin` values, apply targeted merges/upserts without touching `origin="human"` fields, and re-run `entries-list` to verify.
+
 ## Citation & Domain Hygiene
 - Cite exact coordinates: `conversation://<native_id>` (`step N`), `codex://threads/<native_id>` (`ord N`), and `file:///` paths.
 - Use `domain="all"`, `domain="general"`, or `domain="research"` to match the active workspace scope.

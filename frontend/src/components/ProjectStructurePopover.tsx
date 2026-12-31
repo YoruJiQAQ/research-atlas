@@ -13,9 +13,12 @@ import {
   Activity,
   ArrowRight,
   Bot,
+  Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Compass,
   ExternalLink,
   EyeOff,
@@ -27,7 +30,10 @@ import {
   Pin,
   RefreshCw,
   RotateCcw,
+  Search,
+  Sparkles,
   Target,
+  Trash2,
   X,
   ZoomIn,
   ZoomOut,
@@ -36,10 +42,16 @@ import { atlasApi } from "../lib/api";
 import {
   AGENT_META,
   cleanPreviewText,
+  copyToClipboard,
   EDGE_TYPE_LABELS,
   extractNormalizedExt,
+  formatDateTime,
+  formatDateWithRelative,
   formatHumanSummary,
   formatNumber,
+  formatRelativeTime,
+  formatShortDateRange,
+  isIsoRecentDays,
   isVisualPreviewableExt,
   resolveDeliverableRoleBadge,
   resolveFileThumbUrl,
@@ -51,6 +63,9 @@ import type {
   OpenActionKind,
 } from "../types/atlas";
 import type {
+  ActivityTimelineBucket,
+  ActivityTimelineItem,
+  ProjectEntryRecord,
   ProjectStructureAnchorRect,
   ProjectStructureResponse,
   ProjectStructureSummonPayload,
@@ -59,6 +74,7 @@ import type {
   StructureCardStack,
   StructureCrossProjectLink,
   StructureKeySessionItem,
+  StructureRecentActivityItem,
   ThemeMode,
 } from "../types/ui";
 import {
@@ -82,6 +98,7 @@ import {
   triggerUniversalPeek,
 } from "./UniversalFilePeek";
 import { dispatchOpenPaginatedPreview } from "./PaginatedDocumentModal";
+import { ProjectEntriesView, ProjectTimelineView } from "./ProjectEntriesWorkspace";
 
 /* ---------------------------------------------------------------------------
  * 0. Singleton Project Structure Store (Supports:
@@ -336,6 +353,7 @@ async function fetchFallbackStructure(
     rollout_ordinal: a.rollout_ordinal,
     source_coord: a.source_coord,
     is_user_correction: a.is_user_correction,
+    mtime_iso: a.created_at,
   }));
 
   const allFaceUp = [...codeCards, ...docCards, ...visualCards];
@@ -347,6 +365,7 @@ async function fetchFallbackStructure(
     short_label: detail.project.short_label,
     is_umbrella: detail.children.length > 0,
     total_files: adoptedRes.counts?.all ?? detail.project.file_count,
+    last_activity_at: detail.project.last_activity_at,
     branches,
     cross_project_links: crossLinks,
     key_sessions: keySessions,
@@ -674,6 +693,9 @@ interface SpatialBranchNode {
   hashLabel: string;
   color: string;
   hasTarget: boolean;
+  latestMtimeIso: string | null;
+  dateLabel: string;
+  recentCount7d: number;
   w: number;
   h: number;
   compact: SpatialCoords;
@@ -692,6 +714,10 @@ interface SpatialPillNode {
   branchColor: string;
   title: string;
   summary: string;
+  mtimeIso: string | null;
+  dateLabel: string;
+  isRecent7d: boolean;
+  subfolderLabel?: string | null;
   isTarget: boolean;
   isSubmittedFinal: boolean;
   fileId: string | null;
@@ -713,6 +739,8 @@ interface SpatialStackBadgeNode {
   branchId: string;
   label: string;
   versionLabel: string;
+  dateSpanLabel: string;
+  hasRecentInFolded: boolean;
   count: number;
   stackKind: string;
   topCards: StructureCardItem[];
@@ -735,6 +763,9 @@ interface SpatialFreestandingVisualNode {
   sourceLine?: number | null;
   title: string;
   summary: string;
+  mtimeIso: string | null;
+  dateLabel: string;
+  isRecent7d: boolean;
   ext: string;
   fileId: string | null;
   mediaId?: string | null;
@@ -887,41 +918,158 @@ function relaxPeripheralBoxes(
   }
 }
 
+function pickIsoFromRecord(rec: {
+  mtime_iso?: string | null;
+  updated_at?: string | null;
+  last_modified_at?: string | null;
+  created_at?: string | null;
+}): string | null {
+  const candidates = [rec.mtime_iso, rec.updated_at, rec.last_modified_at, rec.created_at];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) return c.trim();
+  }
+  return null;
+}
+
+function collectMinMaxIso(
+  isos: Array<string | null | undefined>
+): { oldest: string | null; latest: string | null } {
+  let oldestIso: string | null = null;
+  let oldestTs = Infinity;
+  let latestIso: string | null = null;
+  let latestTs = -Infinity;
+  for (const raw of isos) {
+    if (!raw) continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const ts = Date.parse(trimmed);
+    if (!Number.isFinite(ts)) continue;
+    if (ts < oldestTs) {
+      oldestTs = ts;
+      oldestIso = trimmed;
+    }
+    if (ts > latestTs) {
+      latestTs = ts;
+      latestIso = trimmed;
+    }
+  }
+  return { oldest: oldestIso, latest: latestIso };
+}
+
+function isJunkOrDraftCard(card: StructureCardItem): boolean {
+  const role = (card.deliverable_role || "").toLowerCase();
+  const tier = (card.verification_tier || "").toLowerCase();
+  return (
+    role === "ai_process_junk" ||
+    role === "ai_useful_draft" ||
+    role === "vendored_env" ||
+    tier === "regenerable" ||
+    tier === "ai_draft"
+  );
+}
+
+function resolveSubfolderLabel(
+  explicit?: string | null,
+  relPath?: string | null
+): string | null {
+  const trimmed = (explicit ?? "").trim();
+  if (trimmed && trimmed !== "." && trimmed !== "/") return trimmed;
+  if (!relPath) return null;
+  const norm = relPath.replace(/\\/g, "/");
+  const segs = norm.split("/").filter(Boolean);
+  if (segs.length <= 1) return null;
+  const parent = segs[segs.length - 2]?.trim();
+  if (!parent || parent === "." || parent === "..") return null;
+  return parent;
+}
+
+function selectVisibleBranchCards(
+  cards: StructureCardItem[],
+  limit: number,
+  targetFileId: string | null
+): StructureCardItem[] {
+  if (cards.length === 0 || limit <= 0) return [];
+  const deduped: StructureCardItem[] = [];
+  const seenKeys = new Set<string>();
+  for (const c of cards) {
+    const dedupeKey = c.name.trim().toLowerCase();
+    const isTgt = Boolean(c.is_target || (targetFileId && c.file_id === targetFileId));
+    if (!isTgt && seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    deduped.push(c);
+  }
+  if (deduped.length <= limit) return deduped;
+
+  const chosen = deduped.slice(0, limit);
+  const chosenIds = new Set(chosen.map((c) => c.file_id));
+
+  // Guarantee target & newest recent-7d cards never get sliced off by slot caps
+  const mustInclude: StructureCardItem[] = [];
+  for (const c of deduped.slice(limit)) {
+    const isTgt = Boolean(c.is_target || (targetFileId && c.file_id === targetFileId));
+    const isRec = isIsoRecentDays(pickIsoFromRecord(c), 7, c.is_recent_7d, c.days_ago);
+    if (isTgt || (isRec && mustInclude.length < 2)) {
+      mustInclude.push(c);
+    }
+  }
+  for (const extra of mustInclude) {
+    if (chosenIds.has(extra.file_id)) continue;
+    for (let i = chosen.length - 1; i >= 0; i -= 1) {
+      const cand = chosen[i];
+      const candProtected =
+        Boolean(cand.is_target || (targetFileId && cand.file_id === targetFileId)) ||
+        isIsoRecentDays(pickIsoFromRecord(cand), 7, cand.is_recent_7d, cand.days_ago);
+      if (!candProtected) {
+        chosenIds.delete(cand.file_id);
+        chosen[i] = extra;
+        chosenIds.add(extra.file_id);
+        break;
+      }
+    }
+  }
+  return chosen;
+}
+
 function buildSpatialTopology(
   data: ProjectStructureResponse,
   targetFileId: string | null
 ): SpatialTopologyGraph {
-  const HUB_W = 188;
+  const HUB_W = 196;
   const HUB_H = 66;
-  const BRANCH_W = 166;
-  const BRANCH_H = 40;
-  const PILL_W = 256;
-  const PILL_H = 50;
-  const STACK_W = 184;
-  const STACK_H = 54;
+  const BRANCH_W = 186;
+  const BRANCH_H = 52;
+  const PILL_W = 264;
+  const PILL_H = 64;
+  const STACK_W = 196;
+  const STACK_H = 66;
   const VIS_W = 260;
-  const VIS_H = 216;
+  const VIS_H = 234;
   const HINT_W = 202;
   const HINT_H = 64;
 
   const FULL_HUB_X = 46;
-  const FULL_BRANCH_X = 290;
-  const FULL_PILLS_X = 512;
-  const FULL_STACK_X = FULL_PILLS_X + PILL_W + 34; // 802 (leaves crisp lane for SVG curly brace)
+  const FULL_BRANCH_X = 296;
+  const FULL_PILLS_X = 534;
+  const FULL_STACK_X = FULL_PILLS_X + PILL_W + 34; // 832 (leaves crisp lane for SVG curly brace)
 
   const COMPACT_BRANCH_X = 16;
-  const COMPACT_PILLS_X = 198;
-  const COMPACT_STACK_X = COMPACT_PILLS_X + PILL_W + 30; // 484
+  const COMPACT_PILLS_X = 224;
+  const COMPACT_STACK_X = COMPACT_PILLS_X + PILL_W + 30; // 518
 
   // Ghoniem |V_vis| <= 28 strict sparsity budget:
-  // 1 Hub + <= 4 Branches + <= 10 Pills + <= 3 Stack Badges + <= 5 Freestanding Visuals + <= 4 Cross-Hints <= 27 nodes!
+  // 1 Hub + <= 4 Branches + <= 12 Pills + <= 3 Stack Badges + <= 5 Freestanding Visuals + <= 4 Cross-Hints
   interface RawGroup {
     id: string;
     hashLabel: string;
     color: string;
     rank: number;
     hasTarget: boolean;
+    latestMtimeIso: string | null;
+    oldestMtimeIso: string | null;
+    recentCount7d: number | null;
+    foldedIsVersions: boolean | null;
     cards: StructureCardItem[];
+    foldedItems: StructureCardItem[];
     suites: DataSuiteRecord[];
     sessions: StructureKeySessionItem[];
     stacks: StructureCardStack[];
@@ -938,6 +1086,8 @@ function buildSpatialTopology(
       seenSuiteIds.add(s.suite_id);
       return true;
     });
+    const branchPrimaryCards =
+      b.primary_items && b.primary_items.length > 0 ? b.primary_items : b.face_up_cards ?? [];
     groups.push({
       id: bid,
       hashLabel: shortenBranchTitle(rawLbl),
@@ -945,8 +1095,13 @@ function buildSpatialTopology(
       rank: branchUpstreamRank(rawLbl),
       hasTarget:
         Boolean(b.contains_target) ||
-        Boolean(b.face_up_cards?.some((c) => c.is_target || (targetFileId && c.file_id === targetFileId))),
-      cards: b.face_up_cards ?? [],
+        Boolean(branchPrimaryCards.some((c) => c.is_target || (targetFileId && c.file_id === targetFileId))),
+      latestMtimeIso: b.latest_mtime_iso ?? null,
+      oldestMtimeIso: b.oldest_mtime_iso ?? null,
+      recentCount7d: typeof b.recent_count_7d === "number" ? b.recent_count_7d : null,
+      foldedIsVersions: typeof b.folded_is_versions === "boolean" ? b.folded_is_versions : null,
+      cards: branchPrimaryCards,
+      foldedItems: b.folded_items ?? [],
       suites: uniqueSuites,
       sessions: [],
       stacks: b.card_stacks ?? [],
@@ -962,13 +1117,26 @@ function buildSpatialTopology(
     }
   );
   if (topSuites.length > 0 && groups.length < 4) {
+    const suiteIsoBounds = collectMinMaxIso(
+      topSuites.flatMap((s) => [
+        s.mtime_iso,
+        s.latest_mtime_iso,
+        s.oldest_mtime_iso,
+        ...(s.data_files ?? []).map((f) => f.mtime_iso),
+      ])
+    );
     groups.push({
       id: "data-suites-branch",
       hashLabel: "# 实验数据套装",
       color: "#2dd4bf",
       rank: 0,
       hasTarget: false,
+      latestMtimeIso: suiteIsoBounds.latest,
+      oldestMtimeIso: suiteIsoBounds.oldest,
+      recentCount7d: null,
+      foldedIsVersions: false,
       cards: [],
+      foldedItems: [],
       suites: topSuites,
       sessions: [],
       stacks: [],
@@ -978,15 +1146,43 @@ function buildSpatialTopology(
   }
 
   if (data.key_sessions && data.key_sessions.length > 0 && groups.length < 4) {
+    const dedupSessions: StructureKeySessionItem[] = [];
+    const seenConvIds = new Set<string>();
+    const seenTitleKeys = new Set<string>();
+    const seenTitleSnippetKeys = new Set<string>();
+    for (const s of data.key_sessions) {
+      const convId = (s.conversation_id || "").trim();
+      const agentNorm = (s.agent || "").trim().toLowerCase();
+      const titleNorm = cleanPreviewText(s.title || "").slice(0, 48).toLowerCase();
+      const snippetNorm = cleanPreviewText(s.summary || "").slice(0, 64).toLowerCase();
+      const titleKey = `${agentNorm}::${titleNorm}`;
+      const titleSnippetKey = `${agentNorm}::${titleNorm}::${snippetNorm}`;
+      if (convId && seenConvIds.has(convId)) continue;
+      if (titleNorm && seenTitleKeys.has(titleKey)) continue;
+      if (titleNorm && seenTitleSnippetKeys.has(titleSnippetKey)) continue;
+      if (convId) seenConvIds.add(convId);
+      if (titleNorm) {
+        seenTitleKeys.add(titleKey);
+        seenTitleSnippetKeys.add(titleSnippetKey);
+      }
+      dedupSessions.push(s);
+      if (dedupSessions.length >= 2) break;
+    }
+    const sessIsoBounds = collectMinMaxIso(dedupSessions.map((s) => pickIsoFromRecord(s)));
     groups.push({
       id: "sessions-decisions-branch",
       hashLabel: "# 关键对话",
       color: "#a78bfa",
       rank: 4,
       hasTarget: false,
+      latestMtimeIso: sessIsoBounds.latest,
+      oldestMtimeIso: sessIsoBounds.oldest,
+      recentCount7d: null,
+      foldedIsVersions: false,
       cards: [],
+      foldedItems: [],
       suites: [],
-      sessions: data.key_sessions.slice(0, 2),
+      sessions: dedupSessions,
       stacks: [],
     });
   }
@@ -1003,8 +1199,8 @@ function buildSpatialTopology(
     }
   }
 
-  const maxPerGroup = groups.length >= 4 ? 3 : 4;
-  const maxTotalPills = groups.length >= 4 ? 12 : 10;
+  const maxPerGroup = 5;
+  const maxTotalPills = 22;
   const branches: SpatialBranchNode[] = [];
   const pills: SpatialPillNode[] = [];
   const stacks: SpatialStackBadgeNode[] = [];
@@ -1022,6 +1218,9 @@ function buildSpatialTopology(
     priority: number;
     title: string;
     summary: string;
+    mtimeIso: string | null;
+    dateLabel: string;
+    isRecent7d: boolean;
     ext: string;
     fileId: string | null;
     mediaId?: string | null;
@@ -1062,9 +1261,10 @@ function buildSpatialTopology(
       maxSuitesForBranch
     );
     const faceCardSlots = Math.max(confirmedCards.length, maxPerGroup - chosenSuites.length);
+    const visibleCards = selectVisibleBranchCards(grp.cards, faceCardSlots, targetFileId);
 
-    // A) Face-up file cards (confirmed & primary deliverables lead!)
-    for (const card of grp.cards.slice(0, faceCardSlots)) {
+    // A) Face-up file cards (confirmed, target & recent deliverables lead!)
+    for (const card of visibleCards) {
       if (pills.length + groupPillNodes.length >= maxTotalPills) break;
       const ext = extractNormalizedExt(card.ext || card.name);
       const summary = formatHumanSummary({
@@ -1085,6 +1285,12 @@ function buildSpatialTopology(
       });
       const isTarget = Boolean(card.is_target || (targetFileId && card.file_id === targetFileId));
       const isSubmitted = roleSpec.tone === "submitted_final";
+      const cardIso = pickIsoFromRecord(card);
+      const cardDateLabel = formatDateWithRelative(cardIso, {
+        dateYmd: card.date_ymd,
+        daysAgo: card.days_ago,
+      });
+      const cardIsRecent7d = isIsoRecentDays(cardIso, 7, card.is_recent_7d, card.days_ago);
       const thumb360 = resolveFileThumbUrl({
         thumbUrl: card.thumb_url,
         fileId: card.file_id,
@@ -1110,6 +1316,10 @@ function buildSpatialTopology(
         branchColor: grp.color,
         title: card.name,
         summary,
+        mtimeIso: cardIso,
+        dateLabel: cardDateLabel,
+        isRecent7d: cardIsRecent7d,
+        subfolderLabel: card.subfolder_label?.trim() || null,
         isTarget,
         isSubmittedFinal: isSubmitted,
         fileId: card.file_id,
@@ -1173,6 +1383,9 @@ function buildSpatialTopology(
           priority: prio,
           title: card.name,
           summary,
+          mtimeIso: cardIso,
+          dateLabel: cardDateLabel,
+          isRecent7d: cardIsRecent7d,
           ext,
           fileId: card.file_id,
           mediaId: card.media_id,
@@ -1202,6 +1415,20 @@ function buildSpatialTopology(
       const astLine =
         st.script_files?.find((s) => s.source_line)?.source_line ??
         (fid ? astLineByFileId.get(fid) ?? null : null);
+      const suiteIsoRange = collectMinMaxIso([
+        st.mtime_iso,
+        st.latest_mtime_iso,
+        primaryPlot?.mtime_iso,
+        primaryData?.mtime_iso,
+        ...(st.data_files ?? []).map((f) => f.mtime_iso),
+        ...(st.paired_plot_files ?? []).map((f) => f.mtime_iso),
+      ]);
+      const suiteIso = st.mtime_iso || st.latest_mtime_iso || suiteIsoRange.latest;
+      const suiteDateLabel = formatDateWithRelative(suiteIso, {
+        dateYmd: st.date_ymd,
+        daysAgo: st.days_ago,
+      });
+      const suiteIsRecent7d = isIsoRecentDays(suiteIso, 7, st.is_recent_7d, st.days_ago);
 
       const thumb360 = resolveFileThumbUrl({
         thumbUrl: st.curve_thumb_url || primaryPlot?.thumb_url,
@@ -1224,6 +1451,9 @@ function buildSpatialTopology(
         branchColor: grp.color,
         title: st.specimen_label,
         summary: st.params_label,
+        mtimeIso: suiteIso,
+        dateLabel: suiteDateLabel,
+        isRecent7d: suiteIsRecent7d,
         isTarget: Boolean(targetFileId && memberIds.includes(targetFileId)),
         isSubmittedFinal: false,
         fileId: fid,
@@ -1245,6 +1475,17 @@ function buildSpatialTopology(
         (st.paired_plot_files?.length ?? 0) > 0 && st.has_paired_plot !== false;
       if (hasRealPairedPlot && thumb960) {
         const hasAstScript = Boolean((st.script_files?.length ?? 0) > 0 || astLine);
+        const plotIso = primaryPlot?.mtime_iso || suiteIso;
+        const plotDateLabel = formatDateWithRelative(plotIso, {
+          dateYmd: primaryPlot?.date_ymd ?? st.date_ymd,
+          daysAgo: primaryPlot?.days_ago ?? st.days_ago,
+        });
+        const plotIsRecent7d = isIsoRecentDays(
+          plotIso,
+          7,
+          primaryPlot?.is_recent_7d ?? st.is_recent_7d,
+          primaryPlot?.days_ago ?? st.days_ago
+        );
         visualCandidates.push({
           id: `vis-suite-${st.suite_id}`,
           sourcePillId: pillId,
@@ -1259,6 +1500,9 @@ function buildSpatialTopology(
           priority: 62,
           title: `${st.specimen_label} · 结果曲线`,
           summary: st.params_label,
+          mtimeIso: plotIso,
+          dateLabel: plotDateLabel,
+          isRecent7d: plotIsRecent7d,
           ext: primaryPlot?.ext || ".png",
           fileId: fid,
           absPath: primaryPlot?.abs_path || pillNode.absPath,
@@ -1283,6 +1527,12 @@ function buildSpatialTopology(
           : "#";
       const agentKey = (sess.agent || "antigravity") as keyof typeof AGENT_META;
       const agentInfo = AGENT_META[agentKey] ?? AGENT_META.antigravity;
+      const sessIso = pickIsoFromRecord(sess);
+      const sessDateLabel = formatDateWithRelative(sessIso, {
+        dateYmd: sess.date_ymd,
+        daysAgo: sess.days_ago,
+      });
+      const sessIsRecent7d = isIsoRecentDays(sessIso, 7, sess.is_recent_7d, sess.days_ago);
       const pillId = `pill-sess-${sess.conversation_id}-${coordVal ?? 0}`;
       groupPillNodes.push({
         id: pillId,
@@ -1292,6 +1542,9 @@ function buildSpatialTopology(
           sess.title
         )}`,
         summary: cleanPreviewText(sess.summary || "点击直达对话决策回合"),
+        mtimeIso: sessIso,
+        dateLabel: sessDateLabel,
+        isRecent7d: sessIsRecent7d,
         isTarget: false,
         isSubmittedFinal: Boolean(sess.is_user_correction),
         fileId: null,
@@ -1310,6 +1563,7 @@ function buildSpatialTopology(
 
     if (groupPillNodes.length === 0 && grp.stacks.length > 0 && grp.stacks[0].top_cards?.[0]) {
       const topC = grp.stacks[0].top_cards[0];
+      const topCIso = pickIsoFromRecord(topC);
       groupPillNodes.push({
         id: `pill-stacktop-${topC.file_id}`,
         branchId: grp.id,
@@ -1321,6 +1575,12 @@ function buildSpatialTopology(
           ext: topC.ext,
           relPath: topC.rel_path,
         }),
+        mtimeIso: topCIso,
+        dateLabel: formatDateWithRelative(topCIso, {
+          dateYmd: topC.date_ymd,
+          daysAgo: topC.days_ago,
+        }),
+        isRecent7d: isIsoRecentDays(topCIso, 7, topC.is_recent_7d, topC.days_ago),
         isTarget: false,
         isSubmittedFinal: false,
         fileId: topC.file_id,
@@ -1370,11 +1630,30 @@ function buildSpatialTopology(
     const branchFullY = fullClusterTop + fullClusterH * 0.5 - BRANCH_H * 0.5;
     const branchCompactY = compactClusterTop + Math.min(8, Math.max(0, (compactClusterH - BRANCH_H) * 0.5));
 
+    const fallbackBranchRange = collectMinMaxIso([
+      grp.latestMtimeIso,
+      grp.oldestMtimeIso,
+      ...groupPillNodes.map((p) => p.mtimeIso),
+      ...grp.stacks.flatMap((s) => [
+        s.latest_mtime_iso,
+        s.oldest_mtime_iso,
+        ...(s.top_cards ?? []).map((c) => pickIsoFromRecord(c)),
+      ]),
+    ]);
+    const branchLatestIso = grp.latestMtimeIso || fallbackBranchRange.latest;
+    const branchRecent7d =
+      grp.recentCount7d !== null
+        ? grp.recentCount7d
+        : groupPillNodes.filter((p) => p.isRecent7d).length;
+
     branches.push({
       id: grp.id,
       hashLabel: grp.hashLabel,
       color: grp.color,
       hasTarget: grp.hasTarget,
+      latestMtimeIso: branchLatestIso,
+      dateLabel: formatDateWithRelative(branchLatestIso),
+      recentCount7d: branchRecent7d,
       w: BRANCH_W,
       h: BRANCH_H,
       full: { x: FULL_BRANCH_X, y: branchFullY, z: 0, scale: 1 },
@@ -1382,56 +1661,144 @@ function buildSpatialTopology(
       pillIds: groupPillNodes.map((p) => p.id),
     });
 
-    // Attach `} N 个版本` / 3D Stacked Playing-Card Badge (max 3 stacks)
-    if (stacks.length < 3 && (grp.stacks.length > 0 || grp.suites.some((s) => s.total_count > 1))) {
-      if (grp.stacks.length > 0) {
-        const totalFolded = grp.stacks.reduce((acc, s) => acc + (s.count || 0), 0);
-        const primaryStack = grp.stacks[0];
-        const mergedTopCards = grp.stacks.flatMap((s) => s.top_cards ?? []).slice(0, 8);
-        const isVer = primaryStack.stack_kind === "version_history";
-        stacks.push({
-          id: `stack-${grp.id}-${primaryStack.stack_id}`,
-          branchId: grp.id,
-          label: primaryStack.label,
-          versionLabel: isVer ? `${formatNumber(totalFolded)} 个旧版` : `另外 ${formatNumber(totalFolded)} 份`,
-          count: totalFolded,
-          stackKind: primaryStack.stack_kind,
-          topCards: mergedTopCards,
-          braceSpanFull: Math.max(44, fullClusterH),
-          braceSpanCompact: Math.max(44, compactClusterH),
-          w: STACK_W,
-          h: STACK_H,
-          full: {
-            x: FULL_STACK_X,
-            y: fullClusterTop + fullClusterH * 0.5 - STACK_H * 0.5,
-            z: 0,
-            scale: 1,
-          },
-          compact: {
-            x: COMPACT_STACK_X,
-            y: compactClusterTop + compactClusterH * 0.5 - STACK_H * 0.5,
-            z: 0,
-            scale: 0.92,
-          },
-        });
+    // Attach folded deck stack badge (max 4 stacks, returning ALL deduplicated folded_items with real deliverables first!)
+    const hasFoldedSource =
+      grp.stacks.length > 0 || grp.foldedItems.length > 0 || grp.suites.some((s) => s.total_count > 1);
+    if (stacks.length < 4 && hasFoldedSource) {
+      if (grp.stacks.length > 0 || grp.foldedItems.length > 0) {
+        const primaryStack = grp.stacks[0] ?? null;
+        const visibleFileIds = new Set(
+          groupPillNodes.map((p) => p.fileId).filter((v): v is string => Boolean(v))
+        );
+        const visibleNameKeys = new Set(
+          groupPillNodes.map((p) => p.title.trim().toLowerCase())
+        );
+
+        const rawFoldedPool: StructureCardItem[] = [
+          ...grp.foldedItems,
+          ...grp.stacks.flatMap((s) => s.folded_items ?? []),
+          ...grp.stacks.flatMap((s) => s.top_cards ?? []),
+        ];
+
+        const seenFoldedIds = new Set<string>();
+        const seenFoldedNames = new Set<string>();
+        const filteredFolded: StructureCardItem[] = [];
+        for (const sc of rawFoldedPool) {
+          const fid = (sc.file_id || "").trim();
+          const nk = (sc.name || "").trim().toLowerCase();
+          if (visibleFileIds.has(fid) || (nk && visibleNameKeys.has(nk))) continue;
+          if ((fid && seenFoldedIds.has(fid)) || (nk && seenFoldedNames.has(nk))) continue;
+          if (fid) seenFoldedIds.add(fid);
+          if (nk) seenFoldedNames.add(nk);
+          filteredFolded.push(sc);
+          if (filteredFolded.length >= 64) break;
+        }
+        if (filteredFolded.length === 0) {
+          for (const sc of rawFoldedPool) {
+            const fid = (sc.file_id || "").trim();
+            const nk = (sc.name || "").trim().toLowerCase();
+            if ((fid && seenFoldedIds.has(fid)) || (nk && seenFoldedNames.has(nk))) continue;
+            if (fid) seenFoldedIds.add(fid);
+            if (nk) seenFoldedNames.add(nk);
+            filteredFolded.push(sc);
+            if (filteredFolded.length >= 64) break;
+          }
+        }
+
+        // Stable-partition real deliverables strictly ahead of AI draft / regenerable junk so cover shows a real deliverable
+        const realFolded = filteredFolded.filter((c) => !isJunkOrDraftCard(c));
+        const junkFolded = filteredFolded.filter((c) => isJunkOrDraftCard(c));
+        const mergedTopCards = [...realFolded, ...junkFolded];
+
+        const stackSum = grp.stacks.reduce((acc, s) => acc + (s.count || 0), 0);
+        const totalFolded = Math.max(stackSum, mergedTopCards.length);
+        const foldedIsVersions =
+          grp.foldedIsVersions !== null
+            ? grp.foldedIsVersions
+            : typeof primaryStack?.folded_is_versions === "boolean"
+              ? primaryStack.folded_is_versions
+              : grp.stacks.length > 0 && grp.stacks.every((s) => s.stack_kind === "version_history");
+        const stackIsoRange = collectMinMaxIso([
+          ...grp.stacks.flatMap((s) => [s.oldest_mtime_iso, s.latest_mtime_iso]),
+          ...mergedTopCards.map((c) => pickIsoFromRecord(c)),
+        ]);
+        const stackOldest = stackIsoRange.oldest || grp.oldestMtimeIso;
+        const stackLatest = stackIsoRange.latest || grp.latestMtimeIso;
+        const dateSpanLabel = formatShortDateRange(stackOldest, stackLatest);
+        const hasRecentInFolded =
+          grp.stacks.some(
+            (s) => (s.recent_count_7d ?? 0) > 0 || isIsoRecentDays(s.latest_mtime_iso, 7)
+          ) ||
+          mergedTopCards.some((c) =>
+            isIsoRecentDays(pickIsoFromRecord(c), 7, c.is_recent_7d, c.days_ago)
+          );
+
+        if (totalFolded > 0) {
+          stacks.push({
+            id: `stack-${grp.id}-${primaryStack?.stack_id ?? "folded"}`,
+            branchId: grp.id,
+            label: primaryStack?.label || "其余文件",
+            versionLabel: foldedIsVersions
+              ? `${formatNumber(totalFolded)} 个旧版`
+              : `另外 ${formatNumber(totalFolded)} 份`,
+            dateSpanLabel,
+            hasRecentInFolded,
+            count: totalFolded,
+            stackKind: primaryStack?.stack_kind || "raw_bulk",
+            topCards: mergedTopCards,
+            braceSpanFull: Math.max(44, fullClusterH),
+            braceSpanCompact: Math.max(44, compactClusterH),
+            w: STACK_W,
+            h: STACK_H,
+            full: {
+              x: FULL_STACK_X,
+              y: fullClusterTop + fullClusterH * 0.5 - STACK_H * 0.5,
+              z: 0,
+              scale: 1,
+            },
+            compact: {
+              x: COMPACT_STACK_X,
+              y: compactClusterTop + compactClusterH * 0.5 - STACK_H * 0.5,
+              z: 0,
+              scale: 0.92,
+            },
+          });
+        }
       } else {
         const suite = grp.suites.find((s) => s.total_count > 1);
         if (suite) {
-          const suiteTopCards: StructureCardItem[] = (suite.data_files || []).slice(0, 8).map((df) => ({
+          const suiteTopCards: StructureCardItem[] = (suite.data_files || []).slice(0, 48).map((df) => ({
             file_id: df.file_id,
             name: df.name,
             rel_path: df.rel_path,
             abs_path: df.abs_path,
             ext: df.ext || ".csv",
             size_bytes: df.size_bytes,
+            mtime_iso: df.mtime_iso,
+            date_ymd: df.date_ymd,
+            days_ago: df.days_ago,
+            is_recent_7d: df.is_recent_7d,
             human_summary: df.human_summary || `${suite.specimen_label} · ${suite.params_label}`,
             thumb_url: df.thumb_url || suite.curve_thumb_url,
           }));
+          const suiteRange = collectMinMaxIso([
+            suite.oldest_mtime_iso,
+            suite.latest_mtime_iso,
+            suite.mtime_iso,
+            ...suiteTopCards.map((c) => c.mtime_iso),
+          ]);
+          const suiteDateSpan = formatShortDateRange(suiteRange.oldest, suiteRange.latest);
+          const suiteHasRecent =
+            isIsoRecentDays(suite.mtime_iso || suite.latest_mtime_iso, 7, suite.is_recent_7d, suite.days_ago) ||
+            suiteTopCards.some((c) => isIsoRecentDays(c.mtime_iso, 7, c.is_recent_7d, c.days_ago));
+
           stacks.push({
             id: `stack-suite-${suite.suite_id}`,
             branchId: grp.id,
             label: "同组实验数据表",
             versionLabel: `${formatNumber(suite.total_count)} 组数据`,
+            dateSpanLabel: suiteDateSpan,
+            hasRecentInFolded: suiteHasRecent,
             count: suite.total_count,
             stackKind: "raw_bulk",
             topCards: suiteTopCards,
@@ -1568,6 +1935,12 @@ function buildSpatialTopology(
             name: kr.name,
             width: 960,
           }) || "";
+        const krIso = pickIsoFromRecord(kr);
+        const krDateLabel = formatDateWithRelative(krIso, {
+          dateYmd: kr.date_ymd,
+          daysAgo: kr.days_ago,
+        });
+        const krIsRecent7d = isIsoRecentDays(krIso, 7, kr.is_recent_7d, kr.days_ago);
         const cardFromKr: StructureCardItem = {
           file_id: kr.file_id,
           name: kr.name,
@@ -1575,7 +1948,10 @@ function buildSpatialTopology(
           abs_path: kr.abs_path ?? null,
           ext: kr.ext ?? ext,
           size_bytes: kr.size_bytes ?? null,
-          mtime_iso: kr.mtime_iso ?? null,
+          mtime_iso: krIso,
+          date_ymd: kr.date_ymd ?? null,
+          days_ago: kr.days_ago ?? null,
+          is_recent_7d: krIsRecent7d,
           human_summary: summary,
           thumb_url: thumb960,
           role_badge: kr.role_badge ?? kr.evidence_badge,
@@ -1614,6 +1990,9 @@ function buildSpatialTopology(
           priority: kr.is_confirmed ? 300 : kr.evidence_tier === "provenance_backed" ? 200 : 100,
           title: kr.name,
           summary,
+          mtimeIso: krIso,
+          dateLabel: krDateLabel,
+          isRecent7d: krIsRecent7d,
           ext,
           fileId: kr.file_id,
           mediaId: kr.media_id ?? null,
@@ -1647,19 +2026,19 @@ function buildSpatialTopology(
       .sort((a, b) => a.sourceYFull - b.sourceYFull);
   }
 
-  const VIS_BOX_H = 228;
+  const VIS_BOX_H = 244;
   const colNextYFull = [54, 96];
   let compactVisNextY = 20;
   const anyBranchHasStacks = stacks.length > 0;
-  // Strict non-overlapping X-columns (>= 88px past STACK_W right edge!)
+  // Strict non-overlapping X-columns (>= 84px past STACK_W right edge!)
   const fullVisualBaseCol0X = anyBranchHasStacks
-    ? FULL_STACK_X + STACK_W + 88
-    : FULL_PILLS_X + PILL_W + 88;
-  const fullVisualBaseCol1X = fullVisualBaseCol0X + VIS_W + 48;
+    ? FULL_STACK_X + STACK_W + 84
+    : FULL_PILLS_X + PILL_W + 84;
+  const fullVisualBaseCol1X = fullVisualBaseCol0X + VIS_W + 44;
   const compactScale = 0.72;
   const compactVisualX = anyBranchHasStacks
-    ? Math.round(COMPACT_STACK_X + STACK_W * 0.92 + 68)
-    : COMPACT_PILLS_X + PILL_W + 68;
+    ? Math.round(COMPACT_STACK_X + STACK_W * 0.92 + 64)
+    : COMPACT_PILLS_X + PILL_W + 64;
 
   const coreTreeFullObstacles: AabbBox[] = [
     { x: hub.full.x, y: hub.full.y, w: HUB_W, h: HUB_H },
@@ -1709,6 +2088,9 @@ function buildSpatialTopology(
     sourceLine: vc.sourceLine,
     title: vc.title,
     summary: vc.summary,
+    mtimeIso: vc.mtimeIso,
+    dateLabel: vc.dateLabel,
+    isRecent7d: vc.isRecent7d,
     ext: vc.ext,
     fileId: vc.fileId,
     mediaId: vc.mediaId,
@@ -1792,7 +2174,7 @@ function buildSpatialTopology(
     ...branches.map((b) => ({ x: b.compact.x, y: b.compact.y, w: b.w, h: b.h })),
     ...pills.map((p) => ({ x: p.compact.x, y: p.compact.y, w: p.w, h: p.h })),
     ...stacks.map((s) => ({ x: s.compact.x, y: s.compact.y, w: s.w * 0.92, h: s.h * 0.92 })),
-    ...visuals.map((v) => ({ x: v.compact.x, y: v.compact.y, w: v.w * 0.7, h: v.h * 0.7 })),
+    ...visuals.map((v) => ({ x: v.compact.x, y: v.compact.y, w: v.w * compactScale, h: VIS_BOX_H * compactScale })),
   ];
 
   // Dedicated Far-Left Lane (`x = hub.full.x - HINT_W - 68`) in Full Mode + Clean Bottom Band in Compact Mode
@@ -2032,7 +2414,7 @@ const SpatialPillCard = memo(function SpatialPillCard({
           absPath: c.abs_path,
           ext: c.ext,
           sizeBytes: c.size_bytes,
-          mtimeIso: c.mtime_iso,
+          mtimeIso: node.mtimeIso || c.mtime_iso,
           projectId,
           projectName,
           humanSummary: c.human_summary,
@@ -2052,6 +2434,7 @@ const SpatialPillCard = memo(function SpatialPillCard({
           relPath: node.relPath,
           absPath: node.absPath,
           ext: node.ext,
+          mtimeIso: node.mtimeIso,
           projectId,
           projectName,
           humanSummary: st.params_label,
@@ -2112,16 +2495,18 @@ const SpatialPillCard = memo(function SpatialPillCard({
           : isHighlightedByVisual
             ? "border-amber-400/85 bg-amber-500/10"
             : node.isSubmittedFinal
-              ? "border-emerald-500/55 border-l-[3px] border-l-emerald-400 bg-[var(--atlas-surface)] hover:border-emerald-400"
-              : "border-[var(--atlas-border-strong)]/80 bg-[var(--atlas-surface)]/95 hover:border-[var(--atlas-accent)]"
+              ? "border-emerald-500/55 border-l-[3px] border-l-emerald-500 [.dark_&]:border-l-emerald-400 bg-[var(--atlas-surface)] hover:border-emerald-400"
+              : node.isRecent7d
+                ? "border-emerald-500/45 [.dark_&]:border-emerald-400/40 bg-[var(--atlas-surface)]/95 hover:border-emerald-500 [.dark_&]:hover:border-emerald-400"
+                : "border-[var(--atlas-border-strong)]/80 bg-[var(--atlas-surface)]/95 hover:border-[var(--atlas-accent)]"
       }`}
     >
       {node.payload.kind === "session" ? (
-        <div className="w-8 h-7 rounded-[6px] bg-violet-500/15 border border-violet-400/35 flex items-center justify-center shrink-0 text-violet-400">
+        <div className="w-8 h-8 rounded-[6px] bg-violet-500/15 border border-violet-400/35 flex items-center justify-center shrink-0 text-violet-600 [.dark_&]:text-violet-300">
           <Bot className="w-3.5 h-3.5" />
         </div>
       ) : node.payload.kind === "suite" ? (
-        <div className="w-9 h-7 rounded-[6px] bg-teal-500/15 border border-teal-400/35 flex items-center justify-center shrink-0 text-teal-400">
+        <div className="w-9 h-8 rounded-[6px] bg-teal-500/15 border border-teal-400/35 flex items-center justify-center shrink-0 text-teal-600 [.dark_&]:text-teal-300">
           <Activity className="w-3.5 h-3.5" />
         </div>
       ) : (
@@ -2133,18 +2518,18 @@ const SpatialPillCard = memo(function SpatialPillCard({
           relPath={node.relPath}
           absPath={node.absPath}
           projectId={projectId}
-          widthPx={42}
-          heightPx={30}
+          widthPx={44}
+          heightPx={34}
           showExtBadge={false}
         />
       )}
 
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1">
-          {node.isSubmittedFinal && (
+        <div className="flex items-center gap-1 leading-tight">
+          {(node.isSubmittedFinal || (lod === "far" && node.isRecent7d)) && (
             <span
-              className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
-              title="已核定定稿 / 对话结论"
+              className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+              title={node.isSubmittedFinal ? "已核定定稿 / 对话结论" : "近期更新"}
             />
           )}
           {node.payload.kind === "file" && Boolean(node.thumbUrl) && (
@@ -2159,15 +2544,38 @@ const SpatialPillCard = memo(function SpatialPillCard({
             {node.title}
           </span>
           {showAstBadge && (
-            <span className="px-1 py-0 rounded font-mono text-[8.5px] bg-amber-500/20 text-amber-300 border border-amber-400/35 shrink-0">
+            <span className="px-1 py-0 rounded font-mono text-[8.5px] bg-amber-500/15 text-amber-800 [.dark_&]:text-amber-300 border border-amber-500/35 shrink-0">
               {node.astLineBadge}
             </span>
           )}
         </div>
         {/* Furnas & Bederson Semantic Zoom LOD: hide micro-text sub-captions when zoomed out (lod === 'far')! */}
         {lod !== "far" && (
-          <div className="text-[10px] text-[var(--atlas-ink-muted)] truncate">
+          <div className="mt-0.5 text-[10px] leading-tight text-[var(--atlas-ink-muted)] truncate">
             {lod === "near" && node.relPath ? node.relPath : node.summary}
+          </div>
+        )}
+        {lod !== "far" && node.dateLabel && (
+          <div
+            title={node.mtimeIso ? `修改时间：${formatDateTime(node.mtimeIso)}` : undefined}
+            className={`mt-0.5 flex items-center gap-1 text-[9.5px] font-mono tabular-nums leading-tight truncate ${
+              node.isRecent7d
+                ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                : "text-[var(--atlas-ink-muted)]"
+            }`}
+          >
+            {node.isRecent7d && (
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                aria-hidden="true"
+              />
+            )}
+            <span className="truncate">{node.dateLabel}</span>
+            {node.subfolderLabel && (
+              <span className="text-[var(--atlas-ink-muted)] font-sans font-normal truncate max-w-[74px] shrink-0">
+                · {node.subfolderLabel}
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -2196,7 +2604,8 @@ const CurlyStackClusterBadge = memo(function CurlyStackClusterBadge({
   projectId,
   projectName,
   isDragging,
-  onOpenVersionTab,
+  isExpanded,
+  onToggleExpand,
   onNodePointerDown,
   shouldSuppressClick,
 }: {
@@ -2206,7 +2615,8 @@ const CurlyStackClusterBadge = memo(function CurlyStackClusterBadge({
   projectId: string;
   projectName: string;
   isDragging: boolean;
-  onOpenVersionTab: () => void;
+  isExpanded: boolean;
+  onToggleExpand: (stackNode: SpatialStackBadgeNode, anchorRect: ProjectStructureAnchorRect) => void;
   onNodePointerDown: (nodeId: string, e: React.PointerEvent<HTMLElement>) => void;
   shouldSuppressClick: () => boolean;
 }) {
@@ -2238,6 +2648,7 @@ const CurlyStackClusterBadge = memo(function CurlyStackClusterBadge({
             absPath: c.abs_path,
             ext: c.ext,
             sizeBytes: c.size_bytes,
+            mtimeIso: pickIsoFromRecord(c),
             projectId,
             projectName,
             humanSummary: c.human_summary,
@@ -2308,6 +2719,7 @@ const CurlyStackClusterBadge = memo(function CurlyStackClusterBadge({
               absPath: activeCard.abs_path,
               ext: activeCard.ext,
               sizeBytes: activeCard.size_bytes,
+              mtimeIso: pickIsoFromRecord(activeCard),
               projectId,
               projectName,
               humanSummary: activeCard.human_summary,
@@ -2346,25 +2758,36 @@ const CurlyStackClusterBadge = memo(function CurlyStackClusterBadge({
         <div
           role="button"
           tabIndex={0}
+          data-stack-trigger-id={stackNode.id}
+          aria-expanded={isExpanded}
           onClick={() => {
             if (shouldSuppressClick()) return;
-            onOpenVersionTab();
+            const rect = toRectSnapshot(elRef.current);
+            if (rect) onToggleExpand(stackNode, rect);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") onOpenVersionTab();
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              const rect = toRectSnapshot(elRef.current);
+              if (rect) onToggleExpand(stackNode, rect);
+            }
           }}
-          className="relative z-10 w-full h-full rounded-[9px] border border-amber-400/50 bg-[var(--atlas-surface)] hover:border-amber-400 px-2.5 py-1 flex flex-col justify-center"
+          className={`relative z-10 w-full h-full rounded-[9px] border bg-[var(--atlas-surface)] px-2.5 py-1.5 flex flex-col justify-center transition-colors ${
+            isExpanded
+              ? "border-[var(--atlas-accent)] ring-2 ring-[var(--atlas-accent)]/35"
+              : "border-amber-500/45 [.dark_&]:border-amber-400/50 hover:border-amber-500 [.dark_&]:hover:border-amber-400"
+          }`}
         >
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[10px] font-mono font-semibold text-amber-500 dark:text-amber-300 truncate">
+          <div className="flex items-center justify-between gap-1 leading-tight">
+            <span className="text-[10px] font-mono font-semibold text-amber-700 [.dark_&]:text-amber-300 truncate">
               {stackNode.versionLabel}
             </span>
             {lod !== "far" && cards.length > 1 && (
               <span
                 data-deck-z-scrubber="true"
                 onClick={(e) => e.stopPropagation()}
-                title="滚轮或点击沿 Z 轴翻牌速览"
-                className="inline-flex items-center gap-0.5 font-mono text-[9px] text-[var(--atlas-ink-muted)]"
+                title="滚轮或点击切换预览文件"
+                className="inline-flex items-center gap-0.5 font-mono text-[9px] text-[var(--atlas-ink-muted)] shrink-0"
               >
                 <button
                   type="button"
@@ -2389,13 +2812,329 @@ const CurlyStackClusterBadge = memo(function CurlyStackClusterBadge({
             )}
           </div>
           {lod !== "far" && (
-            <div className="mt-0.5 text-[9.5px] font-mono text-[var(--atlas-ink-secondary)] truncate">
+            <div className="mt-0.5 text-[9.5px] leading-tight font-mono text-[var(--atlas-ink-secondary)] truncate">
               {activeCard ? activeCard.name : stackNode.label}
+            </div>
+          )}
+          {lod !== "far" && (stackNode.dateSpanLabel || stackNode.hasRecentInFolded) && (
+            <div className="mt-0.5 flex items-center gap-1 text-[9px] leading-tight font-mono tabular-nums truncate">
+              {stackNode.dateSpanLabel && (
+                <span className="text-[var(--atlas-ink-muted)] truncate">
+                  {stackNode.dateSpanLabel}
+                </span>
+              )}
+              {stackNode.hasRecentInFolded && (
+                <span className="inline-flex items-center gap-1 text-emerald-700 [.dark_&]:text-emerald-300 font-medium shrink-0">
+                  {stackNode.dateSpanLabel ? "·" : null}
+                  <span>含近期新增</span>
+                </span>
+              )}
             </div>
           )}
         </div>
       </div>
     </div>
+  );
+});
+
+/* Scrollable Borderless-Feel Folded Stack File List Popover (Displays ALL returned folded_items) */
+const FoldedStackListPopover = memo(function FoldedStackListPopover({
+  stackNode,
+  anchorRect,
+  isDark,
+  projectId,
+  projectName,
+  onSelectCard,
+  onOpenVersionTab,
+  onClose,
+}: {
+  stackNode: SpatialStackBadgeNode;
+  anchorRect: ProjectStructureAnchorRect;
+  isDark: boolean;
+  projectId: string;
+  projectName: string;
+  onSelectCard: (card: StructureCardItem) => void;
+  onOpenVersionTab: () => void;
+  onClose: () => void;
+}) {
+  const [filterQuery, setFilterQuery] = useState("");
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setFilterQuery("");
+  }, [stackNode.id]);
+
+  useEffect(() => {
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (panelRef.current?.contains(target)) return;
+      if (
+        target.closest(
+          `[data-stack-trigger-id="${safeCssEscape(stackNode.id)}"], [data-universal-file-peek='true'], [data-paginated-document-modal='true'], [data-slide-deck-modal='true'], [data-media-lightbox-modal='true']`
+        )
+      ) {
+        return;
+      }
+      onClose();
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [stackNode.id, onClose]);
+
+  const cards = stackNode.topCards;
+  const trimmedQ = filterQuery.trim().toLowerCase();
+  const filteredCards = useMemo(() => {
+    if (!trimmedQ) return cards;
+    return cards.filter((c) => {
+      const hay = `${c.name} ${c.subfolder_label ?? ""} ${c.rel_path ?? ""} ${c.human_summary ?? ""}`.toLowerCase();
+      return hay.includes(trimmedQ);
+    });
+  }, [cards, trimmedQ]);
+
+  if (typeof document === "undefined") return null;
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const margin = 14;
+  const panelW = Math.min(420, vw - margin * 2);
+  const maxPanelH = Math.min(480, vh - margin * 2);
+  const estPanelH = Math.min(
+    maxPanelH,
+    62 + (cards.length > 8 ? 38 : 0) + Math.max(1, filteredCards.length) * 58
+  );
+
+  const spaceRight = vw - anchorRect.right - margin - 10;
+  const rawLeft =
+    spaceRight >= panelW
+      ? anchorRect.right + 10
+      : anchorRect.left - panelW - 10 >= margin
+        ? anchorRect.left - panelW - 10
+        : Math.max(margin, vw - panelW - margin);
+  const left = Math.round(Math.max(margin, Math.min(vw - panelW - margin, rawLeft)));
+  const top = Math.round(
+    Math.max(margin, Math.min(vh - estPanelH - margin, anchorRect.top - 24))
+  );
+
+  return createPortal(
+    <div
+      ref={panelRef}
+      data-folded-stack-popover="true"
+      role="dialog"
+      aria-label={`${stackNode.versionLabel} 文件列表`}
+      style={{
+        left: `${left}px`,
+        top: `${top}px`,
+        width: `${panelW}px`,
+        maxHeight: `${maxPanelH}px`,
+      }}
+      className={`${
+        isDark ? "dark" : ""
+      } fixed z-[85] rounded-[13px] bg-[var(--atlas-surface)] text-[var(--atlas-ink)] ring-1 ring-[var(--atlas-border-strong)]/70 shadow-[0_24px_64px_-16px_rgba(15,23,42,0.34)] [.dark_&]:shadow-[0_26px_68px_-14px_rgba(2,6,23,0.9)] flex flex-col overflow-hidden`}
+    >
+      <div className="shrink-0 px-3 py-2 border-b border-[var(--atlas-border)] flex items-center justify-between gap-2 bg-[var(--atlas-surface-elevated)]/65">
+        <div className="min-w-0 flex items-center gap-2">
+          <span className="text-xs font-semibold text-amber-700 [.dark_&]:text-amber-300 whitespace-nowrap shrink-0">
+            {stackNode.versionLabel}
+          </span>
+          {stackNode.dateSpanLabel && (
+            <span className="text-[10.5px] font-mono tabular-nums text-[var(--atlas-ink-muted)] truncate">
+              {stackNode.dateSpanLabel}
+            </span>
+          )}
+          {cards.length > 0 && cards.length < stackNode.count && (
+            <span className="text-[10px] text-[var(--atlas-ink-muted)] whitespace-nowrap shrink-0">
+              · 已列 {cards.length} 项
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <IconActionBtn
+            size="xs"
+            tooltipSide="top"
+            icon={<FolderOpen className="w-3.5 h-3.5" />}
+            label="在完整文件清单中查看"
+            onClick={() => {
+              onClose();
+              onOpenVersionTab();
+            }}
+          />
+          <IconActionBtn
+            size="xs"
+            tooltipSide="top"
+            icon={<X className="w-3.5 h-3.5" />}
+            label="关闭列表"
+            onClick={onClose}
+          />
+        </div>
+      </div>
+
+      {cards.length > 8 && (
+        <div className="shrink-0 px-3 py-1.5 border-b border-[var(--atlas-border)]/70 flex items-center gap-1.5 bg-[var(--atlas-surface)]">
+          <Search className="w-3.5 h-3.5 text-[var(--atlas-ink-muted)] shrink-0" />
+          <input
+            type="text"
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+            placeholder="筛选文件名或所在目录…"
+            className="w-full bg-transparent text-[11.5px] text-[var(--atlas-ink)] placeholder:text-[var(--atlas-ink-muted)] focus:outline-none"
+          />
+          {filterQuery && (
+            <button
+              type="button"
+              onClick={() => setFilterQuery("")}
+              aria-label="清空筛选"
+              className="text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="flex-1 min-h-0 overflow-y-auto atlas-thin-scroll divide-y divide-[var(--atlas-border)]/50">
+        {filteredCards.length === 0 ? (
+          <div className="px-4 py-6 text-center text-xs text-[var(--atlas-ink-muted)]">
+            {cards.length === 0 ? "暂无可预览的折叠文件" : "无匹配文件"}
+          </div>
+        ) : (
+          filteredCards.map((c) => {
+            const cIso = pickIsoFromRecord(c);
+            const cDateLabel = formatDateWithRelative(cIso, {
+              alwaysIncludeYear: true,
+              dateYmd: c.date_ymd,
+              daysAgo: c.days_ago,
+            });
+            const cIsRecent7d = isIsoRecentDays(cIso, 7, c.is_recent_7d, c.days_ago);
+            const subfolder = resolveSubfolderLabel(c.subfolder_label, c.rel_path);
+            const summary = formatHumanSummary({
+              humanSummary: c.human_summary,
+              oneLineAbstract: c.one_line_abstract,
+              name: c.name,
+              ext: c.ext,
+              relPath: c.rel_path,
+              deliverableRole: c.deliverable_role,
+            });
+            const thumb = resolveFileThumbUrl({
+              thumbUrl: c.thumb_url,
+              fileId: c.file_id,
+              mediaId: c.media_id,
+              ext: c.ext,
+              name: c.name,
+              width: 360,
+            });
+
+            return (
+              <div
+                key={`folded-row-${c.file_id}`}
+                role="button"
+                tabIndex={0}
+                onMouseEnter={(e) => {
+                  triggerUniversalPeek(
+                    {
+                      fileId: c.file_id,
+                      name: c.name,
+                      relPath: c.rel_path,
+                      absPath: c.abs_path,
+                      ext: c.ext,
+                      sizeBytes: c.size_bytes,
+                      mtimeIso: cIso,
+                      projectId,
+                      projectName,
+                      humanSummary: summary,
+                      thumbUrl: thumb || c.thumb_url,
+                      roleBadge: c.role_badge,
+                      deliverableRole: c.deliverable_role,
+                    },
+                    e.currentTarget
+                  );
+                }}
+                onMouseLeave={() => scheduleDismissUniversalPeek()}
+                onClick={() => {
+                  dismissUniversalPeekImmediate();
+                  onSelectCard(c);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    dismissUniversalPeekImmediate();
+                    onSelectCard(c);
+                  }
+                }}
+                className="group/frow px-3 py-2 flex items-start gap-2 hover:bg-[var(--atlas-surface-elevated)]/80 transition-colors cursor-pointer"
+              >
+                <div className="mt-0.5 shrink-0">
+                  <FileTypeGlyph
+                    name={c.name}
+                    ext={c.ext}
+                    relPath={c.rel_path}
+                    size={15}
+                  />
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="text-[11.5px] font-medium text-[var(--atlas-ink)] group-hover/frow:text-[var(--atlas-accent)] truncate leading-snug">
+                      {c.name}
+                    </span>
+                    {subfolder && (
+                      <span
+                        title={c.rel_path || subfolder}
+                        className="text-[10px] text-[var(--atlas-ink-muted)] truncate max-w-[104px] shrink-0"
+                      >
+                        {subfolder}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="mt-0.5 flex items-center gap-1.5 min-w-0 text-[10px] leading-snug">
+                    {cDateLabel && (
+                      <span
+                        title={cIso ? `修改时间：${formatDateTime(cIso)}` : undefined}
+                        className={`inline-flex items-center gap-1 font-mono tabular-nums whitespace-nowrap shrink-0 ${
+                          cIsRecent7d
+                            ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                            : "text-[var(--atlas-ink-muted)]"
+                        }`}
+                      >
+                        {cIsRecent7d && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span>{cDateLabel}</span>
+                      </span>
+                    )}
+                    {summary && (
+                      <span className="text-[var(--atlas-ink-muted)] truncate">
+                        {cDateLabel ? `· ${summary}` : summary}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="shrink-0 flex items-center gap-0.5 pt-0.5"
+                >
+                  <CopyPathButton
+                    absPath={c.abs_path}
+                    relPath={c.rel_path}
+                    fileId={c.file_id}
+                    fileName={c.name}
+                    projectId={projectId}
+                    iconOnly
+                    className="!w-6 !h-6 !p-0"
+                  />
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>,
+    document.body
   );
 });
 
@@ -2423,7 +3162,10 @@ const FreestandingVisualStageCard = memo(function FreestandingVisualStageCard({
   isDragging: boolean;
   onHoverVisual: (visId: string | null) => void;
   onOpenVisual: (vis: SpatialFreestandingVisualNode) => void;
-  onCurateVisual: (vis: SpatialFreestandingVisualNode, action: "confirm" | "remove") => void;
+  onCurateVisual: (
+    vis: SpatialFreestandingVisualNode,
+    action: "confirm" | "hide" | "reject_noise"
+  ) => void;
   onNodePointerDown: (nodeId: string, e: React.PointerEvent<HTMLElement>) => void;
   shouldSuppressClick: () => boolean;
 }) {
@@ -2457,6 +3199,7 @@ const FreestandingVisualStageCard = memo(function FreestandingVisualStageCard({
             relPath: vis.relPath,
             absPath: vis.absPath,
             ext: vis.ext,
+            mtimeIso: vis.mtimeIso,
             projectId,
             projectName,
             humanSummary: vis.summary,
@@ -2524,7 +3267,7 @@ const FreestandingVisualStageCard = memo(function FreestandingVisualStageCard({
             void atlasApi.openAction({ target_kind: "explorer_select", path: vis.absPath });
           }
         }}
-        className={`relative w-[260px] bg-white dark:bg-[var(--atlas-surface-elevated)] flex items-center justify-center overflow-hidden ${
+        className={`relative w-[260px] bg-white [.dark_&]:bg-[var(--atlas-surface-elevated)] flex items-center justify-center overflow-hidden ${
           !loaded && !failed ? "min-h-[112px]" : "min-h-[64px]"
         }`}
       >
@@ -2588,8 +3331,15 @@ const FreestandingVisualStageCard = memo(function FreestandingVisualStageCard({
               <IconActionBtn
                 size="xs"
                 icon={<EyeOff className="w-3.5 h-3.5" />}
-                label="移出关键结果"
-                onClick={() => onCurateVisual(vis, "remove")}
+                label="移出关键结果（保留文件）"
+                onClick={() => onCurateVisual(vis, "hide")}
+                className="!w-6 !h-6 !p-0 !bg-slate-950/85 !text-slate-100 !border-white/20 hover:!border-amber-400 hover:!text-amber-300"
+              />
+              <IconActionBtn
+                size="xs"
+                icon={<Trash2 className="w-3.5 h-3.5" />}
+                label="标记为过程垃圾"
+                onClick={() => onCurateVisual(vis, "reject_noise")}
                 className="!w-6 !h-6 !p-0 !bg-slate-950/85 !text-slate-100 !border-white/20 hover:!border-rose-400 hover:!text-rose-300"
               />
             </>
@@ -2615,24 +3365,45 @@ const FreestandingVisualStageCard = memo(function FreestandingVisualStageCard({
         </div>
       </div>
 
-      <div className="h-[34px] px-2.5 bg-[var(--atlas-surface)] border-t border-[var(--atlas-border)] flex items-center justify-between gap-1.5">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span
-            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-              vis.isTarget
-                ? "bg-amber-500"
-                : vis.evidenceTier === "confirmed" || vis.isUserConfirmed || vis.isSubmittedFinal
-                  ? "bg-emerald-500"
-                  : vis.evidenceTier === "provenance_backed"
-                    ? "bg-teal-500"
-                    : "bg-slate-400"
-            }`}
-          />
-          <span className="text-[11px] font-medium text-[var(--atlas-ink)] truncate">
-            {vis.title}
-          </span>
+      <div className="min-h-[48px] px-2.5 py-1.5 bg-[var(--atlas-surface)] border-t border-[var(--atlas-border)] flex flex-col justify-center gap-1">
+        <div className="flex items-center justify-between gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                vis.isTarget
+                  ? "bg-amber-500"
+                  : vis.evidenceTier === "confirmed" || vis.isUserConfirmed || vis.isSubmittedFinal
+                    ? "bg-emerald-500"
+                    : vis.evidenceTier === "provenance_backed"
+                      ? "bg-teal-500"
+                      : "bg-slate-400"
+              }`}
+            />
+            <span className="text-[11px] font-medium text-[var(--atlas-ink)] truncate leading-tight">
+              {vis.title}
+            </span>
+          </div>
+          {lod !== "far" && (
+            <ExternalLink className="w-3 h-3 text-[var(--atlas-ink-muted)] group-hover/fvc:text-[var(--atlas-accent)] shrink-0" />
+          )}
         </div>
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center justify-between gap-1.5 min-w-0">
+          <div
+            title={vis.mtimeIso ? `修改时间：${formatDateTime(vis.mtimeIso)}` : undefined}
+            className={`flex items-center gap-1 min-w-0 text-[9.5px] font-mono tabular-nums leading-tight ${
+              vis.isRecent7d
+                ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                : "text-[var(--atlas-ink-muted)]"
+            }`}
+          >
+            {vis.isRecent7d && vis.dateLabel && (
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                aria-hidden="true"
+              />
+            )}
+            <span className="truncate">{vis.dateLabel || "—"}</span>
+          </div>
           {(() => {
             const isConf =
               vis.evidenceTier === "confirmed" || vis.isUserConfirmed || vis.isSubmittedFinal;
@@ -2645,24 +3416,21 @@ const FreestandingVisualStageCard = memo(function FreestandingVisualStageCard({
                   ? vis.evidenceBadge || "报告引用"
                   : "待确认";
             const badgeCls = vis.isTarget
-              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+              ? "bg-amber-500/15 text-amber-800 [.dark_&]:text-amber-300"
               : isConf
-                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                ? "bg-emerald-500/15 text-emerald-700 [.dark_&]:text-emerald-300"
                 : isProv
-                  ? "bg-teal-500/14 text-teal-700 dark:text-teal-300"
+                  ? "bg-teal-500/14 text-teal-700 [.dark_&]:text-teal-300"
                   : "bg-slate-500/12 text-[var(--atlas-ink-muted)]";
             return (
               <span
                 title={vis.evidenceReasonZh || vis.decisionNote || vis.summary}
-                className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-medium whitespace-nowrap ${badgeCls}`}
+                className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-medium whitespace-nowrap shrink-0 leading-none ${badgeCls}`}
               >
                 {shortBadge}
               </span>
             );
           })()}
-          {lod !== "far" && (
-            <ExternalLink className="w-3 h-3 text-[var(--atlas-ink-muted)] group-hover/fvc:text-[var(--atlas-accent)] shrink-0" />
-          )}
         </div>
       </div>
     </div>
@@ -2778,7 +3546,7 @@ const Organic3DCrossHintNode = memo(function Organic3DCrossHintNode({
         <ArrowRight
           className={`w-3 h-3 shrink-0 transition-transform ${
             isHovered ? "translate-x-0.5" : ""
-          } ${isAuto ? "text-teal-600 dark:text-cyan-300" : "text-violet-600 dark:text-violet-300"}`}
+          } ${isAuto ? "text-teal-700 [.dark_&]:text-cyan-300" : "text-violet-700 [.dark_&]:text-violet-300"}`}
         />
       </div>
 
@@ -2787,14 +3555,14 @@ const Organic3DCrossHintNode = memo(function Organic3DCrossHintNode({
           <span
             className={
               isAuto
-                ? "text-teal-700 dark:text-cyan-200/90 truncate"
-                : "text-violet-700 dark:text-violet-200/90 truncate"
+                ? "text-teal-700 [.dark_&]:text-cyan-200/90 truncate"
+                : "text-violet-700 [.dark_&]:text-violet-200/90 truncate"
             }
           >
             ⇢ {link.relation_label}
           </span>
           {sourceLine ? (
-            <span className="font-mono text-[9px] text-amber-600 dark:text-amber-300 shrink-0">
+            <span className="font-mono text-[9px] text-amber-700 [.dark_&]:text-amber-300 shrink-0">
               L{sourceLine}
             </span>
           ) : null}
@@ -2823,6 +3591,29 @@ export interface ProjectStructurePopoverProps {
 }
 
 const SPATIAL_OFFSETS_STORAGE_KEY = "atlas_spatial_node_offsets_v1";
+const WORKSPACE_MODE_STORAGE_KEY = "atlas_project_workspace_mode_v1";
+
+type ProjectWorkspaceMode = "entries" | "timeline" | "canvas";
+
+function readSavedWorkspaceMode(): ProjectWorkspaceMode {
+  if (typeof window === "undefined") return "entries";
+  try {
+    const raw = window.localStorage.getItem(WORKSPACE_MODE_STORAGE_KEY);
+    if (raw === "entries" || raw === "timeline" || raw === "canvas") return raw;
+  } catch {
+    // Ignore storage access errors
+  }
+  return "entries";
+}
+
+function writeSavedWorkspaceMode(mode: ProjectWorkspaceMode): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(WORKSPACE_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 type NodeOffsetMap = Record<string, { dx: number; dy: number }>;
 
@@ -2882,6 +3673,73 @@ export function ProjectStructurePopover({
   const [hoveredVisualId, setHoveredVisualId] = useState<string | null>(null);
   const [hoveredPillId, setHoveredPillId] = useState<string | null>(null);
   const [hoveredHintId, setHoveredHintId] = useState<string | null>(null);
+  const [recentStripOpen, setRecentStripOpen] = useState(true);
+  const [workspaceMode, setWorkspaceMode] = useState<ProjectWorkspaceMode>(() =>
+    readSavedWorkspaceMode()
+  );
+  const [liveEntries, setLiveEntries] = useState<ProjectEntryRecord[] | null>(null);
+  const [liveTimeline, setLiveTimeline] = useState<Array<
+    ActivityTimelineBucket | ActivityTimelineItem
+  > | null>(null);
+  const [entriesLoading, setEntriesLoading] = useState(false);
+  const [focusedEntryId, setFocusedEntryId] = useState<string | null>(null);
+  const [copyingAiPrompt, setCopyingAiPrompt] = useState(false);
+  const [copiedAiPrompt, setCopiedAiPrompt] = useState(false);
+  const [openStackState, setOpenStackState] = useState<{
+    stackId: string;
+    anchorRect: ProjectStructureAnchorRect;
+  } | null>(null);
+
+  const selectWorkspaceMode = useCallback((nextMode: ProjectWorkspaceMode) => {
+    setWorkspaceMode(nextMode);
+    writeSavedWorkspaceMode(nextMode);
+    setOpenStackState(null);
+    dismissUniversalPeekImmediate();
+  }, []);
+
+  useEffect(() => {
+    setRecentStripOpen(true);
+    setOpenStackState(null);
+    setFocusedEntryId(null);
+    setCopiedAiPrompt(false);
+  }, [snap.projectId, snap.open, snap.fullscreen]);
+
+  useEffect(() => {
+    if (!snap.open) return;
+    if (snap.targetFileId) {
+      setWorkspaceMode("canvas");
+    } else {
+      setWorkspaceMode(readSavedWorkspaceMode());
+    }
+  }, [snap.open, snap.projectId, snap.targetFileId]);
+
+  useEffect(() => {
+    const pid = snap.data?.project_id || snap.projectId;
+    if (!snap.open || !pid) {
+      setLiveEntries(null);
+      setLiveTimeline(null);
+      setEntriesLoading(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    setEntriesLoading(true);
+    atlasApi
+      .getProjectEntries(pid, { include_archived: true }, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setLiveEntries(Array.isArray(res.entries) ? res.entries : []);
+        if (Array.isArray(res.activity_timeline)) {
+          setLiveTimeline(res.activity_timeline);
+        }
+      })
+      .catch(() => {
+        // Fallback smoothly to entries embedded in /structure
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setEntriesLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [snap.open, snap.projectId, snap.data?.project_id]);
 
   const [cam, setCam] = useState({ x: 24, y: 18, k: 0.9 });
   const camRef = useRef(cam);
@@ -3120,7 +3978,7 @@ export function ProjectStructurePopover({
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [snap.open, snap.fullscreen, snap.mode]);
+  }, [snap.open, snap.fullscreen, snap.mode, workspaceMode]);
 
   const computeAutoFitCam = useCallback(
     (vpW: number, vpH: number, topo: SpatialTopologyGraph) => {
@@ -3148,11 +4006,27 @@ export function ProjectStructurePopover({
   );
 
   useEffect(() => {
-    if (!snap.open || !snap.fullscreen || !topology) return;
+    if (!snap.open || !snap.fullscreen || !topology || workspaceMode !== "canvas") return;
     const vpW = window.innerWidth - 24;
-    const vpH = Math.max(320, window.innerHeight - 24 - 56);
+    const hasRecent = Boolean(
+      snap.data?.recent_activity?.latest_items?.some(
+        (it) =>
+          it.is_recent_7d ||
+          (typeof it.days_ago === "number" && it.days_ago <= 14) ||
+          isIsoRecentDays(it.mtime_iso, 14)
+      )
+    );
+    const vpH = Math.max(320, window.innerHeight - 24 - 56 - (hasRecent ? 38 : 0));
     setCam(computeAutoFitCam(vpW, vpH, topology));
-  }, [snap.open, snap.fullscreen, snap.projectId, topology, computeAutoFitCam]);
+  }, [
+    snap.open,
+    snap.fullscreen,
+    snap.projectId,
+    snap.data?.recent_activity,
+    topology,
+    workspaceMode,
+    computeAutoFitCam,
+  ]);
 
   // R14: Center initial cursor-mode viewport directly on target highlighted node when targetFileId is provided!
   useEffect(() => {
@@ -3175,7 +4049,7 @@ export function ProjectStructurePopover({
 
   useEffect(() => {
     const vp = stageViewportRef.current;
-    if (!vp || !snap.open || !snap.fullscreen) return;
+    if (!vp || !snap.open || !snap.fullscreen || workspaceMode !== "canvas") return;
     const onWheel = (e: WheelEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest("[data-deck-z-scrubber='true']") || e.altKey) return;
@@ -3197,7 +4071,7 @@ export function ProjectStructurePopover({
     };
     vp.addEventListener("wheel", onWheel, { passive: false });
     return () => vp.removeEventListener("wheel", onWheel);
-  }, [snap.open, snap.fullscreen]);
+  }, [snap.open, snap.fullscreen, workspaceMode]);
 
   useEffect(() => {
     if (!snap.open) return;
@@ -3221,6 +4095,10 @@ export function ProjectStructurePopover({
         return;
       }
       if (e.key === "Escape") {
+        if (openStackState !== null) {
+          setOpenStackState(null);
+          return;
+        }
         closeProjectStructure();
       }
     };
@@ -3233,7 +4111,7 @@ export function ProjectStructurePopover({
       if (boardRef.current?.contains(target)) return;
       if (
         target.closest(
-          "[data-universal-file-peek='true'], [data-paginated-document-modal='true'], [data-page-quote-sketch-overlay='true'], [data-slide-deck-modal='true'], [data-media-lightbox-modal='true']"
+          "[data-folded-stack-popover='true'], [data-universal-file-peek='true'], [data-paginated-document-modal='true'], [data-page-quote-sketch-overlay='true'], [data-slide-deck-modal='true'], [data-media-lightbox-modal='true']"
         )
       ) {
         return;
@@ -3255,7 +4133,7 @@ export function ProjectStructurePopover({
       window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("mousedown", onMouseDown);
     };
-  }, [snap.open, snap.fullscreen, snap.mode, snap.pinned, snap.spotlightCardProjectId]);
+  }, [snap.open, snap.fullscreen, snap.mode, snap.pinned, snap.spotlightCardProjectId, openStackState]);
 
   const handleOpenCard = useCallback(
     async (card: StructureCardItem, projId: string) => {
@@ -3358,15 +4236,23 @@ export function ProjectStructurePopover({
   );
 
   const handleCurateVisualNode = useCallback(
-    async (vis: SpatialFreestandingVisualNode, action: "confirm" | "remove") => {
+    async (
+      vis: SpatialFreestandingVisualNode,
+      action: "confirm" | "hide" | "reject_noise"
+    ) => {
       if (!vis.fileId) return;
       dismissUniversalPeekImmediate();
       try {
-        if (action === "remove") {
+        if (action === "hide") {
+          await atlasApi.postFileDecision(vis.fileId, {
+            adoption_state: "hidden_from_kr",
+            note: "从关键结果移出",
+          });
+        } else if (action === "reject_noise") {
           await atlasApi.postFileDecision(vis.fileId, {
             review_state: "rejected",
-            adoption_state: "withdrawn",
-            note: "从关键结果移出",
+            adoption_state: "rejected_noise",
+            note: "标记为过程垃圾",
           });
         } else if (vis.isUserConfirmed) {
           await atlasApi.postFileDecision(vis.fileId, { reset: true });
@@ -3390,6 +4276,16 @@ export function ProjectStructurePopover({
     () => new Map((topology?.pills ?? []).map((p) => [p.id, p])),
     [topology]
   );
+  const pillIdByFileId = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const p of topology?.pills ?? []) {
+      if (p.fileId && !m.has(p.fileId)) m.set(p.fileId, p.id);
+      for (const mfid of p.memberFileIds) {
+        if (!m.has(mfid)) m.set(mfid, p.id);
+      }
+    }
+    return m;
+  }, [topology]);
   const branchMap = useMemo(
     () => new Map((topology?.branches ?? []).map((b) => [b.id, b])),
     [topology]
@@ -3398,6 +4294,246 @@ export function ProjectStructurePopover({
     if (!hoveredVisualId || !topology) return null;
     return topology.visuals.find((v) => v.id === hoveredVisualId)?.sourcePillId ?? null;
   }, [hoveredVisualId, topology]);
+
+  const cardByFileId = useMemo(() => {
+    const map = new Map<string, StructureCardItem>();
+    const d = snap.data;
+    if (!d) return map;
+    for (const b of d.branches ?? []) {
+      for (const c of [...(b.primary_items ?? []), ...(b.face_up_cards ?? []), ...(b.folded_items ?? [])]) {
+        if (c.file_id && !map.has(c.file_id)) map.set(c.file_id, c);
+      }
+      for (const st of b.card_stacks ?? []) {
+        for (const c of [...(st.folded_items ?? []), ...(st.top_cards ?? [])]) {
+          if (c.file_id && !map.has(c.file_id)) map.set(c.file_id, c);
+        }
+      }
+    }
+    for (const kr of d.key_results ?? []) {
+      if (kr.file_id && !map.has(kr.file_id)) {
+        map.set(kr.file_id, {
+          file_id: kr.file_id,
+          name: kr.name,
+          rel_path: kr.rel_path,
+          abs_path: kr.abs_path,
+          ext: kr.ext,
+          size_bytes: kr.size_bytes,
+          mtime_iso: pickIsoFromRecord(kr),
+          human_summary: kr.human_summary,
+          thumb_url: kr.thumb_url,
+          preview_kind: kr.preview_kind,
+          media_id: kr.media_id,
+          role_badge: kr.role_badge,
+          deliverable_role: kr.deliverable_role,
+        });
+      }
+    }
+    return map;
+  }, [snap.data]);
+
+  const projectLastActivityIso = useMemo(() => {
+    const d = snap.data;
+    if (!d) return null;
+    if (d.last_activity_at && d.last_activity_at.trim()) return d.last_activity_at.trim();
+    const isos: Array<string | null | undefined> = [];
+    for (const item of d.recent_activity?.latest_items ?? []) {
+      isos.push(item.mtime_iso);
+    }
+    for (const b of d.branches ?? []) {
+      isos.push(b.latest_mtime_iso);
+      for (const c of [...(b.primary_items ?? []), ...(b.face_up_cards ?? [])]) {
+        isos.push(pickIsoFromRecord(c));
+      }
+    }
+    for (const kr of d.key_results ?? []) isos.push(pickIsoFromRecord(kr));
+    for (const ks of d.key_sessions ?? []) isos.push(pickIsoFromRecord(ks));
+    return collectMinMaxIso(isos).latest;
+  }, [snap.data]);
+
+  const recentActivitySummary = useMemo(() => {
+    const d = snap.data;
+    if (!d) {
+      return { items: [] as StructureRecentActivityItem[], totalCount: 0 };
+    }
+    const ra = d.recent_activity;
+    const isWithin14d = (item: StructureRecentActivityItem): boolean => {
+      if (item.is_recent_7d) return true;
+      if (typeof item.days_ago === "number" && Number.isFinite(item.days_ago)) {
+        return item.days_ago <= 14 && item.days_ago >= -1;
+      }
+      return isIsoRecentDays(item.mtime_iso, 14);
+    };
+
+    const rawList: StructureRecentActivityItem[] = [];
+    if (ra && Array.isArray(ra.latest_items) && ra.latest_items.length > 0) {
+      for (const it of ra.latest_items) {
+        if (isWithin14d(it)) rawList.push(it);
+      }
+    } else if (!ra) {
+      // Graceful fallback when endpoint omits recent_activity
+      for (const b of d.branches ?? []) {
+        const bLbl = (b.branch_label || b.label || "").replace(/^#\s*/, "");
+        const bCards =
+          b.primary_items && b.primary_items.length > 0 ? b.primary_items : b.face_up_cards ?? [];
+        for (const c of bCards) {
+          const cIso = pickIsoFromRecord(c);
+          if (isIsoRecentDays(cIso, 14, c.is_recent_7d, c.days_ago)) {
+            rawList.push({
+              id: c.file_id,
+              kind: "file",
+              title: c.name,
+              rel_path: c.rel_path,
+              abs_path: c.abs_path,
+              branch_key: b.branch_id || b.id,
+              branch_label: bLbl,
+              mtime_iso: cIso,
+              date_ymd: c.date_ymd,
+              days_ago: c.days_ago,
+              is_recent_7d: isIsoRecentDays(cIso, 7, c.is_recent_7d, c.days_ago),
+              ext: c.ext,
+              summary: c.human_summary,
+              thumb_url: c.thumb_url,
+              file_id: c.file_id,
+            });
+          }
+        }
+      }
+      rawList.sort((a, b) => (b.mtime_iso || "").localeCompare(a.mtime_iso || ""));
+    }
+
+    const deduped: StructureRecentActivityItem[] = [];
+    const seenKeys = new Set<string>();
+    for (const it of rawList) {
+      const k =
+        it.kind === "session"
+          ? `sess::${it.session_id || it.id}::${it.title.trim().slice(0, 48).toLowerCase()}`
+          : `file::${it.title.trim().toLowerCase()}`;
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      deduped.push(it);
+      if (deduped.length >= 5) break;
+    }
+
+    const backendCount = (ra?.recent_file_count ?? 0) + (ra?.recent_session_count ?? 0);
+    const totalCount =
+      deduped.length > 0 ? Math.max(deduped.length, backendCount) : 0;
+    return { items: deduped, totalCount };
+  }, [snap.data]);
+
+  const handleClickRecentItem = useCallback(
+    (item: StructureRecentActivityItem, activeProjId: string) => {
+      dismissUniversalPeekImmediate();
+      if (item.kind === "session") {
+        const sid = item.session_id || item.id;
+        if (!snap.pinned && !snap.fullscreen) closeProjectStructure();
+        onJumpSession?.(sid, null, null);
+        return;
+      }
+      const fid = item.file_id || item.id;
+      const existing = fid ? cardByFileId.get(fid) : undefined;
+      const card: StructureCardItem = existing ?? {
+        file_id: fid,
+        name: item.title,
+        rel_path: item.rel_path ?? null,
+        abs_path: item.abs_path ?? null,
+        ext: item.ext ?? extractNormalizedExt(item.title),
+        mtime_iso: item.mtime_iso ?? null,
+        human_summary: item.summary ?? null,
+        thumb_url: item.thumb_url ?? null,
+      };
+      void handleOpenCard(card, item.project_id || activeProjId);
+    },
+    [cardByFileId, handleOpenCard, onJumpSession, snap.pinned, snap.fullscreen]
+  );
+
+  const effectiveEntries = useMemo<ProjectEntryRecord[]>(() => {
+    if (liveEntries !== null) return liveEntries;
+    if (Array.isArray(snap.data?.entries)) return snap.data.entries;
+    return [];
+  }, [liveEntries, snap.data?.entries]);
+
+  const effectiveTimeline = useMemo<
+    Array<ActivityTimelineBucket | ActivityTimelineItem> | undefined
+  >(() => {
+    if (liveTimeline !== null) return liveTimeline;
+    return snap.data?.activity_timeline;
+  }, [liveTimeline, snap.data?.activity_timeline]);
+
+  const activeEntriesCount = useMemo(
+    () => effectiveEntries.filter((e) => !e.is_archived).length,
+    [effectiveEntries]
+  );
+
+  const handleRefreshEntriesAndStructure = useCallback(async () => {
+    const pid = snap.data?.project_id || snap.projectId;
+    if (!pid) return;
+    try {
+      const res = await atlasApi.getProjectEntries(pid, { include_archived: true });
+      setLiveEntries(Array.isArray(res.entries) ? res.entries : []);
+      if (Array.isArray(res.activity_timeline)) {
+        setLiveTimeline(res.activity_timeline);
+      }
+    } catch {
+      // Ignore transient error; still refresh structure below
+    }
+    structureCache.clear();
+    atlasApi
+      .getProjectStructure(pid, snap.targetFileId)
+      .then((nextStruct) => {
+        structureCache.set(`${pid}::${snap.targetFileId ?? ""}`, nextStruct);
+        if (structureState.open && (structureState.projectId === pid || structureState.data?.project_id === pid)) {
+          structureState = {
+            ...structureState,
+            data: nextStruct,
+          };
+          emitStructureStore();
+        }
+      })
+      .catch(() => {
+        // Ignore transient background refresh failure
+      });
+  }, [snap.data?.project_id, snap.projectId, snap.targetFileId]);
+
+  const handleCopyAiCuratePrompt = useCallback(async () => {
+    const pid = snap.data?.project_id || snap.projectId;
+    const pName = snap.data?.project_name || snap.fallbackTitle || pid || "当前项目";
+    if (!pid || copyingAiPrompt) return;
+    setCopyingAiPrompt(true);
+    try {
+      let promptText = "";
+      try {
+        const res = await atlasApi.getProjectEntriesAgentPrompt(pid);
+        promptText = (res.prompt || res.prompt_zh || res.prompt_en || "").trim();
+      } catch {
+        // Graceful fallback when endpoint is unavailable
+      }
+      if (!promptText) {
+        const lines = effectiveEntries
+          .filter((e) => !e.is_archived)
+          .slice(0, 24)
+          .map(
+            (e) =>
+              `- ${e.title} (id=${e.id}, files=${e.primary_count ?? e.primary_files?.length ?? 0})`
+          );
+        promptText = [
+          `请帮我整理项目「${pName}」(project_id=${pid}) 的项目条目：`,
+          `1. 先运行 atlas-ctl entries-list ${pid} 查看当前所有条目、新增文件与折叠的旧版/过程文件。`,
+          `2. 合并重复或同主题的条目（严格保留已人工编辑或置顶的标题与备注），为未整理的条目补充清晰标题与一句话简介。`,
+          `3. 使用 atlas-ctl entries-upsert / entries-merge 写入整理结果。`,
+          lines.length > 0 ? `\n当前条目列表：\n${lines.join("\n")}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+      }
+      const ok = await copyToClipboard(promptText);
+      if (ok) {
+        setCopiedAiPrompt(true);
+        window.setTimeout(() => setCopiedAiPrompt(false), 2000);
+      }
+    } finally {
+      setCopyingAiPrompt(false);
+    }
+  }, [snap.data?.project_id, snap.data?.project_name, snap.projectId, snap.fallbackTitle, copyingAiPrompt, effectiveEntries]);
 
   if (!snap.open || typeof document === "undefined") return null;
 
@@ -3417,9 +4553,16 @@ export function ProjectStructurePopover({
   let compactLeft: number;
   let compactTop: number;
 
-  const naturalCompactH = topology
-    ? Math.min(650, Math.max(400, topology.compactBounds.height + 92))
-    : 480;
+  const showRecentStrip = recentActivitySummary.items.length > 0;
+  const showHeaderRecentStrip = showRecentStrip && workspaceMode !== "timeline";
+  const recentStripExtraH = showHeaderRecentStrip ? (recentStripOpen ? 38 : 30) : 0;
+
+  const naturalCompactH =
+    workspaceMode !== "canvas"
+      ? 640
+      : topology
+        ? Math.min(680, Math.max(420, topology.compactBounds.height + 92 + recentStripExtraH))
+        : 480;
 
   if (isSpotlight && anchor) {
     const cardCenterX = anchor.left + anchor.width * 0.5;
@@ -3488,6 +4631,11 @@ export function ProjectStructurePopover({
     isUmbrella: snap.data?.is_umbrella,
   });
   const locator = snap.data?.target_locator ?? null;
+  const headerUpdatedLabel = formatDateWithRelative(projectLastActivityIso, {
+    alwaysIncludeYear: true,
+  });
+  const isProjectRecent7d = isIsoRecentDays(projectLastActivityIso, 7);
+  const visibleRecentChips = recentActivitySummary.items.slice(0, isFull ? 5 : 4);
 
   const umbilicalSvg = (() => {
     if (isFull || !isSpotlight || !anchor) return null;
@@ -3657,13 +4805,96 @@ export function ProjectStructurePopover({
               <ProjectShapeIcon shape={geo.shape} size={14} />
             </div>
 
-            <span className="text-xs font-semibold text-[var(--atlas-ink)] truncate max-w-[360px]">
+            <span className="text-xs font-semibold text-[var(--atlas-ink)] truncate max-w-[200px] sm:max-w-[260px]">
               {projName}
             </span>
+
+            {headerUpdatedLabel && (
+              <span
+                title={
+                  projectLastActivityIso
+                    ? `最近更新：${formatDateTime(projectLastActivityIso)}`
+                    : undefined
+                }
+                className={`inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums whitespace-nowrap shrink-0 ${
+                  isProjectRecent7d
+                    ? "text-emerald-700 [.dark_&]:text-emerald-300"
+                    : "text-[var(--atlas-ink-muted)]"
+                }`}
+              >
+                {isProjectRecent7d ? (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Clock className="w-3 h-3 opacity-70 shrink-0" aria-hidden="true" />
+                )}
+                <span>最近更新 {headerUpdatedLabel}</span>
+              </span>
+            )}
+          </div>
+
+          {/* 3-Mode Workspace Segmented Switch */}
+          <div
+            role="tablist"
+            aria-label="项目视图切换"
+            className="inline-flex items-center rounded-[8px] p-0.5 border border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)] shrink-0"
+          >
+            {(
+              [
+                {
+                  id: "entries",
+                  label:
+                    activeEntriesCount > 0 ? `项目条目 (${activeEntriesCount})` : "项目条目",
+                },
+                { id: "timeline", label: "时间线" },
+                { id: "canvas", label: "关系画布" },
+              ] as Array<{ id: ProjectWorkspaceMode; label: string }>
+            ).map((m) => {
+              const active = workspaceMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => selectWorkspaceMode(m.id)}
+                  className={`px-2.5 py-1 rounded-[6px] text-[11px] font-medium whitespace-nowrap transition-colors ${
+                    active
+                      ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] shadow-2xs"
+                      : "text-[var(--atlas-ink-secondary)] hover:text-[var(--atlas-ink)]"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {hasManualOffsets && (
+            {projId && (
+              <button
+                type="button"
+                disabled={copyingAiPrompt}
+                onClick={() => void handleCopyAiCuratePrompt()}
+                title="复制当前项目条目上下文给 AI 协助整理"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-[7px] border text-[11px] font-medium whitespace-nowrap transition-colors ${
+                  copiedAiPrompt
+                    ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-700 [.dark_&]:text-emerald-300"
+                    : "border-[var(--atlas-border-strong)]/80 bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-secondary)] hover:border-[var(--atlas-accent)] hover:text-[var(--atlas-accent)] hover:bg-[var(--atlas-surface)]"
+                }`}
+              >
+                {copiedAiPrompt ? (
+                  <Check className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                )}
+                <span>{copiedAiPrompt ? "已复制给 AI" : "复制给 AI 整理"}</span>
+              </button>
+            )}
+
+            {workspaceMode === "canvas" && hasManualOffsets && (
               <IconActionBtn
                 tooltipSide="bottom"
                 icon={<RefreshCw className="w-3.5 h-3.5" />}
@@ -3728,16 +4959,138 @@ export function ProjectStructurePopover({
 
             <UsageHelpPopover
               items={[
-                "按 F 键或双击顶栏切换满屏画布",
-                "拖拽任意卡片可自由调整排布（自动记忆位置）",
-                "满屏下拖拽空白处平移 · 滚轮缩放画布",
-                "点击顶栏批注图标可在画布上手绘箭头直接发给 AI",
-                "实心连线端口：代码读取或相同文件直接关联",
-                "空心虚线连线：相近或同目录关联",
+                "顶部可切换「项目条目」「时间线」「关系画布」三种视图",
+                "在「项目条目」中可置顶、确认、改名、写备注或合并条目",
+                "点击「复制给 AI 整理」可将当前条目清单发给 AI 协助归纳",
+                "按 F 键或双击顶栏切换满屏视图",
+                "在「关系画布」中可拖拽调整卡片位置，满屏下滚轮缩放画布",
               ]}
             />
           </div>
         </div>
+
+        {showHeaderRecentStrip && (
+          <div
+            data-recent-activity-strip="true"
+            className="shrink-0 px-3.5 py-1.5 border-b border-emerald-500/20 bg-emerald-500/[0.06] [.dark_&]:bg-emerald-500/[0.08] flex items-center gap-2 select-none"
+          >
+            <button
+              type="button"
+              onClick={() => setRecentStripOpen((v) => !v)}
+              aria-expanded={recentStripOpen}
+              title={recentStripOpen ? "收起近期更新" : "展开近期更新"}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 [.dark_&]:text-emerald-300 hover:opacity-80 whitespace-nowrap shrink-0"
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                aria-hidden="true"
+              />
+              <span>
+                {workspaceMode === "entries" ? "近期变动" : "近期更新"} ({recentActivitySummary.totalCount})
+              </span>
+              {recentStripOpen ? (
+                <ChevronDown className="w-3 h-3 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3 h-3 shrink-0" />
+              )}
+            </button>
+
+            {recentStripOpen ? (
+              <div className="min-w-0 flex-1 flex items-center gap-1.5 overflow-x-auto atlas-thin-scroll py-0.5">
+                {visibleRecentChips.map((item) => {
+                  const chipDate = formatDateWithRelative(item.mtime_iso, {
+                    dateYmd: item.date_ymd,
+                    daysAgo: item.days_ago,
+                  });
+                  const rawBranchHint =
+                    snap.data?.is_umbrella && item.project_label
+                      ? item.project_label
+                      : item.branch_label || "";
+                  const branchHint = rawBranchHint.replace(/^#\s*/, "").trim();
+                  const fid = item.file_id || (item.kind === "file" ? item.id : null);
+                  const matchedCard = fid ? cardByFileId.get(fid) : undefined;
+                  const matchedPillId = fid ? pillIdByFileId.get(fid) ?? null : null;
+
+                  return (
+                    <button
+                      key={`recent-chip-${item.kind}-${item.id}`}
+                      type="button"
+                      title={`${item.title}${chipDate ? ` · ${chipDate}` : ""}${
+                        branchHint ? ` · ${branchHint}` : ""
+                      }`}
+                      onMouseEnter={(e) => {
+                        if (matchedPillId) setHoveredPillId(matchedPillId);
+                        if (item.kind === "file" && (fid || item.rel_path || item.abs_path)) {
+                          triggerUniversalPeek(
+                            {
+                              fileId: fid,
+                              name: item.title,
+                              relPath: item.rel_path ?? matchedCard?.rel_path ?? null,
+                              absPath: item.abs_path ?? matchedCard?.abs_path ?? null,
+                              ext: item.ext ?? matchedCard?.ext ?? extractNormalizedExt(item.title),
+                              sizeBytes: matchedCard?.size_bytes ?? null,
+                              mtimeIso: item.mtime_iso ?? matchedCard?.mtime_iso ?? null,
+                              projectId: item.project_id || projId,
+                              projectName: item.project_label || projName,
+                              humanSummary: item.summary ?? matchedCard?.human_summary ?? null,
+                              thumbUrl: item.thumb_url ?? matchedCard?.thumb_url ?? null,
+                            },
+                            e.currentTarget
+                          );
+                        }
+                      }}
+                      onMouseLeave={() => {
+                        if (matchedPillId) setHoveredPillId(null);
+                        if (item.kind === "file") scheduleDismissUniversalPeek();
+                      }}
+                      onClick={() => handleClickRecentItem(item, projId)}
+                      className="inline-flex items-center gap-1.5 max-w-[310px] px-2 py-0.5 rounded-[7px] border border-emerald-500/25 [.dark_&]:border-emerald-400/25 bg-[var(--atlas-surface)] hover:border-emerald-500/75 [.dark_&]:hover:border-emerald-400/75 text-[10.5px] transition-colors shrink-0"
+                    >
+                      {item.kind === "session" ? (
+                        <Bot className="w-3 h-3 text-violet-600 [.dark_&]:text-violet-300 shrink-0" />
+                      ) : (
+                        <FileTypeGlyph
+                          name={item.title}
+                          ext={item.ext}
+                          relPath={item.rel_path}
+                          size={12}
+                        />
+                      )}
+                      <span className="font-medium text-[var(--atlas-ink)] truncate max-w-[138px]">
+                        {item.title}
+                      </span>
+                      {chipDate && (
+                        <span className="font-mono text-[9.5px] tabular-nums text-emerald-700 [.dark_&]:text-emerald-300 whitespace-nowrap shrink-0">
+                          · {chipDate}
+                        </span>
+                      )}
+                      {branchHint && (
+                        <span className="text-[9.5px] text-[var(--atlas-ink-muted)] truncate max-w-[76px] shrink-0">
+                          · {branchHint}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              (() => {
+                const newest = visibleRecentChips[0];
+                if (!newest) return null;
+                const dLbl = formatDateWithRelative(newest.mtime_iso, {
+                  dateYmd: newest.date_ymd,
+                  daysAgo: newest.days_ago,
+                });
+                return (
+                  <span className="text-[10.5px] text-[var(--atlas-ink-muted)] truncate">
+                    最新：{newest.title}
+                    {dLbl ? ` · ${dLbl}` : ""}
+                  </span>
+                );
+              })()
+            )}
+          </div>
+        )}
 
         {locator && (
           <div
@@ -3782,7 +5135,42 @@ export function ProjectStructurePopover({
           </div>
         )}
 
-        {/* Unified 2.5D/3D Spatial Topology Stage */}
+        {/* Active View Body: Entries | Timeline | Spatial Canvas */}
+        {workspaceMode === "entries" ? (
+          <ProjectEntriesView
+            projectId={projId}
+            projectName={projName}
+            isFull={isFull}
+            entries={effectiveEntries}
+            loading={entriesLoading || (snap.loading && !snap.data)}
+            focusedEntryId={focusedEntryId}
+            onMutated={handleRefreshEntriesAndStructure}
+            onOpenCard={(c, pid) => void handleOpenCard(c, pid)}
+            onJumpSession={(sid, coord, aid) => {
+              if (!snap.pinned && !snap.fullscreen) closeProjectStructure();
+              onJumpSession?.(sid, coord, aid);
+            }}
+          />
+        ) : workspaceMode === "timeline" ? (
+          <ProjectTimelineView
+            projectId={projId}
+            projectName={projName}
+            isFull={isFull}
+            rawTimeline={effectiveTimeline}
+            entries={effectiveEntries}
+            recentItems={recentActivitySummary.items}
+            loading={entriesLoading || (snap.loading && !snap.data)}
+            onOpenCard={(c, pid) => void handleOpenCard(c, pid)}
+            onJumpSession={(sid, coord, aid) => {
+              if (!snap.pinned && !snap.fullscreen) closeProjectStructure();
+              onJumpSession?.(sid, coord, aid);
+            }}
+            onFocusEntry={(eid) => {
+              setFocusedEntryId(eid);
+              selectWorkspaceMode("entries");
+            }}
+          />
+        ) : (
         <div
           ref={stageViewportRef}
           data-ctrl-wheel-scroll={!isFull ? "true" : undefined}
@@ -3816,8 +5204,8 @@ export function ProjectStructurePopover({
               style={
                 isFull
                   ? {
-                      width: "1600px",
-                      height: "960px",
+                      width: `${Math.max(1760, Math.ceil(topology.fullBounds.maxX + 100))}px`,
+                      height: `${Math.max(980, Math.ceil(topology.fullBounds.maxY + 80))}px`,
                       transformOrigin: "0 0",
                       transform: `translate(${Math.round(cam.x)}px, ${Math.round(
                         cam.y
@@ -3841,7 +5229,11 @@ export function ProjectStructurePopover({
               className="relative"
             >
               <svg
-                width={isFull ? 1720 : topology.compactBounds.width + 80}
+                width={
+                  isFull
+                    ? Math.max(1820, Math.ceil(topology.fullBounds.maxX + 140))
+                    : topology.compactBounds.width + 80
+                }
                 height={
                   isFull
                     ? Math.max(1060, topology.fullBounds.maxY + 120)
@@ -4230,6 +5622,7 @@ export function ProjectStructurePopover({
                       {lod !== "far" && snap.data.total_files !== undefined && (
                         <div className="mt-0.5 text-[10px] font-mono text-[var(--atlas-ink-muted)] tabular-nums truncate">
                           {formatNumber(snap.data.total_files)} 文件
+                          {projectLastActivityIso ? ` · ${formatRelativeTime(projectLastActivityIso)}` : ""}
                         </div>
                       )}
                     </div>
@@ -4255,15 +5648,36 @@ export function ProjectStructurePopover({
                       transform: bc.scale !== 1 ? `scale(${bc.scale})` : undefined,
                       borderColor: br.hasTarget ? "#f59e0b" : `${br.color}66`,
                     }}
-                    className="atlas-spatial-node absolute z-20 rounded-[10px] border bg-[var(--atlas-surface)]/95 px-2.5 flex items-center gap-1.5 shadow-xs cursor-grab active:cursor-grabbing select-none"
+                    className="atlas-spatial-node absolute z-20 rounded-[10px] border bg-[var(--atlas-surface)]/95 px-2.5 py-1.5 flex flex-col justify-center shadow-xs cursor-grab active:cursor-grabbing select-none"
                   >
-                    <span
-                      style={{ backgroundColor: br.color }}
-                      className="w-2 h-2 rounded-full shrink-0"
-                    />
-                    <span className="text-[11.5px] font-semibold text-[var(--atlas-ink)] truncate">
-                      {br.hashLabel}
-                    </span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        style={{ backgroundColor: br.color }}
+                        className="w-2 h-2 rounded-full shrink-0"
+                      />
+                      <span className="text-[11.5px] font-semibold text-[var(--atlas-ink)] truncate leading-tight">
+                        {br.hashLabel}
+                      </span>
+                    </div>
+                    {lod !== "far" && br.dateLabel && (
+                      <div
+                        title={
+                          br.latestMtimeIso
+                            ? `最近更新：${formatDateTime(br.latestMtimeIso)}`
+                            : undefined
+                        }
+                        className="mt-0.5 flex items-center gap-1 min-w-0 text-[9.5px] font-mono tabular-nums leading-tight"
+                      >
+                        <span className="text-[var(--atlas-ink-muted)] truncate">
+                          更新 {br.dateLabel}
+                        </span>
+                        {br.recentCount7d > 0 && (
+                          <span className="text-emerald-700 [.dark_&]:text-emerald-300 font-semibold shrink-0">
+                            +{br.recentCount7d} 近期
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -4300,17 +5714,16 @@ export function ProjectStructurePopover({
                   projectId={projId}
                   projectName={projName}
                   isDragging={draggingNodeId === st.id}
+                  isExpanded={openStackState?.stackId === st.id}
                   onNodePointerDown={handleNodePointerDown}
                   shouldSuppressClick={shouldSuppressClick}
-                  onOpenVersionTab={() => {
-                    const tab =
-                      st.stackKind === "ai_process"
-                        ? "drafts"
-                        : st.stackKind === "raw_bulk"
-                          ? "raw_data"
-                          : "versions";
-                    closeProjectStructure();
-                    onOpenProject(projId, { initialTab: tab });
+                  onToggleExpand={(stackNode, anchorRect) => {
+                    dismissUniversalPeekImmediate();
+                    setOpenStackState((prev) =>
+                      prev?.stackId === stackNode.id
+                        ? null
+                        : { stackId: stackNode.id, anchorRect }
+                    );
                   }}
                 />
               ))}
@@ -4400,7 +5813,7 @@ export function ProjectStructurePopover({
                 label="自适应满屏"
                 onClick={() => {
                   const vpW = window.innerWidth - 24;
-                  const vpH = Math.max(320, window.innerHeight - 24 - 56);
+                  const vpH = Math.max(320, window.innerHeight - 24 - 56 - recentStripExtraH);
                   setCam(computeAutoFitCam(vpW, vpH, topology));
                 }}
                 className="!border-0 !bg-transparent !text-[var(--atlas-verified)]"
@@ -4408,7 +5821,38 @@ export function ProjectStructurePopover({
             </div>
           )}
         </div>
+        )}
       </div>
+
+      {workspaceMode === "canvas" &&
+        openStackState &&
+        topology &&
+        (() => {
+          const activeStack = topology.stacks.find((s) => s.id === openStackState.stackId);
+          if (!activeStack) return null;
+          return (
+            <FoldedStackListPopover
+              stackNode={activeStack}
+              anchorRect={openStackState.anchorRect}
+              isDark={isDark}
+              projectId={projId}
+              projectName={projName}
+              onSelectCard={(c) => void handleOpenCard(c, projId)}
+              onOpenVersionTab={() => {
+                const tab =
+                  activeStack.stackKind === "ai_process"
+                    ? "drafts"
+                    : activeStack.stackKind === "raw_bulk"
+                      ? "raw_data"
+                      : "versions";
+                setOpenStackState(null);
+                closeProjectStructure();
+                onOpenProject(projId, { initialTab: tab });
+              }}
+              onClose={() => setOpenStackState(null)}
+            />
+          );
+        })()}
     </>,
     document.body
   );

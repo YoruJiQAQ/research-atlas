@@ -126,9 +126,23 @@ from .schema import (
     try_load_sqlite_vec,
     utc_now_iso,
 )
+from . import deliverable_evidence as _deliverable_evidence_mod
 from .deliverable_evidence import (
     KEY_RESULT_VISUAL_EXTS,
     compute_authoritative_key_results,
+)
+from .project_entries import (
+    _RAW_TRIPLET_EXTS,
+    _make_fast_privacy_filter,
+    _normalize_doc_pair_stem,
+    generate_entries_agent_prompt,
+    invalidate_entries_cache,
+    is_variant_stem_collapse,
+    merge_project_entries,
+    patch_project_entry,
+    query_project_entries,
+    reset_project_entry,
+    upsert_project_entry,
 )
 from .file_formats import resolve_file_format
 from .search_engine import (
@@ -176,6 +190,50 @@ class ProjectActionRequest(BaseModel):
     action: Literal["snooze", "resume", "shelve", "archive", "pin", "unpin", "set_deadline"]
     snooze_days: int | None = None
     deadline_at: str | None = None
+
+
+class ProjectEntryUpsertRequest(BaseModel):
+    entry_key: str | None = None
+    title: str = Field(min_length=1, max_length=240)
+    summary: str | None = None
+    kind: Literal["workstream", "deliverable", "manual", "dataset", "session_group"] | None = None
+    file_ids: list[str] | None = None
+    session_ids: list[str] | None = None
+    excluded_file_ids: list[str] | None = None
+    human_note: str | None = None
+    is_pinned: bool | None = None
+    is_verified: bool | None = None
+    is_archived: bool | None = None
+    representative_file_id: str | None = None
+    sort_order: int | None = None
+    origin: Literal["auto", "agent", "human"] = "human"
+    force: bool = False
+
+
+class ProjectEntryPatchRequest(BaseModel):
+    title: str | None = None
+    summary: str | None = None
+    human_note: str | None = None
+    kind: Literal["workstream", "deliverable", "manual", "dataset", "session_group"] | None = None
+    is_pinned: bool | None = None
+    is_verified: bool | None = None
+    is_archived: bool | None = None
+    representative_file_id: str | None = None
+    add_file_ids: list[str] | None = None
+    remove_file_ids: list[str] | None = None
+    add_session_ids: list[str] | None = None
+    remove_session_ids: list[str] | None = None
+    sort_order: int | None = None
+    origin: Literal["auto", "agent", "human"] = "human"
+    force: bool = False
+
+
+class ProjectEntryMergeRequest(BaseModel):
+    source_entry_ids: list[str] = Field(min_length=1)
+    target_entry_id: str = Field(min_length=1)
+    title: str | None = None
+    summary: str | None = None
+    origin: Literal["auto", "agent", "human"] = "human"
 
 
 class WorkspaceCreateRequest(BaseModel):
@@ -399,10 +457,13 @@ class QuoteToAgentRequest(BaseModel):
 
 
 class FileDecisionRequest(BaseModel):
-    review_state: Literal["verified", "unreviewed", "rejected", "unknown", "reset"] | None = None
-    adoption_state: Literal[
-        "adopted", "submitted", "published", "proposed", "candidate", "withdrawn", "reset"
+    review_state: Literal[
+        "verified", "approved", "unreviewed", "rejected", "hidden_from_kr", "rejected_noise", "unknown", "reset"
     ] | None = None
+    adoption_state: Literal[
+        "adopted", "submitted", "published", "proposed", "candidate", "withdrawn", "hidden_from_kr", "rejected_noise", "rejected", "reset"
+    ] | None = None
+    decision_scope: Literal["global", "key_results"] | None = None
     note: str | None = None
     reset: bool = False
 
@@ -1022,6 +1083,10 @@ _RE_DOC_EXPLICIT_VER_TAIL = re.compile(
 _RE_DOC_TRAILING_NUM = re.compile(
     r"^(.*?)(?:[\s_-]+(\d{1,2})|(?<=[a-zA-Z\u4e00-\u9fff])(\d{1}))$"
 )
+_RE_CJK_CHAR_GLOBAL = re.compile(r"[\u4e00-\u9fff]")
+_RE_CJK_STRUCTURAL_END_GLOBAL = re.compile(
+    r"(?:第|图|表|章|节|页|组|号|期|次|年|月|日|样品|试样|批次|系列|通道|阶段|方案|模型|数据|曲线|位置|区域)$"
+)
 _RE_STRUCTURAL_OR_UNIT_END = re.compile(
     r"(?:\b(?:chap|chapter|part|sec|section|fig|figure|scheme|table|tab|page|slide|step|stage|case|run|sample|specimen|"
     r"site|fov|line|linescan|map|point|spot|scan|ep|fast|furnace|hw|homework|lec|lecture|week|lab|quiz|exam|set|group|batch|route|model)|"
@@ -1031,7 +1096,7 @@ _RE_STRUCTURAL_OR_UNIT_END = re.compile(
 
 
 def compute_doc_revision_family_key(name: str, ext_l: str) -> str:
-    """Domain-general document revision stem normalizer (handles `-1`, ` 1`, `2`, `(1)`, `v2`, `final`, `副本` while protecting `Chap 1/Fig 1/Sample 1` and `Author - 2021 - Title` papers)."""
+    """Domain-general document revision stem normalizer (handles `-1`, ` 1`, `2`, `(1)`, `v2`, `final`, `副本` for ASCII & CJK >= 2 chars while protecting `Chap 1/Fig 1/Sample 1/图1`)."""
     raw_stem = Path(name or "").stem
     raw_stem = re.sub(r"\.sync-conflict-[^\s.]*", "", raw_stem, flags=re.IGNORECASE).strip()
     if not raw_stem:
@@ -1050,7 +1115,13 @@ def compute_doc_revision_family_key(name: str, ext_l: str) -> str:
     if m_num:
         base_cand = m_num.group(1).strip(" _-.")
         norm_base = re.sub(r"[\s_-]+", " ", base_cand).strip().lower()
-        if len(norm_base) >= 5 and not _RE_STRUCTURAL_OR_UNIT_END.search(norm_base):
+        cjk_cnt = len(_RE_CJK_CHAR_GLOBAL.findall(norm_base))
+        is_long_enough = (cjk_cnt >= 2) or (len(norm_base) >= 5)
+        if (
+            is_long_enough
+            and not _RE_STRUCTURAL_OR_UNIT_END.search(norm_base)
+            and not _RE_CJK_STRUCTURAL_END_GLOBAL.search(norm_base)
+        ):
             cur = base_cand
             for _ in range(2):
                 nxt2 = _RE_DOC_EXPLICIT_VER_TAIL.sub("", cur).strip(" _-.")
@@ -1181,11 +1252,60 @@ _SQL_IS_VENDORED = """(
     OR LOWER(rel_path) LIKE '%/segment-anything/%'
     OR LOWER(rel_path) LIKE '%/site-packages/%'
     OR LOWER(rel_path) LIKE '%/node_modules/%'
+    OR LOWER(rel_path) LIKE '%/vendor/%'
+    OR LOWER(rel_path) LIKE '%/third_party/%'
+    OR LOWER(rel_path) LIKE '%/.venv/%'
+    OR LOWER(rel_path) LIKE '%/venv/%'
+    OR LOWER(rel_path) LIKE '%/win-unpacked/%'
+    OR LOWER(rel_path) LIKE 'win-unpacked/%'
+    OR LOWER(rel_path) LIKE '%/staging/%'
+    OR LOWER(rel_path) LIKE 'staging/%'
+    OR LOWER(rel_path) LIKE '%/backups/%'
+    OR LOWER(rel_path) LIKE 'backups/%'
+    OR LOWER(rel_path) LIKE '%/backup/%'
+    OR LOWER(rel_path) LIKE 'backup/%'
+    OR LOWER(rel_path) LIKE '%/logs/%'
+    OR LOWER(rel_path) LIKE 'logs/%'
+    OR LOWER(rel_path) LIKE '%/deps/%'
+    OR LOWER(rel_path) LIKE '%/measuredata/%'
+    OR LOWER(rel_path) LIKE '%/embedded_projects/%'
+    OR LOWER(rel_path) LIKE '%/manuscript_review/%'
+    OR LOWER(rel_path) LIKE '%/rendered_manuscript/%'
+    OR LOWER(rel_path) LIKE '%/docx_media/%'
+    OR LOWER(rel_path) LIKE '%/scene_assets/%'
+    OR LOWER(name) LIKE 'oleobject%'
+    OR LOWER(rel_path) LIKE '%/lib/python%'
+    OR (
+        INSTR(LOWER(rel_path), '/packages/') > 0
+        AND (
+            LOWER(rel_path) LIKE '%/packages/numpy/%'
+            OR LOWER(rel_path) LIKE '%/packages/scipy/%'
+            OR LOWER(rel_path) LIKE '%/packages/matplotlib/%'
+            OR LOWER(rel_path) LIKE '%/packages/pandas/%'
+            OR LOWER(rel_path) LIKE '%/packages/pil/%'
+            OR LOWER(rel_path) LIKE '%/packages/pip/%'
+            OR LOWER(rel_path) LIKE '%/packages/setuptools/%'
+            OR LOWER(rel_path) LIKE '%/packages/fonttools/%'
+            OR LOWER(rel_path) LIKE '%/packages/contourpy/%'
+            OR LOWER(rel_path) LIKE '%/packages/kiwisolver/%'
+            OR LOWER(rel_path) LIKE '%/packages/cycler/%'
+            OR LOWER(rel_path) LIKE '%/packages/pyparsing/%'
+            OR LOWER(rel_path) LIKE '%/packages/dateutil/%'
+            OR LOWER(rel_path) LIKE '%/packages/packaging/%'
+            OR LOWER(rel_path) LIKE '%/packages/torch/%'
+            OR LOWER(rel_path) LIKE '%/packages/sklearn/%'
+            OR LOWER(rel_path) LIKE '%/packages/cv2/%'
+        )
+    )
     OR LOWER(name) IN (
         'installer','record','requested','wheel','metadata','top_level.txt','entry_points.txt',
-        'contributing.md','code_of_conduct.md','security.md','authors','license','license.txt','member.txt'
+        'contributing.md','code_of_conduct.md','security.md','authors','license','license.txt',
+        'license.electron.txt','licenses.chromium.html','member.txt',
+        'package-lock.json','pnpm-lock.yaml','yarn.lock','bun.lockb','poetry.lock','cargo.lock','third_party.lock',
+        '.gitignore','.gitattributes','.npmrc'
     )
-    OR LOWER(ext) IN ('.pth', '.onnx', '.safetensors', '.pt', '.ckpt', '.whl')
+    OR LOWER(ext) IN ('.log', '.lock', '.lnk', '.pth', '.onnx', '.safetensors', '.pt', '.ckpt', '.whl', '.dll', '.pdb', '.so', '.dylib', '.pyd', '.exe', '.msi', '.lib', '.obj', '.o', '.class')
+    OR (LOWER(ext) IN ('.txt', '.md') AND NULLIF(mtime_iso, '') IS NOT NULL AND mtime_iso < '2005-01-01')
 )"""
 
 _SQL_IS_CURATED_FIGURE = """(
@@ -1205,9 +1325,8 @@ _SQL_IS_CURATED_FIGURE = """(
     )
 )"""
 
-_SQL_IS_RAW_DATA = f"""(
-    NOT {_SQL_IS_VENDORED}
-    AND NOT {_SQL_IS_CURATED_FIGURE}
+_SQL_IS_RAW_DATA_NO_VENDOR_CHECK = f"""(
+    NOT {_SQL_IS_CURATED_FIGURE}
     AND COALESCE(archetype, '') != 'interactive_showcase'
     AND COALESCE(review_state, '') != 'verified'
     AND COALESCE(adoption_state, '') NOT IN ('submitted', 'published')
@@ -1242,6 +1361,11 @@ _SQL_IS_RAW_DATA = f"""(
     )
 )"""
 
+_SQL_IS_RAW_DATA = f"""(
+    NOT {_SQL_IS_VENDORED}
+    AND {_SQL_IS_RAW_DATA_NO_VENDOR_CHECK}
+)"""
+
 _SQL_IS_SCRATCH_OR_COPY = """(
     LOWER(name) = '1.docx'
     OR LOWER(name) = '1.pptx'
@@ -1252,12 +1376,33 @@ _SQL_IS_SCRATCH_OR_COPY = """(
     OR LOWER(name) LIKE '%副本%'
     OR LOWER(name) LIKE '%_smoke%'
     OR LOWER(name) IN ('candidate.pptx', 'log_only.pptx', 'round_only.pptx')
-    OR LOWER(rel_path) LIKE '%/%20%'
+    OR INSTR(rel_path, '%20') > 0
     OR LOWER(rel_path) LIKE '%/.manual_re%'
     OR LOWER(rel_path) LIKE '%/docx_render_check/%'
+    OR LOWER(rel_path) LIKE '%pptx_render%'
     OR LOWER(rel_path) LIKE '%/qa_audit%'
+    OR LOWER(rel_path) LIKE '%/embedded_projects/%'
+    OR LOWER(rel_path) LIKE '%/manuscript_review/%'
+    OR LOWER(rel_path) LIKE '%/rendered_manuscript/%'
+    OR LOWER(rel_path) LIKE '%/docx_media/%'
+    OR LOWER(rel_path) LIKE '%/scene_assets/%'
+    OR LOWER(name) LIKE 'oleobject%'
+    OR LOWER(rel_path) LIKE '%/logs/%'
+    OR LOWER(rel_path) LIKE 'logs/%'
+    OR LOWER(rel_path) LIKE '%/tmp/%'
+    OR LOWER(rel_path) LIKE 'tmp/%'
+    OR LOWER(rel_path) LIKE '%/temp/%'
+    OR LOWER(rel_path) LIKE 'temp/%'
+    OR LOWER(rel_path) LIKE '%/staging/%'
+    OR LOWER(rel_path) LIKE 'staging/%'
+    OR LOWER(rel_path) LIKE '%/backups/%'
+    OR LOWER(rel_path) LIKE 'backups/%'
+    OR LOWER(rel_path) LIKE '%/win-unpacked/%'
+    OR LOWER(rel_path) LIKE 'win-unpacked/%'
     OR LOWER(rel_path) LIKE '%/.codex-build/%'
     OR LOWER(rel_path) LIKE '%/.tmp_pdfium/%'
+    OR LOWER(rel_path) LIKE '%/.%'
+    OR LOWER(rel_path) LIKE '.%/%'
 )"""
 
 _SQL_ADOPTED_PRIORITY_ORDER = """
@@ -1297,6 +1442,37 @@ def _build_project_scope_sql(
 
 _PROJECT_DETAIL_CACHE: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
 _LINEAGE_ALL_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_LINEAGE_SIMPLE_CACHE: tuple[float, set[str], dict[str, str]] | None = None
+
+
+def _get_cached_simple_lineage_maps(conn: sqlite3.Connection) -> tuple[set[str], dict[str, str]]:
+    """Fast (<2 ms cold / <0.01 ms warm) lineage lookup WITHOUT 1,800 random PK seeks into `files`!"""
+    global _LINEAGE_SIMPLE_CACHE
+    now_m = time.monotonic()
+    if _LINEAGE_SIMPLE_CACHE is not None and (now_m - _LINEAGE_SIMPLE_CACHE[0]) < 120.0:
+        return _LINEAGE_SIMPLE_CACHE[1], _LINEAGE_SIMPLE_CACHE[2]
+    older_set: set[str] = set()
+    f_to_vg: dict[str, str] = {}
+    try:
+        for lr in conn.execute(
+            """
+            SELECT cluster_key, older_file_id, newer_file_id
+            FROM artifact_lineage
+            WHERE invalid_at IS NULL
+              AND relation IN ('supersedes', 'version_of', 'duplicate_of');
+            """
+        ).fetchall():
+            ofid = str(lr[1])
+            nfid = str(lr[2])
+            ck_l = str(lr[0] or "").strip()
+            older_set.add(ofid)
+            if ck_l:
+                f_to_vg[ofid] = ck_l
+                f_to_vg[nfid] = ck_l
+    except sqlite3.OperationalError:
+        pass
+    _LINEAGE_SIMPLE_CACHE = (now_m, older_set, f_to_vg)
+    return older_set, f_to_vg
 
 
 def _get_cached_lineage_edges(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -1405,6 +1581,7 @@ def query_project_detail(
         )
 
     adopted_where = _PROJ_TAB_SQL["adopted"]
+    cutoff_14d_ns_pd = int((datetime.now(timezone.utc) - timedelta(days=14)).timestamp() * 1e9)
     if scope_file_cnt <= 5000:
         canon_rows = conn.execute(
             f"""
@@ -1418,12 +1595,21 @@ def query_project_detail(
         recent_rows = conn.execute(
             f"""
             SELECT * FROM files
-            WHERE {file_scope_sql} AND is_excluded = 0 AND is_regenerable = 0
+            WHERE {file_scope_sql} AND is_excluded = 0
+              AND (
+                  is_regenerable = 0
+                  OR (LOWER(ext) IN ('.html', '.htm') AND COALESCE(origin, '') = 'simulation')
+                  OR (LOWER(ext) IN ('.png', '.pdf', '.svg') AND COALESCE(origin, '') = 'simulation' AND COALESCE(archetype, '') IN ('plot_figure', 'figure', 'curated_figure') AND mtime_ns >= ?)
+              )
+              AND COALESCE(review_state, '') != 'rejected'
+              AND COALESCE(adoption_state, '') != 'withdrawn'
+              AND COALESCE(origin, '') != 'agent'
               AND NOT {_SQL_IS_VENDORED}
+              AND NOT {_SQL_IS_SCRATCH_OR_COPY}
             ORDER BY mtime_ns DESC
             LIMIT 30;
             """,
-            file_scope_params,
+            [*file_scope_params, cutoff_14d_ns_pd],
         ).fetchall()
     else:
         # Mega-project `<8 ms` indexed fast path: fetch adopted + recent IDs first, then 1 single batch SELECT!
@@ -1433,12 +1619,21 @@ def query_project_detail(
         for rr in conn.execute(
             f"""
             SELECT id, mtime_ns FROM files INDEXED BY idx_files_ext_mtime
-            WHERE ext IN ('.pdf', '.pptx', '.docx', '.xlsx', '.opju', '.mph')
-              AND +project_id IN ({ph_scope}) AND +is_excluded = 0 AND +is_regenerable = 0
+            WHERE ext IN ('.pdf', '.pptx', '.docx', '.xlsx', '.opju', '.mph', '.html', '.htm', '.png', '.svg', '.py', '.md')
+              AND +project_id IN ({ph_scope}) AND +is_excluded = 0
+              AND (
+                  +is_regenerable = 0
+                  OR (ext IN ('.html', '.htm') AND COALESCE(origin, '') = 'simulation')
+                  OR (ext IN ('.png', '.pdf', '.svg') AND COALESCE(origin, '') = 'simulation' AND COALESCE(archetype, '') IN ('plot_figure', 'figure', 'curated_figure') AND mtime_ns >= ?)
+              )
+              AND COALESCE(review_state, '') != 'rejected'
+              AND COALESCE(adoption_state, '') != 'withdrawn'
+              AND COALESCE(origin, '') != 'agent'
+              AND NOT {_SQL_IS_VENDORED} AND NOT {_SQL_IS_SCRATCH_OR_COPY}
             ORDER BY mtime_ns DESC
             LIMIT 25;
             """,
-            scope_pids,
+            [*scope_pids, cutoff_14d_ns_pd],
         ).fetchall():
             rid_s = str(rr[0])
             if rid_s not in seen_rec:
@@ -3738,7 +3933,9 @@ _PROJ_TAB_SQL: dict[str, str] = {
 }
 
 
-_STRUCTURE_BASE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_STRUCTURE_BASE_CACHE: dict[str, tuple[float, dict[str, Any], dict[str, Any]]] = {}
+_WORKBOOK_XY_CACHE: dict[tuple[str, int], bool] = {}
+_TABULAR_XY_CACHE: dict[tuple[str, int], bool] = {}
 _PROJECT_FILES_COUNTS_CACHE: dict[str, tuple[float, dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]] = {}
 _CORPUS_CAUSAL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _OVERVIEW_ENRICH_CACHE: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
@@ -3844,7 +4041,7 @@ def _get_corpus_ast_causal_index(conn: sqlite3.Connection) -> dict[str, Any]:
             WHERE ext = '.py'
               {ws_filter_sql}
               AND is_excluded = 0
-              AND size_bytes BETWEEN 40 AND 1500000
+              AND size_bytes BETWEEN 40 AND 200000
               AND NOT {_SQL_IS_VENDORED}
         ) ranked
         JOIN files ON files.id = ranked.r_id
@@ -3868,10 +4065,11 @@ def _get_corpus_ast_causal_index(conn: sqlite3.Connection) -> dict[str, Any]:
         corpus_ws_ids,
     ).fetchall()
 
+    is_priv_ast = _make_fast_privacy_filter()
     file_by_abs_low: dict[str, sqlite3.Row] = {}
     file_by_id: dict[str, sqlite3.Row] = {}
     for r in [*py_rows, *json_rows]:
-        if is_privacy_excluded(str(r["rel_path"] or ""))[0]:
+        if is_priv_ast(str(r["rel_path"] or "")):
             continue
         fid = str(r["id"])
         file_by_id[fid] = r
@@ -4222,7 +4420,8 @@ def _trigger_corpus_causal_warm_bg(conn: sqlite3.Connection) -> None:
 
     def _bg() -> None:
         try:
-            time.sleep(0.08)
+            # Yield during initial cold request bursts so AST parsing never contends for the GIL or SQLite I/O
+            time.sleep(6.0)
             c = sqlite3.connect(f"file:{Path(db_file).as_posix()}?mode=ro", uri=True)
             c.row_factory = sqlite3.Row
             try:
@@ -4282,6 +4481,159 @@ def _fast_query_adopted_ids_for_large_scope(
         id_list,
     ).fetchall()
     return [str(r[0]) for r in rows]
+
+
+_GENERIC_ADOPTED_BASENAMES: frozenset[str] = frozenset(
+    {
+        "readme.md",
+        "index.html",
+        "index.md",
+        "main.py",
+        "summary.pptx",
+        "summary.xlsx",
+        "summary.docx",
+        "summary.pdf",
+        "notes.md",
+    }
+)
+
+
+def _collapse_adopted_file_rows(
+    conn: sqlite3.Connection,
+    rows: list[sqlite3.Row],
+) -> tuple[list[sqlite3.Row], dict[str, list[dict[str, Any]]]]:
+    """Collapse exact copies, version chains, cross-format doc pairs, raw triplets, and syntactic variant stems on `tab=adopted`.
+
+    Preserves the priority position of each family while always electing the newest / largest / highest-authority
+    canonical survivor as the representative row and attaching siblings under `collapsed_versions`.
+    """
+    if len(rows) <= 1:
+        return list(rows), {}
+
+    lineage_older_fids, file_to_vg = _get_cached_simple_lineage_maps(conn)
+
+    families: list[list[sqlite3.Row]] = []
+    fam_by_sha: dict[str, int] = {}
+    fam_by_name: dict[str, int] = {}
+    fam_by_dir_name: dict[tuple[str, str], int] = {}
+    fam_by_vg: dict[str, int] = {}
+    fam_by_rev_ext: dict[tuple[str, str, str], int] = {}
+    fam_by_doc_pair: dict[tuple[str, str], int] = {}
+    fam_by_xdir_pair: dict[str, int] = {}
+    fam_by_raw_trip: dict[tuple[str, str], int] = {}
+    fam_variant_stems: list[tuple[str, str, str, int]] = []
+
+    for r in rows:
+        fid = str(r["id"])
+        nm = str(r["name"] or "")
+        nm_l = nm.strip().lower()
+        ex_l = normalize_ext(str(r["ext"] or ""), nm)
+        sha = str(_rget(r, "full_sha256") or _rget(r, "content_hash") or "").strip()
+        sha_k = sha if len(sha) >= 16 else None
+        pdir_l = str(_rget(r, "parent_dir") or "").replace("\\", "/").strip("/").lower()
+        if not pdir_l:
+            rn = str(r["rel_path"] or "").replace("\\", "/").strip("/")
+            pdir_l = rn.rsplit("/", 1)[0].lower() if "/" in rn else ""
+        vg = file_to_vg.get(fid)
+        pair_stem = _normalize_doc_pair_stem(nm, ex_l)
+        rev_ext_k = (pdir_l, ex_l, pair_stem) if pair_stem else None
+        doc_pair_k = (pdir_l, pair_stem) if (pair_stem and ex_l in _DOC_PAIR_EXTS) else None
+        xdir_pair_k = (
+            pair_stem
+            if (
+                pair_stem
+                and len(pair_stem) >= 6
+                and pair_stem not in _GENERIC_XDIR_PAIR_STEMS_API
+                and ex_l in _DOC_PAIR_EXTS
+            )
+            else None
+        )
+        raw_trip_k = (pdir_l, pair_stem) if (pair_stem and ex_l in _RAW_TRIPLET_EXTS) else None
+
+        fam_idx: int | None = None
+        if sha_k is not None and sha_k in fam_by_sha:
+            fam_idx = fam_by_sha[sha_k]
+        elif nm_l and nm_l not in _GENERIC_ADOPTED_BASENAMES and nm_l in fam_by_name:
+            fam_idx = fam_by_name[nm_l]
+        elif nm_l and (pdir_l, nm_l) in fam_by_dir_name:
+            fam_idx = fam_by_dir_name[(pdir_l, nm_l)]
+        elif vg is not None and vg in fam_by_vg:
+            fam_idx = fam_by_vg[vg]
+        elif rev_ext_k is not None and rev_ext_k in fam_by_rev_ext:
+            fam_idx = fam_by_rev_ext[rev_ext_k]
+        elif doc_pair_k is not None and doc_pair_k in fam_by_doc_pair:
+            fam_idx = fam_by_doc_pair[doc_pair_k]
+        elif xdir_pair_k is not None and xdir_pair_k in fam_by_xdir_pair:
+            fam_idx = fam_by_xdir_pair[xdir_pair_k]
+        elif raw_trip_k is not None and raw_trip_k in fam_by_raw_trip:
+            fam_idx = fam_by_raw_trip[raw_trip_k]
+        elif pair_stem:
+            for ap, ae, ast, a_fidx in fam_variant_stems:
+                if is_variant_stem_collapse(pdir_l, ex_l, pair_stem, ap, ae, ast):
+                    fam_idx = a_fidx
+                    break
+
+        if fam_idx is None:
+            fam_idx = len(families)
+            families.append([r])
+        else:
+            families[fam_idx].append(r)
+
+        if sha_k is not None:
+            fam_by_sha.setdefault(sha_k, fam_idx)
+        if nm_l and nm_l not in _GENERIC_ADOPTED_BASENAMES:
+            fam_by_name.setdefault(nm_l, fam_idx)
+        if nm_l:
+            fam_by_dir_name.setdefault((pdir_l, nm_l), fam_idx)
+        if vg is not None:
+            fam_by_vg.setdefault(vg, fam_idx)
+        if rev_ext_k is not None:
+            fam_by_rev_ext.setdefault(rev_ext_k, fam_idx)
+        if doc_pair_k is not None:
+            fam_by_doc_pair.setdefault(doc_pair_k, fam_idx)
+        if xdir_pair_k is not None:
+            fam_by_xdir_pair.setdefault(xdir_pair_k, fam_idx)
+        if raw_trip_k is not None:
+            fam_by_raw_trip.setdefault(raw_trip_k, fam_idx)
+        if pair_stem:
+            fam_variant_stems.append((pdir_l, ex_l, pair_stem, fam_idx))
+
+    def _survivor_rank(row: sqlite3.Row) -> tuple[int, int, int, str, int, int]:
+        fid_s = str(row["id"])
+        rev_s = str(_rget(row, "review_state") or "")
+        adopt_s = str(_rget(row, "adoption_state") or "")
+        meta_s = str(_rget(row, "metadata_json") or "")
+        iso_s = _iso_from_mtime(_rget(row, "mtime_iso"), mtime_ns=int(_rget(row, "mtime_ns") or 0)) or ""
+        return (
+            1 if (rev_s == "verified" and adopt_s in ("submitted", "published")) else 0,
+            1 if (adopt_s in ("submitted", "published") or '"submitted_final"' in meta_s) else 0,
+            1 if fid_s not in lineage_older_fids else 0,
+            iso_s,
+            int(_rget(row, "size_bytes") or 0),
+            len(str(row["name"] or "")),
+        )
+
+    reps_out: list[sqlite3.Row] = []
+    collapsed_by_rep: dict[str, list[dict[str, Any]]] = {}
+    for fam in families:
+        if len(fam) == 1:
+            reps_out.append(fam[0])
+            continue
+        ordered = sorted(fam, key=_survivor_rank, reverse=True)
+        winner = ordered[0]
+        reps_out.append(winner)
+        collapsed_by_rep[str(winner["id"])] = [
+            {
+                "id": str(sr["id"]),
+                "name": str(sr["name"] or ""),
+                "rel_path": str(sr["rel_path"] or ""),
+                "ext": str(sr["ext"] or ""),
+                "size_bytes": int(_rget(sr, "size_bytes") or 0),
+                "mtime_iso": _iso_from_mtime(_rget(sr, "mtime_iso"), mtime_ns=int(_rget(sr, "mtime_ns") or 0)),
+            }
+            for sr in ordered[1:]
+        ]
+    return reps_out, collapsed_by_rep
 
 
 def query_project_files(
@@ -4451,9 +4803,11 @@ def query_project_files(
 
     data_suites = _apply_target_to_suites(base_suites, highlight_file_id)
 
-    # 3. Fast Page Fetch (<6 ms even on 55k-file projects!)
+    # 3. Fast Page Fetch (<6 ms even on 55k-file projects!) + M4 sibling collapse on `tab=adopted`
     c_total_all = int(counts.get("all") or 0)
     rows: list[sqlite3.Row] = []
+    collapsed_by_rep: dict[str, list[dict[str, Any]]] = {}
+    counts_out = dict(counts)
 
     if c_total_all > 5000 and tab_k == "adopted":
         adp_ids = (
@@ -4461,15 +4815,23 @@ def query_project_files(
             if adp_ids_cached is not None
             else _fast_query_adopted_ids_for_large_scope(conn, scope_sql, scope_params, eff_pids)
         )
-        counts["adopted"] = len(adp_ids)
-        page_ids = adp_ids[int(offset) : int(offset) + int(limit)]
-        if page_ids:
-            ph_pg = ",".join("?" for _ in page_ids)
+        fetch_cap = max(240, (int(offset) + int(limit)) * 3)
+        pool_ids = adp_ids[:fetch_cap]
+        if pool_ids:
+            ph_pg = ",".join("?" for _ in pool_ids)
             by_id = {
                 str(r["id"]): r
-                for r in conn.execute(f"SELECT {_LIGHT_FILE_COLS} FROM files WHERE id IN ({ph_pg});", page_ids).fetchall()
+                for r in conn.execute(f"SELECT {_LIGHT_FILE_COLS} FROM files WHERE id IN ({ph_pg});", pool_ids).fetchall()
             }
-            rows = [by_id[fid] for fid in page_ids if fid in by_id]
+            pool_rows = [by_id[fid] for fid in pool_ids if fid in by_id]
+            collapsed_rows, collapsed_by_rep = _collapse_adopted_file_rows(conn, pool_rows)
+            if len(adp_ids) <= fetch_cap:
+                counts_out["adopted"] = len(collapsed_rows)
+            else:
+                counts_out["adopted"] = max(len(collapsed_rows), len(adp_ids) - (len(pool_rows) - len(collapsed_rows)))
+            rows = collapsed_rows[int(offset) : int(offset) + int(limit)]
+        else:
+            counts_out["adopted"] = 0
     elif c_total_all > 5000 and tab_k == "raw_data" and (int(offset) + int(limit)) <= 240:
         # Walk `idx_files_ext_mtime (ext, mtime_ns)` per raw visual extension so we stop after ~50 rows instead of scanning 44,398 rows!
         ph_eff = ",".join("?" for _ in eff_pids)
@@ -4546,25 +4908,57 @@ def query_project_files(
             order_sql = "is_canonical DESC, verify_weight DESC, mtime_ns DESC"
 
         # Two-stage PK fetch so SQLite's ORDER BY sorter only carries 24-byte `id`, never heavy JSON/abstract blobs!
-        id_rows = conn.execute(
-            f"""
-            SELECT id FROM files
-            WHERE {scope_sql} AND is_excluded = 0 AND ({tab_where})
-            ORDER BY {order_sql}
-            LIMIT ? OFFSET ?;
-            """,
-            [*scope_params, int(limit), int(offset)],
-        ).fetchall()
-        page_ids = [str(r[0]) for r in id_rows]
-        if page_ids:
-            ph_pg = ",".join("?" for _ in page_ids)
-            by_id = {
-                str(r["id"]): r
-                for r in conn.execute(f"SELECT {_LIGHT_FILE_COLS} FROM files WHERE id IN ({ph_pg});", page_ids).fetchall()
-            }
-            rows = [by_id[fid] for fid in page_ids if fid in by_id]
+        if tab_k == "adopted":
+            fetch_cap = max(240, (int(offset) + int(limit)) * 3)
+            id_rows = conn.execute(
+                f"""
+                SELECT id FROM files
+                WHERE {scope_sql} AND is_excluded = 0 AND ({tab_where})
+                ORDER BY {order_sql}
+                LIMIT ?;
+                """,
+                [*scope_params, fetch_cap],
+            ).fetchall()
+            pool_ids = [str(r[0]) for r in id_rows]
+            if pool_ids:
+                ph_pg = ",".join("?" for _ in pool_ids)
+                by_id = {
+                    str(r["id"]): r
+                    for r in conn.execute(f"SELECT {_LIGHT_FILE_COLS} FROM files WHERE id IN ({ph_pg});", pool_ids).fetchall()
+                }
+                pool_rows = [by_id[fid] for fid in pool_ids if fid in by_id]
+                collapsed_rows, collapsed_by_rep = _collapse_adopted_file_rows(conn, pool_rows)
+                if len(pool_ids) < fetch_cap:
+                    counts_out["adopted"] = len(collapsed_rows)
+                else:
+                    counts_out["adopted"] = max(len(collapsed_rows), int(counts_out.get("adopted") or 0) - (len(pool_rows) - len(collapsed_rows)))
+                rows = collapsed_rows[int(offset) : int(offset) + int(limit)]
+        else:
+            id_rows = conn.execute(
+                f"""
+                SELECT id FROM files
+                WHERE {scope_sql} AND is_excluded = 0 AND ({tab_where})
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?;
+                """,
+                [*scope_params, int(limit), int(offset)],
+            ).fetchall()
+            page_ids = [str(r[0]) for r in id_rows]
+            if page_ids:
+                ph_pg = ",".join("?" for _ in page_ids)
+                by_id = {
+                    str(r["id"]): r
+                    for r in conn.execute(f"SELECT {_LIGHT_FILE_COLS} FROM files WHERE id IN ({ph_pg});", page_ids).fetchall()
+                }
+                rows = [by_id[fid] for fid in page_ids if fid in by_id]
 
     items = [serialize_file(r) for r in rows]
+    if tab_k == "adopted":
+        for it in items:
+            sibs = collapsed_by_rep.get(str(it["id"])) or []
+            it["collapsed_count"] = len(sibs)
+            it["version_count"] = 1 + len(sibs)
+            it["collapsed_versions"] = sibs
     _hydrate_pptx_file_abstracts(conn, items)
 
     highlighted: dict[str, Any] | None = None
@@ -4580,10 +4974,10 @@ def query_project_files(
         "tab": tab_k,
         "items": items,
         "data_suites": data_suites,
-        "total": counts[tab_k],
+        "total": counts_out[tab_k],
         "offset": int(offset),
         "limit": int(limit),
-        "counts": counts,
+        "counts": counts_out,
         "highlighted_file": highlighted,
     }
 
@@ -4672,7 +5066,16 @@ def _is_non_experimental_suite_candidate(r: sqlite3.Row, ext_l: str) -> bool:
 
 def _workbook_has_verified_numeric_xy(abs_path: Path, ext_l: str) -> bool:
     """Quantitative cell-schema gate (`R32`): require >=1 worksheet with >=5 valid numeric data rows, >=2 numeric columns, >=55% numeric cell density, and non-code measurements."""
+    try:
+        st_wb = abs_path.stat()
+        wb_ck = (str(abs_path), int(st_wb.st_mtime_ns))
+    except OSError:
+        return False
+    hit_wb = _WORKBOOK_XY_CACHE.get(wb_ck)
+    if hit_wb is not None:
+        return hit_wb
     sheets = extract_spreadsheet_sheets_preview(abs_path, ext_l)
+    res_wb = False
     for sh in sheets:
         hdr_blob = " ".join(str(h) for h in (sh.get("headers") or [])).lower()
         if _RE_NON_EXPERIMENTAL_ADMIN_OR_SCHEDULE.search(hdr_blob):
@@ -4708,22 +5111,34 @@ def _workbook_has_verified_numeric_xy(abs_path: Path, ext_l: str) -> bool:
                 xy_rows += 1
         num_ratio = (numeric_cells / float(total_cells)) if total_cells > 0 else 0.0
         if xy_rows >= 5 and num_ratio >= 0.55 and (has_decimal or len(distinct_vals) >= 6):
-            return True
-    return False
+            res_wb = True
+            break
+    if len(_WORKBOOK_XY_CACHE) > 2048:
+        _WORKBOOK_XY_CACHE.clear()
+    _WORKBOOK_XY_CACHE[wb_ck] = res_wb
+    return res_wb
 
 
 def _tabular_text_has_verified_numeric_xy(abs_path: Path) -> bool:
-    """Fast (<0.4 ms) quantitative schema gate for unpaired `.csv`/`.tsv`/`.dat` files: require >=5 numeric rows, >=2 numeric columns, >=55% numeric density (or 1-row scalar summary with >=2 decimal metrics)."""
-    if not abs_path.exists() or not abs_path.is_file():
+    """Fast (<0.4 ms, stat-cached) quantitative schema gate for unpaired `.csv`/`.tsv`/`.dat` files."""
+    try:
+        st_tb = abs_path.stat()
+        if not abs_path.is_file():
+            return False
+        tb_ck = (str(abs_path), int(st_tb.st_mtime_ns))
+    except OSError:
         return False
+    hit_tb = _TABULAR_XY_CACHE.get(tb_ck)
+    if hit_tb is not None:
+        return hit_tb
     try:
         with abs_path.open("rb") as f:
             raw = f.read(8192)
     except OSError:
+        _TABULAR_XY_CACHE[tb_ck] = False
         return False
-    if not raw:
-        return False
-    if raw.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0", b"\x89PNG", b"%PDF", b"\x89HDF", b"MZ", b"\x7fELF")) or b"\x00" in raw[:512]:
+    if not raw or raw.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0", b"\x89PNG", b"%PDF", b"\x89HDF", b"MZ", b"\x7fELF")) or b"\x00" in raw[:512]:
+        _TABULAR_XY_CACHE[tb_ck] = False
         return False
     try:
         txt = raw.decode("utf-8-sig")
@@ -4732,6 +5147,7 @@ def _tabular_text_has_verified_numeric_xy(abs_path: Path) -> bool:
 
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.lstrip().startswith(("#", "%", "//"))]
     if len(lines) < 2:
+        _TABULAR_XY_CACHE[tb_ck] = False
         return False
     sample_ln = lines[min(2, len(lines) - 1)]
     delim = "," if "," in sample_ln else ("\t" if "\t" in sample_ln else (";" if ";" in sample_ln else None))
@@ -4740,7 +5156,6 @@ def _tabular_text_has_verified_numeric_xy(abs_path: Path) -> bool:
         pts = s.split(delim) if delim else s.split()
         return [p.strip().strip('"').strip("'") for p in pts if p.strip().strip('"').strip("'")]
 
-    # Check if row 0 is header
     c0 = _split_c(lines[0])
     n0 = 0
     for tok in c0:
@@ -4751,6 +5166,7 @@ def _tabular_text_has_verified_numeric_xy(abs_path: Path) -> bool:
             pass
     data_lines = lines[1:] if (c0 and n0 < max(1, len(c0) // 2)) else lines
     if not data_lines:
+        _TABULAR_XY_CACHE[tb_ck] = False
         return False
 
     xy_rows = 0
@@ -4779,12 +5195,14 @@ def _tabular_text_has_verified_numeric_xy(abs_path: Path) -> bool:
             xy_rows += 1
 
     num_ratio = (numeric_cells / float(total_cells)) if total_cells > 0 else 0.0
-    if xy_rows >= 5 and num_ratio >= 0.55:
-        return True
-    # Allow compact 2-4 point physical calibration / summary curves when numeric density >= 70% and decimals exist
-    if 2 <= xy_rows <= 4 and len(data_lines) <= 5 and num_ratio >= 0.70 and decimal_cells >= 2:
-        return True
-    return False
+    ok_tb = bool(
+        (xy_rows >= 5 and num_ratio >= 0.55)
+        or (2 <= xy_rows <= 4 and len(data_lines) <= 5 and num_ratio >= 0.70 and decimal_cells >= 2)
+    )
+    if len(_TABULAR_XY_CACHE) > 4096:
+        _TABULAR_XY_CACHE.clear()
+    _TABULAR_XY_CACHE[tb_ck] = ok_tb
+    return ok_tb
 
 
 def build_data_suites(
@@ -4949,10 +5367,11 @@ def build_data_suites(
     json_by_campaign_dir: dict[str, dict[str, Any]] = causal_idx["json_by_campaign_dir"]
 
     groups: dict[str, dict[str, Any]] = {}
+    is_priv_suite = _make_fast_privacy_filter()
     for r in cand_rows:
         rel = str(r["rel_path"] or "")
         nm_raw = str(r["name"] or "")
-        if is_privacy_excluded(rel)[0]:
+        if is_priv_suite(rel):
             continue
         ext_l = normalize_ext(str(r["ext"] or ""), nm_raw)
         # Exclude pure text-mapping CSVs & non-experimental coursework/timetable/admin/literature workbooks (#146, #189)
@@ -4981,6 +5400,8 @@ def build_data_suites(
             g["script_rows"].append(r)
 
     suites_out: list[dict[str, Any]] = []
+    wb_global_probes = 0
+    csv_global_probes = 0
     for ck, g in groups.items():
         d_rows: list[sqlite3.Row] = list(g["data_rows"])
         if not d_rows:
@@ -5105,22 +5526,29 @@ def build_data_suites(
         dropped_schema = False
         csv_checked = 0
         csv_valid_cache: bool | None = None
+        wb_checked = 0
+        wb_valid_cache: bool | None = None
         for dr_chk in d_rows:
             fid_chk = str(dr_chk["id"])
             ex_chk = normalize_ext(str(dr_chk["ext"] or ""), str(dr_chk["name"] or ""))
             is_ast_io = fid_chk in scripts_by_io_fid
             if ex_chk in (".xlsx", ".xls", ".ods", ".xlsm") and not is_ast_io:
-                if not _workbook_has_verified_numeric_xy(Path(str(dr_chk["abs_path"] or "")), ex_chk):
+                if wb_checked < 1 and wb_global_probes < 6:
+                    ok_wb = _workbook_has_verified_numeric_xy(Path(str(dr_chk["abs_path"] or "")), ex_chk)
+                    wb_checked += 1
+                    wb_global_probes += 1
+                    wb_valid_cache = True if (wb_valid_cache or ok_wb) else False
+                if wb_valid_cache is False:
                     dropped_schema = True
                     continue
             elif ex_chk in (".csv", ".tsv", ".dat") and not verified_plot_rows and not linked_script_fids:
-                # Sample up to 2 files per unpaired folder (<0.8 ms) to ensure real numeric (x, y) series (or EBSD/instrument binary .dat in SEM/EBSD folders)
                 pdir_chk_l = str(dr_chk["parent_dir"] or "").lower()
                 is_inst_dat = ex_chk == ".dat" and any(k in pdir_chk_l for k in ("sem", "ebsd", "eds", "xrd", "tem"))
                 if not is_inst_dat:
-                    if csv_checked < 2:
+                    if csv_checked < 1 and csv_global_probes < 12:
                         ok_xy = _tabular_text_has_verified_numeric_xy(Path(str(dr_chk["abs_path"] or "")))
                         csv_checked += 1
+                        csv_global_probes += 1
                         csv_valid_cache = True if (csv_valid_cache or ok_xy) else False
                     if csv_valid_cache is False:
                         dropped_schema = True
@@ -5236,7 +5664,7 @@ def build_data_suites(
             dfid = str(dr["id"])
             dr_pid = str(dr["project_id"] or "") or None
             is_xp = bool(dr_pid and suite_pid and dr_pid != suite_pid)
-            _, _, d_hsum = infer_file_role_and_summary(dr)
+            _, _, d_hsum = _fast_role_and_summary_api(dr)
             data_files_out.append(
                 {
                     "file_id": dfid,
@@ -6468,10 +6896,440 @@ def query_file_peek(
 
 
 _STACK_KIND_LABELS: dict[str, str] = {
+    "more_deliverables": "其余正式文档与资产",
     "ai_process": "AI过程草稿/废稿",
     "version_history": "历史迭代旧版",
     "raw_bulk": "批量原始采集/计算输出",
     "env_deps": "开源库与环境依赖",
+}
+
+_RE_SESSION_DUP_SUFFIX = re.compile(r"\s*(?:\(\d+\)|#\d+)\s*$")
+_RE_VERSION_STEM_MARKER = re.compile(
+    r"(?:[_\-\s]+v\d+(?:\.\d+)*|\(\d+\)|[_\-\s]+(?:old|bak|backup|prev|draft|copy|rev\d*)|副本|sync-conflict|^copy\s+of\s+|^copy\s*-\s*)",
+    re.IGNORECASE,
+)
+_RE_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+_RE_STRUCTURAL_PREFIX = re.compile(
+    r"^(?:fig(?:ure)?|tab(?:le)?|chap(?:ter)?|sec(?:tion)?|sample|site|line|case|run|step|exp|ep|slide|panel|part|图|表|第|样品|试样|序列)\s*[\d_.-]+",
+    re.IGNORECASE,
+)
+_RE_CJK_STRUCTURAL_OR_UNIT_TAIL = re.compile(
+    r"(?:第|图|表|章|节|页|组|号|期|次|年|月|日|样品|试样|批次|系列|通道|阶段|方案|模型|数据|曲线|位置|区域|[a-zA-Z])$"
+)
+_RE_TRAILING_REV_DIGITS = re.compile(r"^(.+?)[\s_-]*(\d{1,2})$")
+_RE_PAREN_COPY_TAIL = re.compile(r"(?:\s*[\(（]\s*\d+\s*[\)）])+\s*$")
+_DOC_PAIR_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".doc", ".pptx", ".ppt"})
+_GENERIC_SUBFOLDER_NAMES: frozenset[str] = frozenset(
+    {
+        "output",
+        "outputs",
+        "result",
+        "results",
+        "figure",
+        "figures",
+        "fig",
+        "figs",
+        "export",
+        "exports",
+        "source",
+        "sources",
+        "src",
+        "data",
+        "files",
+        "docs",
+        "doc",
+        "pdf",
+        "images",
+        "img",
+        "plots",
+        "plot",
+        "cache",
+        "tmp",
+        "build",
+        "final",
+        "pub",
+        "draft",
+        "drafts",
+        "backup",
+        "svg_final",
+        "svg_output",
+        "validation",
+    }
+)
+_SQL_EXPLICIT_SUPERSEDED = """(
+    verification_tier = 'superseded'
+    OR COALESCE(version_state, '') = 'duplicate'
+    OR LOWER(name) LIKE '%sync-conflict%'
+    OR LOWER(name) LIKE '%- copy%'
+    OR LOWER(name) LIKE 'copy of %'
+    OR LOWER(name) LIKE 'copy - %'
+    OR LOWER(name) LIKE '%副本%'
+    OR INSTR(rel_path, '%20') > 0
+)"""
+_RECENT_RICH_EXTS: frozenset[str] = frozenset(
+    {
+        ".pdf",
+        ".pptx",
+        ".ppt",
+        ".docx",
+        ".doc",
+        ".html",
+        ".htm",
+        ".md",
+        ".tex",
+        ".png",
+        ".svg",
+        ".tif",
+        ".tiff",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".py",
+        ".m",
+        ".ipynb",
+        ".xlsx",
+        ".xls",
+        ".opju",
+        ".mph",
+    }
+)
+_RECENT_JUNK_EXTS: frozenset[str] = frozenset(
+    {".log", ".lock", ".lnk", ".tmp", ".pyc", ".pyo", ".bak", ".cache", ".swp", ".ds_store"}
+)
+_RE_OLD_COPY_STEM_API = re.compile(r"(?:^|[_\-\s])(?:old\d*|bak\d*|backup\d*|deprecated\d*)$", re.IGNORECASE)
+_RE_RENDER_DIR_API = re.compile(
+    r"(?:^|[_-])(?:pptx|docx|pdf|slide|report)[_-]render(?:[_-]|$)"
+    r"|(?:^|[_-])render[_-](?:check|verify|preview)"
+    r"|(?:^|[_-])qa[_-](?:render|audit|check)",
+    re.IGNORECASE,
+)
+_GENERIC_XDIR_PAIR_STEMS_API: frozenset[str] = frozenset(
+    {"readme", "index", "notes", "note", "summary", "report", "draft", "main", "overview", "slides", "presentation", "manuscript"}
+)
+
+
+def _compute_subfolder_label(rel_path: str, project_roots: tuple[str, ...] = ()) -> str:
+    """Return the immediate meaningful parent folder name relative to project root."""
+    norm = str(rel_path or "").replace("\\", "/").strip("/")
+    if not norm or "/" not in norm:
+        return ""
+    parent = norm.rsplit("/", 1)[0]
+    parts = [p for p in parent.split("/") if p]
+    if not parts:
+        return ""
+    p_low = parent.lower()
+    rel_parts = parts
+    for rt in project_roots:
+        rt_norm = rt.replace("\\", "/").strip("/")
+        if not rt_norm:
+            continue
+        rt_l = rt_norm.lower()
+        if p_low == rt_l:
+            return rt_norm.rsplit("/", 1)[-1]
+        if p_low.startswith(rt_l + "/"):
+            sub = parent[len(rt_norm) + 1 :].strip("/")
+            sub_parts = [p for p in sub.split("/") if p]
+            if sub_parts:
+                rel_parts = sub_parts
+            break
+    leaf = rel_parts[-1]
+    if leaf.lower() in _GENERIC_SUBFOLDER_NAMES and len(rel_parts) >= 2:
+        anc = next(
+            (p for p in reversed(rel_parts[:-1]) if p.lower() not in _GENERIC_SUBFOLDER_NAMES),
+            rel_parts[-2],
+        )
+        return f"{anc}/{leaf}"
+    return leaf
+
+
+def _compute_cjk_aware_revision_stem(name: str, ext_l: str) -> str:
+    """Normalize document revision stem for BOTH ASCII and CJK (>= 2 Chinese chars, e.g. 采购.xlsx + 采购1.xlsx)."""
+    base_key = compute_doc_revision_family_key(name, ext_l)
+    raw_stem = Path(name or "").stem.strip()
+    if not raw_stem:
+        return base_key
+    if re.match(r"^\d{1,3}[_\-\s]", raw_stem) or _RE_STRUCTURAL_PREFIX.match(raw_stem):
+        return re.sub(r"[\s_-]+", " ", raw_stem).strip().lower()
+    cur = _RE_PAREN_COPY_TAIL.sub("", base_key).strip(" _-.")
+    cur = _RE_OLD_COPY_STEM_API.sub("", cur).strip(" _-.")
+    cur = re.sub(r"[_\-\s]+(?:cur|current)$", "", cur, flags=re.IGNORECASE).strip(" _-.")
+    if not cur:
+        return base_key
+    m_num = _RE_TRAILING_REV_DIGITS.match(cur)
+    if m_num:
+        stem_prefix = m_num.group(1).strip(" _-.")
+        cjk_cnt = len(_RE_CJK_CHAR.findall(stem_prefix))
+        if cjk_cnt >= 2 and not _RE_CJK_STRUCTURAL_OR_UNIT_TAIL.search(stem_prefix):
+            return re.sub(r"[\s_-]+", " ", stem_prefix).strip().lower()
+    return cur
+
+
+def _file_deliverable_tier(row: sqlite3.Row, *, is_general_domain: bool = False) -> int:
+    """0=confirmed/submitted, 1=real canonical/human/reference deliverable, 2=other non-junk, 3=ai_draft/regenerable, 4=ai_process_junk/qa_render/vendored/superseded."""
+    rev = str(_rget(row, "review_state") or "")
+    adopt = str(_rget(row, "adoption_state") or "")
+    vtier = str(_rget(row, "verification_tier") or "")
+    orig = str(_rget(row, "origin") or "")
+    arch = str(_rget(row, "archetype") or "")
+    vstate = str(_rget(row, "version_state") or "")
+    is_reg = int(_rget(row, "is_regenerable") or 0)
+    meta_s = str(_rget(row, "metadata_json") or "")
+    name_s = str(_rget(row, "name") or "")
+    ext_l = normalize_ext(str(_rget(row, "ext") or ""), name_s)
+    rel_l = str(_rget(row, "rel_path") or "").replace("\\", "/").strip("/").lower()
+    mtime_s = str(_rget(row, "mtime_iso") or "")
+
+    if rev == "rejected" or adopt == "withdrawn":
+        return 4
+    if '"ai_process_junk"' in meta_s or '"vendored_env"' in meta_s or arch == "qa_render":
+        return 4
+    if vtier == "superseded" or vstate == "duplicate":
+        return 4
+    if ext_l in _RECENT_JUNK_EXTS:
+        return 4
+    if ext_l in (".txt", ".md") and mtime_s and mtime_s < "2005-01-01":
+        return 4
+    if name_s.strip().lower().startswith("oleobject"):
+        return 4
+    if "/" in rel_l:
+        dir_segs = rel_l.rsplit("/", 1)[0].split("/")
+        if any(
+            seg.startswith(".")
+            or seg in (
+                "logs",
+                "backups",
+                "backup",
+                "staging",
+                "win-unpacked",
+                "deps",
+                "measuredata",
+                "docx_render_check",
+                "qa_audit",
+                "embedded_projects",
+                "manuscript_review",
+                "rendered_manuscript",
+                "docx_media",
+                "scene_assets",
+                "figcheck",
+                "node_modules",
+                "site-packages",
+            )
+            or bool(_RE_RENDER_DIR_API.search(seg))
+            for seg in dir_segs
+        ):
+            return 4
+        if is_general_domain and dir_segs[0] in ("runtime", "state"):
+            return 4
+    if _RE_OLD_COPY_STEM_API.search(Path(name_s).stem.strip()):
+        return 4
+    if (
+        (rev == "verified" and adopt in ("submitted", "published", "adopted"))
+        or adopt in ("submitted", "published")
+        or '"submitted_final"' in meta_s
+    ):
+        return 0
+    if is_general_domain and is_reg == 0 and orig != "agent" and vtier == "ai_draft" and ext_l in (".md", ".markdown", ".mdx", ".rst", ".txt", ".pdf", ".docx"):
+        return 1
+    if is_reg == 1 or vtier in ("regenerable", "ai_draft") or orig == "agent" or '"ai_useful_draft"' in meta_s:
+        return 3
+    if vtier in ("human_verified", "canonical", "reference") or int(_rget(row, "is_canonical") or 0) == 1 or orig == "human":
+        return 1
+    return 2
+
+
+def _parse_utc_iso_dt(raw: str | None) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+        if m:
+            try:
+                return datetime.strptime(m.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+        return None
+
+
+def _iso_from_mtime(mtime_iso: str | None, mtime_ns: int | None = None) -> str | None:
+    raw = str(mtime_iso or "").strip()
+    if raw:
+        dt = _parse_utc_iso_dt(raw)
+        if dt is not None:
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return raw
+    if mtime_ns and int(mtime_ns) > 0:
+        try:
+            return datetime.fromtimestamp(int(mtime_ns) / 1e9, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OSError, OverflowError, ValueError):
+            return None
+    return None
+
+
+def _compute_temporal_fields(
+    mtime_iso: str | None,
+    *,
+    now_utc: datetime,
+    mtime_ns: int | None = None,
+) -> dict[str, Any]:
+    norm_iso = _iso_from_mtime(mtime_iso, mtime_ns=mtime_ns)
+    dt = _parse_utc_iso_dt(norm_iso)
+    if dt is None:
+        return {
+            "mtime_iso": norm_iso,
+            "date_ymd": None,
+            "days_ago": None,
+            "is_recent_7d": False,
+            "is_recent_30d": False,
+        }
+    delta_days = max(0.0, (now_utc - dt).total_seconds() / 86400.0)
+    return {
+        "mtime_iso": norm_iso,
+        "date_ymd": dt.strftime("%Y-%m-%d"),
+        "days_ago": round(delta_days, 2),
+        "is_recent_7d": delta_days <= 7.0,
+        "is_recent_30d": delta_days <= 30.0,
+    }
+
+
+def _attach_temporal_fields(
+    item: dict[str, Any],
+    mtime_iso: str | None,
+    *,
+    now_utc: datetime,
+    mtime_ns: int | None = None,
+) -> dict[str, Any]:
+    t_fields = _compute_temporal_fields(mtime_iso, now_utc=now_utc, mtime_ns=mtime_ns)
+    item.update(t_fields)
+    return item
+
+
+def _normalize_session_dedup_key(title: str) -> str:
+    cleaned = clean_anchor_text(title or "", 180).lower()
+    cleaned = _RE_SESSION_DUP_SUFFIX.sub("", cleaned)
+    cleaned = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", cleaned).strip()
+    return cleaned
+
+
+def _is_duplicate_session_entry(
+    norm_title: str,
+    dt: datetime | None,
+    accepted: list[tuple[str, datetime | None]],
+) -> bool:
+    if not norm_title:
+        return False
+    prefix_long = norm_title[:48].strip()
+    prefix_short = norm_title[:28].strip()
+    for prev_norm, prev_dt in accepted:
+        if not prev_norm:
+            continue
+        if norm_title == prev_norm or (len(prefix_long) >= 16 and prev_norm.startswith(prefix_long)):
+            return True
+        if (
+            len(prefix_short) >= 14
+            and prev_norm.startswith(prefix_short)
+            and dt is not None
+            and prev_dt is not None
+            and abs((dt - prev_dt).total_seconds()) <= 180.0
+        ):
+            return True
+    return False
+
+
+def _file_dedup_keys(row_or_dict: Any) -> tuple[str | None, str, str]:
+    sha = str(_rget(row_or_dict, "full_sha256") or _rget(row_or_dict, "content_hash") or "").strip()
+    sha_key = f"sha:{sha}" if len(sha) >= 16 else None
+    nm_l = str(_rget(row_or_dict, "name") or "").strip().lower()
+    sz = int(_rget(row_or_dict, "size_bytes") or 0)
+    return sha_key, f"nmsz:{nm_l}:{sz}", f"nm:{nm_l}"
+
+
+def _enrich_data_suite_temporal(suite_item: dict[str, Any], *, now_utc: datetime) -> dict[str, Any]:
+    cand_isos: list[str] = []
+    for df in suite_item.get("data_files") or []:
+        if isinstance(df, dict):
+            df_iso = _iso_from_mtime(df.get("mtime_iso"))
+            if df_iso:
+                cand_isos.append(df_iso)
+            _attach_temporal_fields(df, df_iso, now_utc=now_utc)
+    for pf in suite_item.get("paired_plot_files") or []:
+        if isinstance(pf, dict) and pf.get("mtime_iso"):
+            pf_iso = _iso_from_mtime(pf.get("mtime_iso"))
+            if pf_iso:
+                cand_isos.append(pf_iso)
+            _attach_temporal_fields(pf, pf_iso, now_utc=now_utc)
+    max_ns = int(suite_item.get("_max_mtime_ns") or 0)
+    ns_iso = _iso_from_mtime(None, mtime_ns=max_ns) if max_ns > 0 else None
+    if ns_iso:
+        cand_isos.append(ns_iso)
+    latest_iso = max(cand_isos) if cand_isos else _iso_from_mtime(suite_item.get("mtime_iso"))
+    oldest_iso = min(cand_isos) if cand_isos else latest_iso
+    _attach_temporal_fields(suite_item, latest_iso, now_utc=now_utc)
+    suite_item["last_modified_at"] = suite_item.get("mtime_iso")
+    suite_item["oldest_mtime_iso"] = oldest_iso
+    return suite_item
+
+
+def _fast_role_and_summary_api(row: sqlite3.Row) -> tuple[str, str, str]:
+    """O(1) role/badge/summary for folded/stack preview cards (zero taxonomy stat/resolve I/O)."""
+    name = str(_rget(row, "name") or "").strip()
+    ext_l = normalize_ext(str(_rget(row, "ext") or ""), name)
+    meta_s = str(_rget(row, "metadata_json") or "")
+    role = ""
+    if '"deliverable_role"' in meta_s:
+        m = re.search(r'"deliverable_role"\s*:\s*"([^"]+)"', meta_s)
+        if m:
+            role = m.group(1).strip()
+    if not role:
+        vtier = str(_rget(row, "verification_tier") or "")
+        arch = str(_rget(row, "archetype") or "")
+        if arch == "qa_render" or '"ai_process_junk"' in meta_s:
+            role = "ai_process_junk"
+        elif '"vendored_env"' in meta_s:
+            role = "vendored_env"
+        elif vtier == "superseded":
+            role = "version_history"
+        elif ext_l in (".pdf", ".docx", ".doc", ".pptx", ".ppt", ".md", ".html", ".htm"):
+            role = "authoritative_doc"
+        elif ext_l in (".py", ".ts", ".tsx", ".js", ".mjs", ".m", ".cpp", ".c", ".h"):
+            role = "master_code"
+        elif ext_l in (".tif", ".tiff", ".png", ".svg", ".jpg", ".jpeg", ".bmp"):
+            role = "curated_figure"
+        elif ext_l in (".xlsx", ".xls", ".csv", ".tsv", ".opju", ".dat"):
+            role = "curated_data"
+        else:
+            role = "other_asset"
+    badge = _FAST_ROLE_BADGES.get(role, "项目文件")
+    abst = clean_inline_text(str(_rget(row, "one_line_abstract") or ""), 120)
+    if abst:
+        h_sum = abst
+    else:
+        h_sum = f"{badge} · {Path(name).stem or name}"
+    return role, badge, h_sum
+
+
+_FAST_ROLE_BADGES: dict[str, str] = {
+    "submitted_final": "定稿成果",
+    "authoritative_doc": "核心文档",
+    "workspace_guide": "说明文档",
+    "interactive_showcase": "交互页面",
+    "master_code": "核心代码",
+    "curated_figure": "图表与视觉",
+    "curated_data": "数据表格",
+    "raw_experimental": "实验原始数据",
+    "raw_simulation": "仿真输出",
+    "version_history": "历史版本",
+    "ai_useful_draft": "过程草稿",
+    "ai_process_junk": "过程文件",
+    "vendored_env": "依赖/运行产物",
+    "other_asset": "项目文件",
 }
 
 
@@ -6484,12 +7342,19 @@ def _serialize_structure_card(
     popped_from_stack: str | None = None,
     thumb_w: int = 420,
     user_decision_map: dict[str, dict[str, Any]] | None = None,
+    now_utc: datetime | None = None,
+    project_roots: tuple[str, ...] = (),
+    fast_summary: bool = False,
 ) -> dict[str, Any]:
     fid = str(row["id"])
     name = str(row["name"] or "")
+    rel_s = str(row["rel_path"] or "")
     ext_s = str(row["ext"] or "")
     ext_l = normalize_ext(ext_s, name)
-    deliv_role, role_badge, human_sum = infer_file_role_and_summary(row)
+    if fast_summary:
+        deliv_role, role_badge, human_sum = _fast_role_and_summary_api(row)
+    else:
+        deliv_role, role_badge, human_sum = infer_file_role_and_summary(row)
     p_kind = infer_preview_kind(ext_l, name)
     thumb_u = make_file_thumb_url(fid, ext_l, fallback_name=name, width=thumb_w)
     scnt = slide_cnt_by_fid.get(fid) or (int(row["page_count"]) if ext_l in (".pptx", ".ppt") and row["page_count"] else None)
@@ -6507,15 +7372,26 @@ def _serialize_structure_card(
         role_badge = "已与导师确认"
     elif is_user_confirmed and adopt_state in ("submitted", "published"):
         role_badge = "已确认定稿"
+    ref_now = now_utc or datetime.now(timezone.utc)
+    t_fields = _compute_temporal_fields(
+        _rget(row, "mtime_iso"),
+        now_utc=ref_now,
+        mtime_ns=int(_rget(row, "mtime_ns") or 0),
+    )
     return {
         "file_id": fid,
         "media_id": media_id_by_fid.get(fid),
         "name": name,
-        "rel_path": str(row["rel_path"] or ""),
+        "rel_path": rel_s,
         "abs_path": str(row["abs_path"] or ""),
+        "subfolder_label": _compute_subfolder_label(rel_s, project_roots),
         "ext": ext_s,
         "size_bytes": int(row["size_bytes"] or 0),
-        "mtime_iso": str(row["mtime_iso"] or ""),
+        "mtime_iso": t_fields["mtime_iso"],
+        "date_ymd": t_fields["date_ymd"],
+        "days_ago": t_fields["days_ago"],
+        "is_recent_7d": t_fields["is_recent_7d"],
+        "is_recent_30d": t_fields["is_recent_30d"],
         "human_summary": human_sum,
         "thumb_url": thumb_u,
         "preview_kind": p_kind,
@@ -6596,6 +7472,7 @@ def _finalize_structure_payload(
         target_file_id=tfid,
         popped_from_stack=popped_lbl,
         thumb_w=420,
+        now_utc=datetime.now(timezone.utc),
     )
 
     chosen_b = None
@@ -6609,27 +7486,34 @@ def _finalize_structure_payload(
                 chosen_b = b
                 break
             elif not base_copy["is_umbrella"]:
-                if "汇报" in b["label"] and t_ext_l in (".pdf", ".docx", ".doc", ".pptx", ".ppt", ".md", ".txt", ".tex"):
-                    chosen_b = b
-                    break
-                if "代码" in b["label"] and t_ext_l in (
-                    ".py", ".pyi", ".m", ".cpp", ".c", ".h", ".ts", ".tsx", ".js", ".mjs", ".mph", ".lmp", ".yaml", ".yml", ".toml", ".ini"
+                bid_s = str(b.get("branch_id") or "")
+                if (bid_s.endswith("-docs") or "汇报" in b["label"] or "文档" in b["label"]) and t_ext_l in (
+                    ".pdf", ".docx", ".doc", ".pptx", ".ppt", ".md", ".txt", ".tex", ".html", ".htm"
                 ):
                     chosen_b = b
                     break
-                if "图表" in b["label"] and t_ext_l in (
+                if (bid_s.endswith("-code") or "代码" in b["label"] or "源码" in b["label"]) and t_ext_l in (
+                    ".py", ".pyi", ".m", ".cpp", ".c", ".h", ".ts", ".tsx", ".js", ".mjs", ".mph", ".lmp", ".yaml", ".yml", ".toml", ".ini", ".sh", ".ps1"
+                ):
+                    chosen_b = b
+                    break
+                if (bid_s.endswith("-visuals") or "图表" in b["label"] or "图示" in b["label"]) and t_ext_l in (
                     ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".svg", ".gif", ".emd", ".h5oina"
                 ):
                     chosen_b = b
                     break
-                if "数据" in b["label"]:
+                if bid_s.endswith("-data") or "数据" in b["label"]:
                     chosen_b = b
 
     if chosen_b is not None:
         chosen_b["contains_target"] = True
+        t_nm_l = str(t_card.get("name") or "").strip().lower()
         chosen_b["face_up_cards"] = [t_card] + [
-            c for c in chosen_b["face_up_cards"] if c["file_id"] != tfid
-        ][:5]
+            c
+            for c in chosen_b["face_up_cards"]
+            if c["file_id"] != tfid and str(c.get("name") or "").strip().lower() != t_nm_l
+        ][:4]
+        chosen_b["primary_items"] = chosen_b["face_up_cards"]
         sk_cnt = 1
         for st_obj in chosen_b["card_stacks"]:
             if t_sk and st_obj["stack_kind"] == t_sk:
@@ -6681,6 +7565,10 @@ def _finalize_structure_payload(
                         "ext": t_card["ext"],
                         "size_bytes": t_card["size_bytes"],
                         "mtime_iso": t_card["mtime_iso"],
+                        "date_ymd": t_card.get("date_ymd"),
+                        "days_ago": t_card.get("days_ago"),
+                        "is_recent_7d": bool(t_card.get("is_recent_7d")),
+                        "is_recent_30d": bool(t_card.get("is_recent_30d")),
                         "human_summary": t_card["human_summary"],
                         "thumb_url": t_thumb_960,
                         "preview_kind": t_card["preview_kind"],
@@ -6708,14 +7596,34 @@ def query_project_structure(
     target_file_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Fast Intra-Project Spatial Structure + AST Causal Production Chains + Deduplicated Suites (#111, #114, #130)."""
+    db_file_st = ""
+    try:
+        dbr_st = conn.execute("PRAGMA database_list;").fetchone()
+        if dbr_st and len(dbr_st) >= 3 and dbr_st[2]:
+            db_file_st = str(dbr_st[2])
+    except Exception:
+        pass
+    cache_key_st = f"{db_file_st}::{project_id}" if (db_file_st and db_file_st != ":memory:") else None
+
     now_mono = time.monotonic()
-    cached_st = _STRUCTURE_BASE_CACHE.get(project_id)
+    cached_st = _STRUCTURE_BASE_CACHE.get(cache_key_st) if cache_key_st else None
     if cached_st is not None and (now_mono - cached_st[0]) < 30.0:
+        if not target_file_id and len(cached_st) >= 3:
+            return cached_st[2]
         return _finalize_structure_payload(conn, cached_st[1], project_id, target_file_id)
 
     prow = conn.execute("SELECT * FROM projects WHERE id = ?;", (project_id,)).fetchone()
     if prow is None:
         return None
+
+    now_utc = datetime.now(timezone.utc)
+    is_priv_st = _make_fast_privacy_filter()
+    cutoff_7d_iso = (now_utc - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff_14d_iso = (now_utc - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff_14d_ns = int((now_utc - timedelta(days=14)).timestamp() * 1e9)
+    cutoff_30d_iso = (now_utc - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    proj_domain = str(_rget(prow, "domain") or "research").strip().lower()
+    is_general_domain = proj_domain != "research"
 
     child_rows = conn.execute(
         "SELECT id, name, short_label, summary, file_count FROM projects WHERE parent_id = ? ORDER BY id ASC;",
@@ -6728,26 +7636,59 @@ def query_project_structure(
 
     branch_specs: list[dict[str, Any]] = []
     if is_umbrella:
+        pid_esc = project_id.replace("'", "''")
         branch_specs.append(
             {
                 "branch_id": f"br-{project_id}-trunk",
                 "label": "主干总览",
                 "subtitle": "项目总体方案、核心文档与主线汇报",
                 "subproject_id": project_id,
-                "where_sql": f"project_id = '{project_id}'",
+                "where_sql": f"project_id = '{pid_esc}'",
             }
         )
         for cr in child_rows:
             cid = str(cr["id"])
+            cid_esc = cid.replace("'", "''")
             branch_specs.append(
                 {
                     "branch_id": f"br-{cid}",
                     "label": str(cr["short_label"] or cr["name"]),
                     "subtitle": clean_inline_text(str(cr["summary"] or cr["name"]), 58),
                     "subproject_id": cid,
-                    "where_sql": f"project_id = '{cid}'",
+                    "where_sql": f"project_id = '{cid_esc}'",
                 }
             )
+    elif is_general_domain:
+        branch_specs = [
+            {
+                "branch_id": f"br-{project_id}-docs",
+                "label": "核心文档与说明",
+                "subtitle": "README、架构设计文档、使用说明与交互页面",
+                "subproject_id": project_id,
+                "where_sql": "LOWER(ext) IN ('.pdf', '.docx', '.doc', '.pptx', '.ppt', '.md', '.txt', '.tex', '.html', '.htm')",
+            },
+            {
+                "branch_id": f"br-{project_id}-code",
+                "label": "源码与模块",
+                "subtitle": "核心源代码、构建脚本与工程配置",
+                "subproject_id": project_id,
+                "where_sql": "LOWER(ext) IN ('.py', '.pyi', '.m', '.cpp', '.c', '.h', '.ts', '.tsx', '.js', '.mjs', '.mph', '.lmp', '.yaml', '.yml', '.toml', '.ini', '.sh', '.ps1')",
+            },
+            {
+                "branch_id": f"br-{project_id}-visuals",
+                "label": "图示与界面",
+                "subtitle": "架构图、界面截图与可视化资源",
+                "subproject_id": project_id,
+                "where_sql": "LOWER(ext) IN ('.tif', '.tiff', '.png', '.jpg', '.jpeg', '.bmp', '.webp', '.svg', '.gif', '.emd', '.h5oina', '.dm3', '.dm4', '.dm5', '.oipx')",
+            },
+            {
+                "branch_id": f"br-{project_id}-data",
+                "label": "数据与配置",
+                "subtitle": "配置表、结构化数据与归档文件",
+                "subproject_id": project_id,
+                "where_sql": "LOWER(ext) NOT IN ('.pdf','.docx','.doc','.pptx','.ppt','.md','.txt','.tex','.html','.htm','.py','.pyi','.m','.cpp','.c','.h','.ts','.tsx','.js','.mjs','.mph','.lmp','.yaml','.yml','.toml','.ini','.sh','.ps1','.tif','.tiff','.png','.jpg','.jpeg','.bmp','.webp','.svg','.gif','.emd','.h5oina','.dm3','.dm4','.dm5','.oipx')",
+            },
+        ]
     else:
         branch_specs = [
             {
@@ -6780,9 +7721,19 @@ def query_project_structure(
             },
         ]
 
+    general_runtime_sql = (
+        "OR LOWER(rel_path) LIKE 'runtime/%' OR LOWER(rel_path) LIKE 'state/%'"
+        if is_general_domain
+        else ""
+    )
+    ai_draft_sql = (
+        "(verification_tier = 'ai_draft' AND COALESCE(is_regenerable, 0) = 1)"
+        if is_general_domain
+        else "verification_tier = 'ai_draft'"
+    )
     sql_stack_expr = f"""
         CASE
-            WHEN {_SQL_IS_VENDORED} THEN 'env_deps'
+            WHEN {_SQL_IS_VENDORED} {general_runtime_sql} THEN 'env_deps'
             WHEN COALESCE(version_state, '') IN ('historical', 'duplicate')
                  OR verification_tier = 'superseded'
                  OR COALESCE(adoption_state, '') = 'withdrawn'
@@ -6791,14 +7742,15 @@ def query_project_structure(
                  OR LOWER(name) LIKE '%- copy%'
                  OR LOWER(name) LIKE 'copy of %'
                  OR LOWER(name) LIKE 'copy - %'
-                 OR LOWER(rel_path) LIKE '%/%20%'
+                 OR INSTR(rel_path, '%20') > 0
                  OR LOWER(name) LIKE '%副本%' THEN 'version_history'
-            WHEN {_SQL_IS_RAW_DATA} THEN 'raw_bulk'
+            WHEN {_SQL_IS_RAW_DATA_NO_VENDOR_CHECK} THEN 'raw_bulk'
             WHEN LOWER(name) LIKE '%_one_page_report.pdf' THEN 'face_up'
             WHEN COALESCE(origin, '') = 'agent'
-                 OR verification_tier = 'ai_draft'
+                 OR {ai_draft_sql}
                  OR LOWER(name) = '1.docx'
                  OR LOWER(rel_path) LIKE '%/qa_audit%'
+                 OR LOWER(rel_path) LIKE '%pptx_render%'
                  OR LOWER(rel_path) LIKE '%/docx_render_check/%' THEN 'ai_process'
             WHEN ({_PROJ_TAB_SQL['adopted']}) THEN 'face_up'
             ELSE 'version_history'
@@ -6808,59 +7760,183 @@ def query_project_structure(
         f"WHEN ({bs['where_sql']}) THEN '{bs['branch_id']}'" for bs in branch_specs
     ]
     sql_branch_expr = f"CASE {' '.join(branch_case_parts)} ELSE '{branch_specs[0]['branch_id']}' END"
+    branch_info_by_id: dict[str, dict[str, Any]] = {bs["branch_id"]: bs for bs in branch_specs}
+
+    # Fast covering-index pre-count (<2 ms even on 55k-file mega-projects) to avoid 40-LIKE full-table scans
+    scope_total_est = int(
+        conn.execute(f"SELECT COUNT(*) FROM files WHERE ({scope_sql}) AND is_excluded = 0;", scope_params).fetchone()[0]
+    )
+    is_mega_struct = scope_total_est > 1500
+    sql_stack_fast_expr = """
+        CASE
+            WHEN COALESCE(version_state, '') IN ('historical', 'duplicate')
+                 OR verification_tier = 'superseded'
+                 OR COALESCE(adoption_state, '') = 'withdrawn'
+                 OR COALESCE(review_state, '') = 'rejected' THEN 'version_history'
+            WHEN COALESCE(origin, '') IN ('instrument', 'simulation')
+                 OR archetype IN ('micrograph_raw', 'sim_output') THEN 'raw_bulk'
+            WHEN COALESCE(origin, '') = 'agent'
+                 OR verification_tier = 'ai_draft'
+                 OR archetype = 'qa_render' THEN 'ai_process'
+            WHEN COALESCE(is_canonical, 0) = 1
+                 OR COALESCE(review_state, '') = 'verified'
+                 OR COALESCE(adoption_state, '') IN ('adopted', 'submitted', 'published') THEN 'face_up'
+            ELSE 'raw_bulk'
+        END
+    """
+    if is_mega_struct:
+        sql_stack_agg_expr = sql_stack_fast_expr
+        sql_true_ver_agg = (
+            "COALESCE(version_state, '') IN ('historical', 'duplicate') OR verification_tier = 'superseded'"
+        )
+    else:
+        sql_stack_agg_expr = sql_stack_expr
+        sql_true_ver_agg = _SQL_EXPLICIT_SUPERSEDED
 
     agg_rows = conn.execute(
         f"""
         SELECT ({sql_branch_expr}) AS bid,
-               ({sql_stack_expr}) AS skind,
+               ({sql_stack_agg_expr}) AS skind,
                COUNT(*) AS cnt,
-               COALESCE(SUM(size_bytes), 0) AS bytes
+               COALESCE(SUM(size_bytes), 0) AS bytes,
+               MAX(NULLIF(mtime_iso, '')) AS max_mtime_iso,
+               MIN(NULLIF(mtime_iso, '')) AS min_mtime_iso,
+               SUM(CASE WHEN NULLIF(mtime_iso, '') >= ? THEN 1 ELSE 0 END) AS cnt_7d,
+               SUM(CASE WHEN NULLIF(mtime_iso, '') >= ? THEN 1 ELSE 0 END) AS cnt_14d,
+               SUM(CASE WHEN NULLIF(mtime_iso, '') >= ? THEN 1 ELSE 0 END) AS cnt_30d,
+               SUM(CASE WHEN {sql_true_ver_agg} THEN 1 ELSE 0 END) AS true_ver_cnt
         FROM files
         WHERE ({scope_sql}) AND is_excluded = 0
         GROUP BY bid, skind;
         """,
-        scope_params,
+        [cutoff_7d_iso, cutoff_14d_iso, cutoff_30d_iso, *scope_params],
     ).fetchall()
 
     stats_by_branch: dict[str, dict[str, tuple[int, int]]] = {bs["branch_id"]: {} for bs in branch_specs}
+    stack_temporal_by_branch: dict[str, dict[str, dict[str, Any]]] = {bs["branch_id"]: {} for bs in branch_specs}
+    branch_temporal: dict[str, dict[str, Any]] = {
+        bs["branch_id"]: {
+            "latest_mtime_iso": None,
+            "oldest_mtime_iso": None,
+            "recent_count_7d": 0,
+            "recent_count_14d": 0,
+            "recent_count_30d": 0,
+            "true_ver_folded_cnt": 0,
+        }
+        for bs in branch_specs
+    }
     total_project_files = 0
+    project_max_file_iso: str | None = None
+    project_raw_max_file_iso: str | None = None
+    project_recent_file_count_7d = 0
+
     for ar in agg_rows:
         bid = str(ar["bid"])
         sk = str(ar["skind"])
         c_v = int(ar["cnt"] or 0)
         b_v = int(ar["bytes"] or 0)
+        max_iso = _iso_from_mtime(ar["max_mtime_iso"])
+        min_iso = _iso_from_mtime(ar["min_mtime_iso"])
+        c7 = int(ar["cnt_7d"] or 0)
+        c14 = int(ar["cnt_14d"] or 0)
+        c30 = int(ar["cnt_30d"] or 0)
+        tv_c = int(ar["true_ver_cnt"] or 0)
+
         total_project_files += c_v
+        if max_iso and (project_raw_max_file_iso is None or max_iso > project_raw_max_file_iso):
+            project_raw_max_file_iso = max_iso
+        if sk != "env_deps":
+            if max_iso and (project_max_file_iso is None or max_iso > project_max_file_iso):
+                project_max_file_iso = max_iso
+            project_recent_file_count_7d += c7
+
         if bid in stats_by_branch:
             stats_by_branch[bid][sk] = (c_v, b_v)
+            stack_temporal_by_branch[bid][sk] = {
+                "latest_mtime_iso": max_iso,
+                "oldest_mtime_iso": min_iso,
+                "recent_count_7d": c7,
+                "recent_count_30d": c30,
+                "true_ver_cnt": tv_c,
+            }
+            bt = branch_temporal[bid]
+            if sk != "env_deps":
+                if max_iso and (bt["latest_mtime_iso"] is None or max_iso > bt["latest_mtime_iso"]):
+                    bt["latest_mtime_iso"] = max_iso
+                if min_iso and (bt["oldest_mtime_iso"] is None or min_iso < bt["oldest_mtime_iso"]):
+                    bt["oldest_mtime_iso"] = min_iso
+                bt["recent_count_7d"] += c7
+                bt["recent_count_14d"] += c14
+                bt["recent_count_30d"] += c30
+            if sk != "face_up":
+                bt["true_ver_folded_cnt"] += tv_c
+    if project_max_file_iso is None:
+        project_max_file_iso = project_raw_max_file_iso
+    for bid_fb, bt_fb in branch_temporal.items():
+        if bt_fb["latest_mtime_iso"] is None:
+            ev_st = stack_temporal_by_branch.get(bid_fb, {}).get("env_deps") or {}
+            bt_fb["latest_mtime_iso"] = ev_st.get("latest_mtime_iso")
+            bt_fb["oldest_mtime_iso"] = ev_st.get("oldest_mtime_iso")
 
     # Always construct target-neutral base structure first; `_finalize_structure_payload` injects any `target_file_id`
     target_row: sqlite3.Row | None = None
     target_bid: str | None = None
     target_skind: str | None = None
 
-    user_decision_map: dict[str, dict[str, Any]] = {}
+    ph_sc = ",".join("?" for _ in scope_pids)
+
+    project_roots_list: list[str] = []
     try:
-        ph_ud = ",".join("?" for _ in scope_pids)
-        for udr in conn.execute(
-            f"""
-            SELECT d.file_id, d.review_state, d.adoption_state, d.note, d.decided_at
-            FROM file_decisions d
-            JOIN files f ON f.id = d.file_id
-            WHERE f.project_id IN ({ph_ud}) AND COALESCE(d.source, 'user') = 'user'
-            ORDER BY d.id ASC;
-            """,
+        for ppr in conn.execute(
+            f"SELECT rel_path FROM project_paths WHERE project_id IN ({ph_sc}) ORDER BY LENGTH(rel_path) DESC;",
             scope_pids,
         ).fetchall():
-            user_decision_map[str(udr["file_id"])] = {
-                "review_state": str(udr["review_state"] or ""),
-                "adoption_state": str(udr["adoption_state"] or ""),
-                "note": str(udr["note"] or ""),
-            }
+            rp_s = str(ppr["rel_path"] or "").replace("\\", "/").strip("/")
+            if rp_s:
+                project_roots_list.append(rp_s)
+    except sqlite3.OperationalError:
+        pass
+    project_roots_tuple = tuple(project_roots_list)
+
+    lineage_older_fids, file_to_version_group = _get_cached_simple_lineage_maps(conn)
+
+    user_decision_map: dict[str, dict[str, Any]] = {}
+    try:
+        # Direct scan of tiny `file_decisions` table (<0.2 ms) + PK-scoped project filter (<0.2 ms; zero 55k-row JOIN!)
+        raw_ud_rows = conn.execute(
+            """
+            SELECT file_id, review_state, adoption_state, note, decided_at
+            FROM file_decisions
+            WHERE COALESCE(source, 'user') = 'user'
+            ORDER BY id ASC;
+            """
+        ).fetchall()
+        if raw_ud_rows:
+            ud_fids = list(dict.fromkeys(str(r["file_id"]) for r in raw_ud_rows if r["file_id"]))
+            scoped_ud_fids: set[str] = set()
+            for i_ud in range(0, len(ud_fids), 300):
+                sub_ud = ud_fids[i_ud : i_ud + 300]
+                ph_ud = ",".join("?" for _ in sub_ud)
+                for fr_ud in conn.execute(
+                    f"SELECT id FROM files WHERE id IN ({ph_ud}) AND project_id IN ({ph_sc}) AND is_excluded = 0;",
+                    [*sub_ud, *scope_pids],
+                ).fetchall():
+                    scoped_ud_fids.add(str(fr_ud[0]))
+            for udr in raw_ud_rows:
+                fid_ud = str(udr["file_id"])
+                if fid_ud in scoped_ud_fids:
+                    user_decision_map[fid_ud] = {
+                        "review_state": str(udr["review_state"] or ""),
+                        "adoption_state": str(udr["adoption_state"] or ""),
+                        "note": str(udr["note"] or ""),
+                    }
     except sqlite3.OperationalError:
         pass
 
     face_rows_by_bid: dict[str, list[sqlite3.Row]] = {}
+    recent_promo_by_bid: dict[str, list[sqlite3.Row]] = {}
     stack_rows_by_bid_sk: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    vh_sample_by_bid: dict[str, list[sqlite3.Row]] = {}
     all_card_fids: list[str] = []
 
     for bs in branch_specs:
@@ -6870,80 +7946,255 @@ def query_project_structure(
         if b_total == 0 and bid != target_bid:
             continue
         b_where = f"({scope_sql}) AND ({bs['where_sql']}) AND is_excluded = 0"
+        b_sub_pid = str(bs.get("subproject_id") or "")
+        is_mega_branch = b_total > 1500
 
-        f_rows = conn.execute(
-            f"""
-            SELECT {_LIGHT_FILE_COLS} FROM files
-            WHERE {b_where}
-              AND COALESCE(review_state, '') != 'rejected'
-              AND COALESCE(adoption_state, '') != 'withdrawn'
-              AND NOT {_SQL_IS_SCRATCH_OR_COPY}
-              AND (
-                  COALESCE(review_state, '') = 'verified'
-                  OR {_PROJ_TAB_SQL['adopted']}
-                  OR ({_SQL_IS_CURATED_FIGURE})
-              )
-            ORDER BY
-                CASE
-                    WHEN COALESCE(review_state, '') = 'verified' AND COALESCE(adoption_state, '') IN ('submitted', 'published') THEN 0
-                    WHEN COALESCE(review_state, '') = 'verified' THEN 1
-                    ELSE 2
-                END ASC,
-                {_SQL_ADOPTED_PRIORITY_ORDER}
-            LIMIT 14;
-            """,
-            scope_params,
-        ).fetchall()
-        if not f_rows and b_total > 0:
+        if is_mega_branch and is_umbrella and b_sub_pid:
+            # Mega-branch (<6 ms): resolve canonical + verified/adopted IDs via covering indexes instead of 44k-row scan!
+            mb_ids = _fast_query_adopted_ids_for_large_scope(conn, "", [], [b_sub_pid])[:120]
+            if mb_ids:
+                ph_mb = ",".join("?" for _ in mb_ids)
+                f_rows = conn.execute(
+                    f"""
+                    SELECT {_LIGHT_FILE_COLS}, 'face_up' AS _sk_tag FROM files
+                    WHERE id IN ({ph_mb})
+                      AND COALESCE(review_state, '') != 'rejected'
+                      AND COALESCE(adoption_state, '') != 'withdrawn'
+                      AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                    ORDER BY
+                        CASE
+                            WHEN COALESCE(review_state, '') = 'verified' AND COALESCE(adoption_state, '') IN ('submitted', 'published') THEN 0
+                            WHEN COALESCE(review_state, '') = 'verified' THEN 1
+                            ELSE 2
+                        END ASC,
+                        COALESCE(is_regenerable, 0) ASC,
+                        CASE WHEN verification_tier IN ('ai_draft', 'regenerable', 'superseded') OR archetype = 'qa_render' OR COALESCE(origin, '') = 'agent' THEN 1 ELSE 0 END ASC,
+                        {_SQL_ADOPTED_PRIORITY_ORDER}
+                    LIMIT 120;
+                    """,
+                    mb_ids,
+                ).fetchall()
+            else:
+                f_rows = []
+            if not f_rows and b_total > 0:
+                f_rows = conn.execute(
+                    f"""
+                    SELECT {_LIGHT_FILE_COLS}, 'raw_bulk' AS _sk_tag FROM files INDEXED BY idx_files_ext_mtime
+                    WHERE ext IN ('.pdf', '.pptx', '.docx', '.html', '.htm', '.png', '.svg', '.tif', '.tiff', '.xlsx', '.md', '.py')
+                      AND +project_id = ? AND +is_excluded = 0
+                      AND COALESCE(review_state, '') != 'rejected'
+                      AND COALESCE(adoption_state, '') != 'withdrawn'
+                      AND NOT {_SQL_IS_VENDORED} AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                      AND COALESCE(archetype, '') != 'qa_render'
+                    ORDER BY mtime_ns DESC
+                    LIMIT 24;
+                    """,
+                    [b_sub_pid],
+                ).fetchall()
+        else:
+            f_prefilter = (
+                "AND (is_canonical = 1 OR COALESCE(review_state, '') = 'verified' OR COALESCE(adoption_state, '') IN ('adopted','submitted','published') OR metadata_json LIKE '%\"curated_figure\"%' OR LOWER(name) LIKE '%approval%')"
+                if b_total > 200
+                else ""
+            )
+            f_sk_expr = sql_stack_fast_expr if b_total > 200 else sql_stack_expr
             f_rows = conn.execute(
                 f"""
-                SELECT {_LIGHT_FILE_COLS} FROM files
+                SELECT {_LIGHT_FILE_COLS}, ({f_sk_expr}) AS _sk_tag FROM files
                 WHERE {b_where}
+                  {f_prefilter}
                   AND COALESCE(review_state, '') != 'rejected'
                   AND COALESCE(adoption_state, '') != 'withdrawn'
-                  AND NOT {_SQL_IS_VENDORED} AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                  AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                  AND (
+                      COALESCE(review_state, '') = 'verified'
+                      OR {_PROJ_TAB_SQL['adopted']}
+                      OR ({_SQL_IS_CURATED_FIGURE})
+                  )
                 ORDER BY
-                    CASE WHEN LOWER(ext) IN ('.tif','.tiff','.png','.jpg','.pdf','.html','.pptx','.emd','.py','.md','.xlsx') THEN 0 ELSE 1 END ASC,
-                    is_canonical DESC, verify_weight DESC, mtime_ns DESC
-                LIMIT 3;
-                """,
-                scope_params,
-            ).fetchall()
-        face_rows_by_bid[bid] = list(f_rows)
-        all_card_fids.extend(str(r["id"]) for r in f_rows)
-
-        # Single fast query for up to 24 non-face-up sample rows across all active stacks in this branch (instead of 4 separate 44k scans!)
-        active_sks = [sk for sk in ("ai_process", "version_history", "raw_bulk", "env_deps") if b_stats.get(sk, (0, 0))[0] > 0]
-        if active_sks:
-            sample_pool = conn.execute(
-                f"""
-                SELECT {_LIGHT_FILE_COLS}, ({sql_stack_expr}) AS _sk_tag
-                FROM files
-                WHERE {b_where}
+                    CASE
+                        WHEN COALESCE(review_state, '') = 'verified' AND COALESCE(adoption_state, '') IN ('submitted', 'published') THEN 0
+                        WHEN COALESCE(review_state, '') = 'verified' THEN 1
+                        ELSE 2
+                    END ASC,
+                    COALESCE(is_regenerable, 0) ASC,
+                    CASE WHEN verification_tier IN ('ai_draft', 'regenerable', 'superseded') OR archetype = 'qa_render' OR COALESCE(origin, '') = 'agent' THEN 1 ELSE 0 END ASC,
+                    {_SQL_ADOPTED_PRIORITY_ORDER}
                 LIMIT 120;
                 """,
                 scope_params,
             ).fetchall()
+            if not f_rows and b_total > 0:
+                f_rows = conn.execute(
+                    f"""
+                    SELECT {_LIGHT_FILE_COLS}, ({sql_stack_expr}) AS _sk_tag FROM files
+                    WHERE {b_where}
+                      AND COALESCE(review_state, '') != 'rejected'
+                      AND COALESCE(adoption_state, '') != 'withdrawn'
+                      AND NOT {_SQL_IS_VENDORED} AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                      AND COALESCE(archetype, '') != 'qa_render'
+                    ORDER BY
+                        COALESCE(is_regenerable, 0) ASC,
+                        CASE WHEN verification_tier IN ('ai_draft', 'regenerable', 'superseded') OR COALESCE(origin, '') = 'agent' THEN 1 ELSE 0 END ASC,
+                        CASE WHEN LOWER(ext) IN ('.tif','.tiff','.png','.jpg','.pdf','.html','.pptx','.emd','.py','.md','.xlsx') THEN 0 ELSE 1 END ASC,
+                        is_canonical DESC, verify_weight DESC, mtime_iso DESC, mtime_ns DESC
+                    LIMIT 24;
+                    """,
+                    scope_params,
+                ).fetchall()
+        face_rows_by_bid[bid] = list(f_rows)
+        all_card_fids.extend(str(r["id"]) for r in f_rows)
+
+        # Recency promotion query: guarantee 1-2 genuinely recent (<= 14d) real files surface in visible cards
+        bt = branch_temporal[bid]
+        if bt["recent_count_14d"] > 0:
+            if is_mega_branch and is_umbrella and b_sub_pid:
+                promo_rows = list(
+                    conn.execute(
+                        f"""
+                        SELECT {_LIGHT_FILE_COLS}, ({sql_stack_expr}) AS _sk_tag
+                        FROM files INDEXED BY idx_files_ext_mtime
+                        WHERE ext IN ('.pdf', '.pptx', '.docx', '.xlsx', '.html', '.htm', '.png', '.svg', '.md', '.py', '.ipynb', '.opju', '.mph', '.tif', '.tiff')
+                          AND mtime_ns >= ?
+                          AND +project_id = ? AND +is_excluded = 0
+                          AND COALESCE(review_state, '') != 'rejected'
+                          AND COALESCE(adoption_state, '') != 'withdrawn'
+                          AND COALESCE(version_state, 'current') NOT IN ('historical', 'duplicate')
+                          AND COALESCE(archetype, '') != 'qa_render'
+                          AND COALESCE(origin, '') != 'agent'
+                          AND NOT {_SQL_IS_VENDORED}
+                          AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                        ORDER BY
+                            COALESCE(is_regenerable, 0) ASC,
+                            CASE WHEN ext IN ('.html','.htm','.pdf','.pptx','.docx','.png','.svg','.md','.py') THEN 0 ELSE 1 END ASC,
+                            mtime_ns DESC
+                        LIMIT 8;
+                        """,
+                        [cutoff_14d_ns, b_sub_pid],
+                    ).fetchall()
+                )
+            else:
+                promo_rows = list(
+                    conn.execute(
+                        f"""
+                        SELECT {_LIGHT_FILE_COLS}, ({sql_stack_expr}) AS _sk_tag FROM files
+                        WHERE {b_where}
+                          AND NULLIF(mtime_iso, '') >= ?
+                          AND COALESCE(review_state, '') != 'rejected'
+                          AND COALESCE(adoption_state, '') != 'withdrawn'
+                          AND COALESCE(version_state, 'current') NOT IN ('historical', 'duplicate')
+                          AND COALESCE(archetype, '') != 'qa_render'
+                          AND COALESCE(verification_tier, '') NOT IN ('ai_draft', 'regenerable', 'superseded')
+                          AND COALESCE(origin, '') != 'agent'
+                          AND NOT {_SQL_IS_VENDORED}
+                          AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                          AND COALESCE(is_regenerable, 0) = 0
+                          AND LOWER(ext) NOT IN ('.log', '.lock', '.tmp', '.pyc', '.pyo', '.bak', '.cache')
+                        ORDER BY mtime_iso DESC, mtime_ns DESC
+                        LIMIT 8;
+                        """,
+                        [*scope_params, cutoff_14d_iso],
+                    ).fetchall()
+                )
+                if len(promo_rows) < 2:
+                    seen_p = {str(r["id"]) for r in promo_rows}
+                    fb_rows = conn.execute(
+                        f"""
+                        SELECT {_LIGHT_FILE_COLS}, ({sql_stack_expr}) AS _sk_tag FROM files
+                        WHERE {b_where}
+                          AND NULLIF(mtime_iso, '') >= ?
+                          AND COALESCE(review_state, '') != 'rejected'
+                          AND COALESCE(adoption_state, '') != 'withdrawn'
+                          AND COALESCE(version_state, 'current') NOT IN ('historical', 'duplicate')
+                          AND COALESCE(archetype, '') != 'qa_render'
+                          AND NOT {_SQL_IS_VENDORED}
+                          AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                          AND LOWER(ext) NOT IN ('.log', '.lock', '.tmp', '.pyc', '.pyo', '.bak', '.cache')
+                        ORDER BY
+                            COALESCE(is_regenerable, 0) ASC,
+                            CASE WHEN LOWER(ext) IN ('.pdf','.pptx','.ppt','.docx','.doc','.html','.htm','.md','.png','.svg','.tif','.tiff','.jpg','.jpeg','.py','.ipynb','.xlsx','.opju') THEN 0 ELSE 1 END ASC,
+                            mtime_iso DESC, mtime_ns DESC
+                        LIMIT 8;
+                        """,
+                        [*scope_params, cutoff_14d_iso],
+                    ).fetchall()
+                    for fr_fb in fb_rows:
+                        if str(fr_fb["id"]) not in seen_p:
+                            seen_p.add(str(fr_fb["id"]))
+                            promo_rows.append(fr_fb)
+            recent_promo_by_bid[bid] = promo_rows
+            all_card_fids.extend(str(r["id"]) for r in promo_rows)
+
+        # Sample pool for non-face-up stacks (column-only fast classifier on >100-row branches; avoids 40-LIKE backfill scans!)
+        active_sks = [sk for sk in ("version_history", "raw_bulk", "ai_process", "env_deps") if b_stats.get(sk, (0, 0))[0] > 0]
+        if active_sks:
+            sql_sample_sk = sql_stack_fast_expr if b_total > 100 else sql_stack_expr
+            if is_mega_branch and is_umbrella and b_sub_pid:
+                sample_pool = list(
+                    conn.execute(
+                        f"""
+                        SELECT {_LIGHT_FILE_COLS}, ({sql_sample_sk}) AS _sk_tag
+                        FROM files
+                        WHERE project_id = ? AND is_excluded = 0 AND is_canonical = 1
+                        LIMIT 60;
+                        """,
+                        [b_sub_pid],
+                    ).fetchall()
+                ) + list(
+                    conn.execute(
+                        f"""
+                        SELECT {_LIGHT_FILE_COLS}, ({sql_sample_sk}) AS _sk_tag
+                        FROM files
+                        WHERE project_id = ? AND is_excluded = 0 AND is_canonical = 0
+                        LIMIT 60;
+                        """,
+                        [b_sub_pid],
+                    ).fetchall()
+                )
+            else:
+                order_clause = (
+                    "ORDER BY COALESCE(is_regenerable, 0) ASC, mtime_iso DESC, mtime_ns DESC"
+                    if b_total <= 600
+                    else ""
+                )
+                sample_pool = conn.execute(
+                    f"""
+                    SELECT {_LIGHT_FILE_COLS}, ({sql_sample_sk}) AS _sk_tag
+                    FROM files
+                    WHERE {b_where}
+                    {order_clause}
+                    LIMIT 140;
+                    """,
+                    scope_params,
+                ).fetchall()
+            vh_samples: list[sqlite3.Row] = []
             for sr in sample_pool:
                 sk_t = str(sr["_sk_tag"])
+                if sk_t == "version_history" and len(vh_samples) < 36:
+                    vh_samples.append(sr)
                 if sk_t in active_sks:
                     lst = stack_rows_by_bid_sk.setdefault((bid, sk_t), [])
-                    if len(lst) < 5:
+                    if len(lst) < 32:
                         lst.append(sr)
                         all_card_fids.append(str(sr["id"]))
-            # Backfill any active stack that didn't appear in the first 120 rows
-            for sk in active_sks:
-                if not stack_rows_by_bid_sk.get((bid, sk)):
-                    sk_rows = conn.execute(
-                        f"""
-                        SELECT {_LIGHT_FILE_COLS} FROM files
-                        WHERE {b_where} AND ({sql_stack_expr}) = ?
-                        LIMIT 4;
-                        """,
-                        [*scope_params, sk],
-                    ).fetchall()
-                    stack_rows_by_bid_sk[(bid, sk)] = list(sk_rows)
-                    all_card_fids.extend(str(r["id"]) for r in sk_rows)
+            # Backfill any active stack that didn't appear in initial sample ONLY on tiny branches (<=120 rows)
+            if b_total <= 120:
+                for sk in active_sks:
+                    if not stack_rows_by_bid_sk.get((bid, sk)):
+                        sk_lim = 24 if sk == "version_history" else 12
+                        sk_rows = conn.execute(
+                            f"""
+                            SELECT {_LIGHT_FILE_COLS}, ({sql_stack_expr}) AS _sk_tag FROM files
+                            WHERE {b_where} AND ({sql_stack_expr}) = ?
+                            LIMIT {sk_lim};
+                            """,
+                            [*scope_params, sk],
+                        ).fetchall()
+                        stack_rows_by_bid_sk[(bid, sk)] = list(sk_rows)[:24]
+                        if sk == "version_history":
+                            vh_samples.extend(sk_rows)
+                        all_card_fids.extend(str(r["id"]) for r in sk_rows[:24])
+            vh_sample_by_bid[bid] = vh_samples
 
     if target_row is not None:
         all_card_fids.append(str(target_row["id"]))
@@ -6952,21 +8203,24 @@ def query_project_structure(
     media_id_by_fid: dict[str, str] = {}
     slide_cnt_by_fid: dict[str, int] = {}
     if uniq_fids:
-        ph_u = ",".join("?" for _ in uniq_fids)
-        for mr in conn.execute(
-            f"SELECT id, file_id FROM media_assets WHERE file_id IN ({ph_u});", uniq_fids
-        ).fetchall():
-            media_id_by_fid[str(mr["file_id"])] = str(mr["id"])
-        for sr in conn.execute(
-            f"SELECT file_id, COUNT(*) AS c FROM ppt_slides WHERE file_id IN ({ph_u}) GROUP BY file_id;",
-            uniq_fids,
-        ).fetchall():
-            slide_cnt_by_fid[str(sr["file_id"])] = int(sr["c"] or 0)
+        for i_chunk in range(0, len(uniq_fids), 400):
+            sub_u = uniq_fids[i_chunk : i_chunk + 400]
+            ph_u = ",".join("?" for _ in sub_u)
+            for mr in conn.execute(
+                f"SELECT id, file_id FROM media_assets WHERE file_id IN ({ph_u});", sub_u
+            ).fetchall():
+                media_id_by_fid[str(mr["file_id"])] = str(mr["id"])
+            for sr in conn.execute(
+                f"SELECT file_id, COUNT(*) AS c FROM ppt_slides WHERE file_id IN ({ph_u}) GROUP BY file_id;",
+                sub_u,
+            ).fetchall():
+                slide_cnt_by_fid[str(sr["file_id"])] = int(sr["c"] or 0)
 
     branches_out: list[dict[str, Any]] = []
     target_locator: dict[str, Any] | None = None
     card_to_branch_id: dict[str, str] = {}
     subproj_to_branch_id: dict[str, str] = {}
+    fast_card_memo: dict[tuple[str, int], dict[str, Any]] = {}
 
     for bs in branch_specs:
         bid = bs["branch_id"]
@@ -6979,8 +8233,123 @@ def query_project_structure(
             continue
 
         face_cards: list[dict[str, Any]] = []
+        vis_sk_counts: dict[str, int] = {}
         seen_face_ids: set[str] = set()
+        seen_face_sha: set[str] = set()
+        seen_face_nmsz: set[str] = set()
+        seen_face_name: set[str] = set()
+        seen_face_vgroup: set[str] = set()
+        seen_face_rev_fam: set[tuple[str, str, str]] = set()
+        seen_face_doc_pair: set[tuple[str, str]] = set()
+        seen_face_xdir_pair: set[str] = set()
+        overflow_real_rows: list[sqlite3.Row] = []
+        collapsed_sibling_rows: list[sqlite3.Row] = []
         popped_stack_lbl: str | None = None
+
+        _row_keys_memo: dict[str, tuple[str | None, str, str, str | None, tuple[str, str, str] | None, tuple[str, str] | None, str | None]] = {}
+        _tier_memo: dict[str, int] = {}
+
+        def _cached_tier(fr: sqlite3.Row) -> int:
+            fid_t = str(fr["id"])
+            hit_t = _tier_memo.get(fid_t)
+            if hit_t is not None:
+                return hit_t
+            t_val = _file_deliverable_tier(fr, is_general_domain=is_general_domain)
+            _tier_memo[fid_t] = t_val
+            return t_val
+
+        def _row_keys_for_branch(fr: sqlite3.Row) -> tuple[str | None, str, str, str | None, tuple[str, str, str] | None, tuple[str, str] | None, str | None]:
+            fid_c = str(fr["id"])
+            hit_k = _row_keys_memo.get(fid_c)
+            if hit_k is not None:
+                return hit_k
+            nm_c = str(fr["name"] or "")
+            ex_l = normalize_ext(str(fr["ext"] or ""), nm_c)
+            pdir_l = str(_rget(fr, "parent_dir") or "").replace("\\", "/").strip("/").lower()
+            if not pdir_l:
+                rel_norm = str(fr["rel_path"] or "").replace("\\", "/").strip("/")
+                pdir_l = rel_norm.rsplit("/", 1)[0].lower() if "/" in rel_norm else ""
+            sha_k, nmsz_k, nm_k = _file_dedup_keys(fr)
+            vg_k = file_to_version_group.get(fid_c)
+            rev_stem = _compute_cjk_aware_revision_stem(nm_c, ex_l)
+            rev_fam_k = (pdir_l, ex_l, rev_stem) if rev_stem else None
+            doc_pair_k = (pdir_l, rev_stem) if (rev_stem and ex_l in _DOC_PAIR_EXTS) else None
+            xdir_pair_k = (
+                rev_stem
+                if (
+                    rev_stem
+                    and len(rev_stem) >= 6
+                    and rev_stem not in _GENERIC_XDIR_PAIR_STEMS_API
+                    and ex_l in _DOC_PAIR_EXTS
+                )
+                else None
+            )
+            res_k = (sha_k, nmsz_k, nm_k, vg_k, rev_fam_k, doc_pair_k, xdir_pair_k)
+            _row_keys_memo[fid_c] = res_k
+            return res_k
+
+        def _register_face_keys(fr: sqlite3.Row) -> None:
+            sha_k, nmsz_k, nm_k, vg_k, rev_fam_k, doc_pair_k, xdir_pair_k = _row_keys_for_branch(fr)
+            if sha_k is not None:
+                seen_face_sha.add(sha_k)
+            seen_face_nmsz.add(nmsz_k)
+            seen_face_name.add(nm_k)
+            if vg_k is not None:
+                seen_face_vgroup.add(vg_k)
+            if rev_fam_k is not None:
+                seen_face_rev_fam.add(rev_fam_k)
+            if doc_pair_k is not None:
+                seen_face_doc_pair.add(doc_pair_k)
+            if xdir_pair_k is not None:
+                seen_face_xdir_pair.add(xdir_pair_k)
+
+        def _try_add_face_row(fr: sqlite3.Row, *, allow_tier3: bool = False) -> bool:
+            fid_c = str(fr["id"])
+            rel_c = str(fr["rel_path"] or "")
+            if fid_c in seen_face_ids or "%20" in rel_c or is_priv_st(rel_c):
+                return False
+            tier_c = _cached_tier(fr)
+            if tier_c >= 4 or (tier_c == 3 and not allow_tier3):
+                return False
+            sha_k, nmsz_k, nm_k, vg_k, rev_fam_k, doc_pair_k, xdir_pair_k = _row_keys_for_branch(fr)
+            is_exact_dup = (
+                (sha_k is not None and sha_k in seen_face_sha)
+                or nmsz_k in seen_face_nmsz
+                or nm_k in seen_face_name
+            )
+            if is_exact_dup:
+                return False
+            is_family_dup = (
+                (vg_k is not None and vg_k in seen_face_vgroup)
+                or (rev_fam_k is not None and rev_fam_k in seen_face_rev_fam)
+                or (doc_pair_k is not None and doc_pair_k in seen_face_doc_pair)
+                or (xdir_pair_k is not None and xdir_pair_k in seen_face_xdir_pair)
+            )
+            if is_family_dup:
+                collapsed_sibling_rows.append(fr)
+                return False
+            if len(face_cards) >= 5:
+                overflow_real_rows.append(fr)
+                return False
+            _register_face_keys(fr)
+            seen_face_ids.add(fid_c)
+            sk_tag = str(fr["_sk_tag"]) if "_sk_tag" in fr.keys() and fr["_sk_tag"] else "face_up"
+            vis_sk_counts[sk_tag] = vis_sk_counts.get(sk_tag, 0) + 1
+            card_to_branch_id[fid_c] = bid
+            face_cards.append(
+                _serialize_structure_card(
+                    fr,
+                    media_id_by_fid=media_id_by_fid,
+                    slide_cnt_by_fid=slide_cnt_by_fid,
+                    target_file_id=None,
+                    thumb_w=420,
+                    user_decision_map=user_decision_map,
+                    now_utc=now_utc,
+                    project_roots=project_roots_tuple,
+                    fast_summary=True,
+                )
+            )
+            return True
 
         if contains_tgt and target_row is not None:
             tfid = str(target_row["id"])
@@ -6993,9 +8362,13 @@ def query_project_structure(
                 target_file_id=tfid,
                 popped_from_stack=popped_stack_lbl,
                 thumb_w=420,
+                now_utc=now_utc,
+                project_roots=project_roots_tuple,
             )
             face_cards.append(t_card)
             seen_face_ids.add(tfid)
+            _register_face_keys(target_row)
+            vis_sk_counts[target_skind or "face_up"] = vis_sk_counts.get(target_skind or "face_up", 0) + 1
             card_to_branch_id[tfid] = bid
 
             sk_cnt_for_msg = b_stats.get(target_skind or "", (1, 0))[0]
@@ -7026,52 +8399,281 @@ def query_project_structure(
                 "position_summary_zh": pos_zh,
             }
 
-        seen_face_dedup: set[str] = set()
-        for fr in face_rows_by_bid.get(bid, []):
-            fid_c = str(fr["id"])
-            rel_c = str(fr["rel_path"] or "")
-            if fid_c in seen_face_ids or is_privacy_excluded(rel_c)[0]:
-                continue
-            sha_c = str(_rget(fr, "full_sha256") or _rget(fr, "content_hash") or "").strip()
-            nm_c_l = str(fr["name"] or "").strip().lower()
-            sz_c = int(fr["size_bytes"] or 0)
-            dk_c = f"sha:{sha_c}" if len(sha_c) >= 16 else f"nm:{nm_c_l}:{sz_c}"
-            if dk_c in seen_face_dedup:
-                continue
-            seen_face_dedup.add(dk_c)
-            seen_face_ids.add(fid_c)
-            card_to_branch_id[fid_c] = bid
-            face_cards.append(
-                _serialize_structure_card(
-                    fr,
-                    media_id_by_fid=media_id_by_fid,
-                    slide_cnt_by_fid=slide_cnt_by_fid,
-                    target_file_id=None,
-                    thumb_w=420,
-                    user_decision_map=user_decision_map,
-                )
-            )
-            if len(face_cards) >= 6:
+        # Step 1: Promote 1-2 genuinely recent (<= 14d) deliverables to top of visible primary_items / face_up_cards
+        promo_pool = recent_promo_by_bid.get(bid, [])
+        has_real_promo = any(_cached_tier(r) <= 2 for r in promo_pool)
+        promo_added = 0
+        for pr_rec in promo_pool:
+            if promo_added >= 2 or len(face_cards) >= 5:
                 break
+            # Allow Tier 3 recent simulation deliverables ONLY when branch has < 2 real recent files (and never Tier 4 junk!)
+            if _try_add_face_row(pr_rec, allow_tier3=(not has_real_promo)):
+                promo_added += 1
+
+        # Step 2: Fill remaining visible slots up to 5 with deduplicated real deliverables (Tier 0-2 strictly first!)
+        # When choosing among same-dir same-stem doc pairs (e.g. .pdf vs .docx) or CJK revisions (采购1.xlsx vs 采购.xlsx),
+        # sort ties so newest mtime_iso & .pdf preferred over older sibling!
+        raw_face_pool = list(face_rows_by_bid.get(bid, []))
+        real_face_pool = [r for r in raw_face_pool if _cached_tier(r) <= 2]
+        real_face_pool.sort(
+            key=lambda r: (
+                _cached_tier(r),
+                -(int(_rget(r, "mtime_ns") or 0)),
+                0 if normalize_ext(str(r["ext"] or ""), str(r["name"] or "")) == ".pdf" else 1,
+            )
+        )
+        # Keep priority order for high-tier docs/showcases while ensuring newest copy wins within any duplicate/revision family
+        best_by_fam: dict[tuple[str, str, str], sqlite3.Row] = {}
+        best_by_pair: dict[tuple[str, str], sqlite3.Row] = {}
+        best_by_name: dict[str, sqlite3.Row] = {}
+        for r_rf in real_face_pool:
+            _, _, nm_k, _, rf_k, dp_k, _ = _row_keys_for_branch(r_rf)
+            if nm_k not in best_by_name:
+                best_by_name[nm_k] = r_rf
+            if rf_k is not None and rf_k not in best_by_fam:
+                best_by_fam[rf_k] = r_rf
+            if dp_k is not None and dp_k not in best_by_pair:
+                best_by_pair[dp_k] = r_rf
+
+        ordered_real_candidates: list[sqlite3.Row] = []
+        seen_ord_ids: set[str] = set()
+        for r_orig in raw_face_pool:
+            if _cached_tier(r_orig) > 2:
+                continue
+            _, _, nm_k, _, rf_k, dp_k, _ = _row_keys_for_branch(r_orig)
+            # Substitute the newest/canonical winner of its name/revision/doc-pair family first
+            for rep in (
+                best_by_name.get(nm_k),
+                best_by_fam.get(rf_k) if rf_k else None,
+                best_by_pair.get(dp_k) if dp_k else None,
+                r_orig,
+            ):
+                if rep is not None:
+                    rid = str(rep["id"])
+                    if rid not in seen_ord_ids:
+                        seen_ord_ids.add(rid)
+                        ordered_real_candidates.append(rep)
+
+        for fr in ordered_real_candidates:
+            _try_add_face_row(fr, allow_tier3=False)
+
+        # Fallback ONLY if branch has ZERO Tier 0-2 real deliverables: allow non-junk Tier 3 (never Tier 4 ai_process_junk/qa_render!)
+        if not face_cards:
+            for fr in raw_face_pool:
+                if len(face_cards) >= 5:
+                    break
+                _try_add_face_row(fr, allow_tier3=True)
+
+        # Step 3: Build unified `folded_items` (up to 48 deduplicated remaining items, REAL deliverables first, newest-first, AI/regenerable at tail!)
+        seen_folded_ids: set[str] = set(seen_face_ids)
+        seen_folded_sha: set[str] = set(seen_face_sha)
+        seen_folded_nmsz: set[str] = set(seen_face_nmsz)
+        seen_folded_name: set[str] = set(seen_face_name)
+
+        # Combine remaining real deliverables + non-face-up stack candidates + collapsed older versions/siblings
+        folded_candidate_rows: list[tuple[int, int, str, sqlite3.Row]] = []
+        # bucket 0 = distinct remaining real deliverables (not same-dir docpair/version shadow of primary)
+        # bucket 1 = collapsed older versions / sibling format copies (still real files, behind distinct deliverables)
+        # bucket 2 = Tier 3 (ai_draft / regenerable)
+        # bucket 3 = Tier 4 (ai_process_junk / qa_render / env_deps / superseded)
+        for r_ov in overflow_real_rows:
+            t_r = _cached_tier(r_ov)
+            iso_r = _iso_from_mtime(_rget(r_ov, "mtime_iso"), mtime_ns=int(_rget(r_ov, "mtime_ns") or 0)) or ""
+            folded_candidate_rows.append((0 if t_r <= 2 else (2 if t_r == 3 else 3), t_r, iso_r, r_ov))
+        for r_cs in collapsed_sibling_rows:
+            t_r = _cached_tier(r_cs)
+            iso_r = _iso_from_mtime(_rget(r_cs, "mtime_iso"), mtime_ns=int(_rget(r_cs, "mtime_ns") or 0)) or ""
+            folded_candidate_rows.append((1 if t_r <= 2 else (2 if t_r == 3 else 3), t_r, iso_r, r_cs))
+        for sk_c in ("version_history", "raw_bulk", "ai_process", "env_deps"):
+            for r_st in stack_rows_by_bid_sk.get((bid, sk_c), []):
+                t_r = _cached_tier(r_st)
+                iso_r = _iso_from_mtime(_rget(r_st, "mtime_iso"), mtime_ns=int(_rget(r_st, "mtime_ns") or 0)) or ""
+                bkt = 0 if (t_r <= 2 and sk_c != "env_deps") else (2 if (t_r == 3 and sk_c != "env_deps") else 3)
+                folded_candidate_rows.append((bkt, t_r, iso_r, r_st))
+
+        # Sort strictly: real deliverables first (bucket 0 -> 1 -> 2 -> 3), then tier, then newest-first (iso DESC)
+        folded_candidate_rows.sort(
+            key=lambda x: (x[0], x[1], x[2]),
+            reverse=False,
+        )
+        # Re-sort with bucket ASC, tier ASC, iso DESC cleanly
+        folded_candidate_rows.sort(key=lambda x: (x[0], x[1]))
+        # Partition by (bucket, tier) and sort each partition newest-first
+        grouped_fc: dict[tuple[int, int], list[tuple[str, sqlite3.Row]]] = {}
+        for bkt, tr, iso_s, r_obj in folded_candidate_rows:
+            grouped_fc.setdefault((bkt, tr), []).append((iso_s, r_obj))
+
+        folded_items_out: list[dict[str, Any]] = []
+        folded_real_cards: list[dict[str, Any]] = []
+        seen_folded_docpair_real: set[tuple[str, str]] = set(seen_face_doc_pair)
+        seen_folded_revfam_real: set[tuple[str, str, str]] = set(seen_face_rev_fam)
+
+        for grp_k in sorted(grouped_fc.keys()):
+            bkt, tr = grp_k
+            part_rows = sorted(grouped_fc[grp_k], key=lambda pair: pair[0], reverse=True)
+            for _, r_obj in part_rows:
+                if len(folded_items_out) >= 48:
+                    break
+                fid_f = str(r_obj["id"])
+                rel_f = str(r_obj["rel_path"] or "")
+                if fid_f in seen_folded_ids or "%20" in rel_f or is_priv_st(rel_f):
+                    continue
+                sha_k, nmsz_k, nm_k, _, rf_k, dp_k, _ = _row_keys_for_branch(r_obj)
+                if (
+                    (sha_k is not None and sha_k in seen_folded_sha)
+                    or nmsz_k in seen_folded_nmsz
+                    or nm_k in seen_folded_name
+                ):
+                    continue
+                # For bucket 0 real deliverables, avoid duplicating same-dir .docx/.pdf pair at front of folded_items
+                if bkt == 0 and dp_k is not None and dp_k in seen_folded_docpair_real:
+                    continue
+                seen_folded_ids.add(fid_f)
+                if sha_k is not None:
+                    seen_folded_sha.add(sha_k)
+                seen_folded_nmsz.add(nmsz_k)
+                seen_folded_name.add(nm_k)
+                if bkt == 0 and dp_k is not None:
+                    seen_folded_docpair_real.add(dp_k)
+                if bkt == 0 and rf_k is not None:
+                    seen_folded_revfam_real.add(rf_k)
+                card_to_branch_id.setdefault(fid_f, bid)
+                memo_k = (fid_f, 360)
+                s_card = fast_card_memo.get(memo_k)
+                if s_card is None:
+                    s_card = _serialize_structure_card(
+                        r_obj,
+                        media_id_by_fid=media_id_by_fid,
+                        slide_cnt_by_fid=slide_cnt_by_fid,
+                        target_file_id=None,
+                        thumb_w=360,
+                        user_decision_map=user_decision_map,
+                        now_utc=now_utc,
+                        project_roots=project_roots_tuple,
+                        fast_summary=True,
+                    )
+                    fast_card_memo[memo_k] = s_card
+                folded_items_out.append(s_card)
+                if bkt <= 1 and tr <= 2:
+                    folded_real_cards.append(s_card)
+
+        # Compute accurate `folded_count` & `folded_is_versions` (True ONLY when folded items are primarily superseded older versions)
+        folded_total_raw = max(0, b_total - len(face_cards))
+        face_up_sql_cnt = b_stats.get("face_up", (0, 0))[0]
+        overflow_face_up_cnt = max(0, face_up_sql_cnt - vis_sk_counts.get("face_up", 0))
+        vh_cnt_rem = max(0, b_stats.get("version_history", (0, 0))[0] - vis_sk_counts.get("version_history", 0))
+        bt_cur = branch_temporal[bid]
+
+        folded_is_versions = False
+        if folded_total_raw > 0 and vh_cnt_rem > 0 and (vh_cnt_rem / folded_total_raw) > 0.5:
+            vh_samples = [
+                sr
+                for sr in vh_sample_by_bid.get(bid, [])
+                if str(sr["id"]) not in seen_face_ids and not is_priv_st(str(sr["rel_path"] or ""))
+            ]
+            fam_counts: dict[tuple[str, str], int] = {}
+            for fc_item in face_cards:
+                ex_f = normalize_ext(str(fc_item.get("ext") or ""), str(fc_item.get("name") or ""))
+                fk_f = _compute_cjk_aware_revision_stem(str(fc_item.get("name") or ""), ex_f)
+                if fk_f:
+                    fam_counts[(fk_f, ex_f)] = fam_counts.get((fk_f, ex_f), 0) + 1
+            for sr in vh_samples:
+                ex_s = normalize_ext(str(sr["ext"] or ""), str(sr["name"] or ""))
+                fk_s = _compute_cjk_aware_revision_stem(str(sr["name"] or ""), ex_s)
+                if fk_s:
+                    fam_counts[(fk_s, ex_s)] = fam_counts.get((fk_s, ex_s), 0) + 1
+
+            sample_ver_hits = 0
+            for sr in vh_samples:
+                # Ignore AI/regenerable QA render frames (e.g. svg_final/svg_output copies) — those are process intermediates, not human version chains!
+                if str(_rget(sr, "archetype") or "") == "qa_render" or int(_rget(sr, "is_regenerable") or 0) == 1:
+                    continue
+                sr_fid = str(sr["id"])
+                sr_nm = str(sr["name"] or "")
+                sr_ex = normalize_ext(str(sr["ext"] or ""), sr_nm)
+                sr_fk = _compute_cjk_aware_revision_stem(sr_nm, sr_ex)
+                sr_vt = str(_rget(sr, "verification_tier") or "")
+                sr_vs = str(_rget(sr, "version_state") or "")
+                is_true_ver = (
+                    sr_fid in lineage_older_fids
+                    or sr_vt == "superseded"
+                    or sr_vs == "duplicate"
+                    or (bool(sr_fk) and fam_counts.get((sr_fk, sr_ex), 0) >= 2)
+                    or (bool(_RE_VERSION_STEM_MARKER.search(sr_nm)) and sr_vs in ("historical", "duplicate"))
+                )
+                if is_true_ver:
+                    sample_ver_hits += 1
+
+            sql_ver_ratio = float(bt_cur["true_ver_folded_cnt"]) / float(folded_total_raw)
+            sample_ver_ratio = (
+                (float(sample_ver_hits) / float(len(vh_samples))) * (float(vh_cnt_rem) / float(folded_total_raw))
+                if vh_samples
+                else 0.0
+            )
+            folded_is_versions = max(sql_ver_ratio, sample_ver_ratio) >= 0.5
+        elif folded_total_raw > 0 and vh_cnt_rem == 0 and overflow_face_up_cnt > 0 and collapsed_sibling_rows and len(collapsed_sibling_rows) >= folded_total_raw:
+            folded_is_versions = True
 
         stacks_out: list[dict[str, Any]] = []
-        for sk in ("ai_process", "version_history", "raw_bulk", "env_deps"):
-            sk_cnt, sk_bytes = b_stats.get(sk, (0, 0))
+        # Prepend overflow real deliverables stack FIRST so real manuals/reports are NEVER hidden behind AI draft stacks!
+        if overflow_face_up_cnt > 0 and folded_real_cards:
+            ov_isos = [c["mtime_iso"] for c in folded_real_cards if c.get("mtime_iso")]
+            stacks_out.append(
+                {
+                    "stack_id": f"{bid}::more_deliverables",
+                    "stack_kind": "more_deliverables",
+                    "label": _STACK_KIND_LABELS["more_deliverables"],
+                    "count": overflow_face_up_cnt,
+                    "total_bytes": sum(int(c.get("size_bytes") or 0) for c in folded_real_cards),
+                    "contains_target": False,
+                    "latest_mtime_iso": max(ov_isos) if ov_isos else bt_cur["latest_mtime_iso"],
+                    "oldest_mtime_iso": min(ov_isos) if ov_isos else bt_cur["oldest_mtime_iso"],
+                    "recent_count_7d": sum(1 for c in folded_real_cards if c.get("is_recent_7d")),
+                    "recent_count_30d": sum(1 for c in folded_real_cards if c.get("is_recent_30d")),
+                    "is_versions": False,
+                    "top_cards": folded_real_cards[:48],
+                }
+            )
+
+        # Order remaining stacks strictly: version_history / raw_bulk BEFORE ai_process / env_deps
+        for sk in ("version_history", "raw_bulk", "ai_process", "env_deps"):
+            sk_cnt_orig, sk_bytes = b_stats.get(sk, (0, 0))
+            sk_cnt = max(0, sk_cnt_orig - vis_sk_counts.get(sk, 0))
             if sk_cnt <= 0:
                 continue
-            top_previews = [
-                _serialize_structure_card(
-                    sr,
-                    media_id_by_fid=media_id_by_fid,
-                    slide_cnt_by_fid=slide_cnt_by_fid,
-                    target_file_id=None,
-                    thumb_w=360,
-                )
-                for sr in stack_rows_by_bid_sk.get((bid, sk), [])
-                if not is_privacy_excluded(str(sr["rel_path"] or ""))[0]
-            ]
-            for tc in top_previews:
-                card_to_branch_id.setdefault(tc["file_id"], bid)
+            sk_seen_names: set[str] = set(seen_face_name)
+            sk_seen_shas: set[str] = set(seen_face_sha)
+            top_previews: list[dict[str, Any]] = []
+            for sr in stack_rows_by_bid_sk.get((bid, sk), []):
+                sfid = str(sr["id"])
+                srel = str(sr["rel_path"] or "")
+                if sfid in seen_face_ids or "%20" in srel or is_priv_st(srel):
+                    continue
+                s_sha, _, s_nm = _file_dedup_keys(sr)
+                if (s_sha is not None and s_sha in sk_seen_shas) or s_nm in sk_seen_names:
+                    continue
+                if s_sha is not None:
+                    sk_seen_shas.add(s_sha)
+                sk_seen_names.add(s_nm)
+                card_to_branch_id.setdefault(sfid, bid)
+                memo_sk = (sfid, 360)
+                sk_card = fast_card_memo.get(memo_sk)
+                if sk_card is None:
+                    sk_card = _serialize_structure_card(
+                        sr,
+                        media_id_by_fid=media_id_by_fid,
+                        slide_cnt_by_fid=slide_cnt_by_fid,
+                        target_file_id=None,
+                        thumb_w=360,
+                        now_utc=now_utc,
+                        project_roots=project_roots_tuple,
+                        fast_summary=True,
+                    )
+                    fast_card_memo[memo_sk] = sk_card
+                top_previews.append(sk_card)
+                if len(top_previews) >= 48:
+                    break
+            st_meta = stack_temporal_by_branch.get(bid, {}).get(sk) or {}
             stacks_out.append(
                 {
                     "stack_id": f"{bid}::{sk}",
@@ -7080,7 +8682,12 @@ def query_project_structure(
                     "count": sk_cnt,
                     "total_bytes": sk_bytes,
                     "contains_target": bool(contains_tgt and target_skind == sk),
-                    "top_cards": top_previews[:6],
+                    "latest_mtime_iso": st_meta.get("latest_mtime_iso"),
+                    "oldest_mtime_iso": st_meta.get("oldest_mtime_iso"),
+                    "recent_count_7d": int(st_meta.get("recent_count_7d") or 0),
+                    "recent_count_30d": int(st_meta.get("recent_count_30d") or 0),
+                    "is_versions": bool(sk == "version_history" and folded_is_versions),
+                    "top_cards": top_previews[:48],
                 }
             )
 
@@ -7091,27 +8698,71 @@ def query_project_structure(
                 "subtitle": bs["subtitle"],
                 "subproject_id": bs["subproject_id"],
                 "total_count": b_total,
+                "folded_count": folded_total_raw,
                 "contains_target": contains_tgt,
+                "latest_mtime_iso": bt_cur["latest_mtime_iso"],
+                "oldest_mtime_iso": bt_cur["oldest_mtime_iso"],
+                "recent_count_7d": int(bt_cur["recent_count_7d"]),
+                "recent_count_30d": int(bt_cur["recent_count_30d"]),
+                "folded_is_versions": folded_is_versions,
                 "face_up_cards": face_cards,
+                "primary_items": face_cards,
+                "folded_items": folded_items_out,
                 "card_stacks": stacks_out,
             }
         )
 
-    ph_sc = ",".join("?" for _ in scope_pids)
+    # For large umbrella projects (>4 branches), ensure recently active child branches surface within top 4
+    if is_umbrella and len(branches_out) > 4:
+        trunk_brs = [b for b in branches_out if b.get("subproject_id") == project_id]
+        child_brs = [b for b in branches_out if b.get("subproject_id") != project_id]
+        recent_children = [b for b in child_brs if int(b.get("recent_count_7d") or 0) > 0]
+        recent_children.sort(key=lambda b: str(b.get("latest_mtime_iso") or ""), reverse=True)
+        other_children = [b for b in child_brs if int(b.get("recent_count_7d") or 0) <= 0]
+        branches_out = [*trunk_brs, *recent_children, *other_children]
+
     key_sessions: list[dict[str, Any]] = []
+    accepted_session_keys: list[tuple[str, datetime | None]] = []
+    seen_ks_conv_ids: set[str] = set()
+    seen_ks_agent_title: set[tuple[str, str]] = set()
+    seen_ks_agent_title_snip: set[tuple[str, str, str]] = set()
     for ar in conn.execute(
         f"""
         SELECT a.id, a.conversation_id, a.agent, a.step_index, a.rollout_ordinal,
                a.line_number, a.source_coord_kind, a.is_user_correction, a.title, a.summary,
-               c.native_id, c.deep_link_uri
+               a.created_at,
+               c.native_id, c.deep_link_uri, c.last_modified_at
         FROM conversation_anchors a
         JOIN conversations c ON c.id = a.conversation_id
         WHERE a.project_id IN ({ph_sc}) AND a.is_duplicate_branch = 0
         ORDER BY a.is_user_correction DESC, a.signal_score DESC, a.created_at DESC
-        LIMIT 3;
+        LIMIT 36;
         """,
         scope_pids,
     ).fetchall():
+        conv_id_s = str(ar["conversation_id"])
+        agent_s = str(ar["agent"] or "").strip().lower()
+        title_clean = clean_anchor_text(str(ar["title"] or ""), 120)
+        summary_clean = clean_anchor_text(str(ar["summary"] or ""), 200)
+        eff_iso = _iso_from_mtime(ar["created_at"]) or _iso_from_mtime(ar["last_modified_at"])
+        eff_dt = _parse_utc_iso_dt(eff_iso)
+        norm_t = _normalize_session_dedup_key(title_clean)
+        at_key = (agent_s, title_clean[:48].strip().lower())
+        ats_key = (agent_s, title_clean[:48].strip().lower(), summary_clean[:64].strip().lower())
+        if (
+            conv_id_s in seen_ks_conv_ids
+            or (at_key[1] and at_key in seen_ks_agent_title)
+            or (ats_key[1] and ats_key in seen_ks_agent_title_snip)
+            or _is_duplicate_session_entry(norm_t, eff_dt, accepted_session_keys)
+        ):
+            continue
+        seen_ks_conv_ids.add(conv_id_s)
+        if at_key[1]:
+            seen_ks_agent_title.add(at_key)
+        if ats_key[1]:
+            seen_ks_agent_title_snip.add(ats_key)
+        accepted_session_keys.append((norm_t, eff_dt))
+
         s_step = int(ar["step_index"]) if ar["step_index"] is not None else None
         s_ord = int(ar["rollout_ordinal"]) if ar["rollout_ordinal"] is not None else None
         s_line = int(ar["line_number"]) if _rget(ar, "line_number") is not None else None
@@ -7126,28 +8777,32 @@ def query_project_structure(
             {
                 "kind": ck_eff,
                 "value": cv_eff,
-                "session_id": str(ar["conversation_id"]),
+                "session_id": conv_id_s,
                 "anchor_id": str(ar["id"]),
             }
             if cv_eff is not None
             else None
         )
-        key_sessions.append(
-            {
-                "anchor_id": str(ar["id"]),
-                "conversation_id": str(ar["conversation_id"]),
-                "native_conversation_id": str(ar["native_id"] or ""),
-                "title": clean_anchor_text(str(ar["title"] or ""), 120),
-                "summary": clean_anchor_text(str(ar["summary"] or ""), 200),
-                "agent": str(ar["agent"] or ""),
-                "step_index": s_step,
-                "rollout_ordinal": s_ord,
-                "source_coord_kind": ck_eff if cv_eff is not None else raw_ck,
-                "source_coord": src_coord,
-                "is_user_correction": bool(int(ar["is_user_correction"] or 0)),
-                "deep_link_uri": str(ar["deep_link_uri"] or ""),
-            }
-        )
+        ks_item = {
+            "anchor_id": str(ar["id"]),
+            "conversation_id": conv_id_s,
+            "native_conversation_id": str(ar["native_id"] or ""),
+            "title": title_clean,
+            "summary": summary_clean,
+            "agent": str(ar["agent"] or ""),
+            "step_index": s_step,
+            "rollout_ordinal": s_ord,
+            "source_coord_kind": ck_eff if cv_eff is not None else raw_ck,
+            "source_coord": src_coord,
+            "is_user_correction": bool(int(ar["is_user_correction"] or 0)),
+            "deep_link_uri": str(ar["deep_link_uri"] or ""),
+            "created_at": _iso_from_mtime(ar["created_at"]),
+            "last_modified_at": _iso_from_mtime(ar["last_modified_at"]) or eff_iso,
+        }
+        _attach_temporal_fields(ks_item, eff_iso, now_utc=now_utc)
+        key_sessions.append(ks_item)
+        if len(key_sessions) >= 3:
+            break
 
     proj_lookup = {
         str(pr["id"]): {
@@ -7157,6 +8812,280 @@ def query_project_structure(
             "domain": str(pr["domain"] or "research"),
         }
         for pr in conn.execute("SELECT id, name, short_label, ownership, domain FROM projects;").fetchall()
+    }
+
+    # Recent Activity & Exact `last_activity_at` across files & non-archived sessions (incl. child projects)
+    conv_stat_row = conn.execute(
+        f"""
+        SELECT MAX(NULLIF(last_modified_at, '')) AS max_conv_iso,
+               SUM(CASE WHEN NULLIF(last_modified_at, '') >= ? THEN 1 ELSE 0 END) AS recent_conv_7d
+        FROM conversations
+        WHERE project_id IN ({ph_sc}) AND is_archived = 0;
+        """,
+        [cutoff_7d_iso, *scope_pids],
+    ).fetchone()
+    project_max_conv_iso = _iso_from_mtime(conv_stat_row["max_conv_iso"]) if conv_stat_row else None
+    recent_session_count_7d = int(conv_stat_row["recent_conv_7d"] or 0) if conv_stat_row else 0
+
+    activity_cands = [t for t in (project_max_file_iso, project_max_conv_iso) if t]
+    if activity_cands:
+        last_activity_at: str | None = max(activity_cands)
+    else:
+        last_activity_at = _iso_from_mtime(prow["last_activity_at"])
+
+    recent_candidates: list[dict[str, Any]] = []
+    seen_rec_fids: set[str] = set()
+    seen_rec_sha: set[str] = set()
+    seen_rec_nmsz: set[str] = set()
+    seen_rec_pid_nm: set[tuple[str, str]] = set()
+
+    def _add_recent_file_candidate(fr: sqlite3.Row, *, tier_rank: int) -> bool:
+        fid_r = str(fr["id"])
+        rel_r = str(fr["rel_path"] or "")
+        if fid_r in seen_rec_fids or "%20" in rel_r or is_priv_st(rel_r):
+            return False
+        nm_r = str(fr["name"] or "")
+        ext_r = str(fr["ext"] or "")
+        ext_rl = normalize_ext(ext_r, nm_r)
+        if ext_rl in _RECENT_JUNK_EXTS:
+            return False
+        pid_r = str(_rget(fr, "project_id") or project_id)
+        sha_k, nmsz_k, _ = _file_dedup_keys(fr)
+        pid_nm_k = (pid_r, nm_r.strip().lower())
+        if (sha_k is not None and sha_k in seen_rec_sha) or nmsz_k in seen_rec_nmsz or pid_nm_k in seen_rec_pid_nm:
+            return False
+        seen_rec_fids.add(fid_r)
+        if sha_k is not None:
+            seen_rec_sha.add(sha_k)
+        seen_rec_nmsz.add(nmsz_k)
+        seen_rec_pid_nm.add(pid_nm_k)
+
+        t_f = _compute_temporal_fields(
+            _rget(fr, "mtime_iso"),
+            now_utc=now_utc,
+            mtime_ns=int(_rget(fr, "mtime_ns") or 0),
+        )
+        dt_r = _parse_utc_iso_dt(t_f["mtime_iso"])
+        b_key = str(fr["_bid"]) if "_bid" in fr.keys() and fr["_bid"] else card_to_branch_id.get(fid_r)
+        b_lbl = branch_info_by_id.get(b_key or "", {}).get("label") if b_key else None
+        _, _, h_sum = _fast_role_and_summary_api(fr)
+        p_lbl = proj_lookup.get(pid_r, {}).get("short_label") or str(prow["short_label"] or prow["name"])
+        recent_candidates.append(
+            {
+                "id": f"file:{fid_r}",
+                "kind": "file",
+                "title": nm_r,
+                "rel_path": rel_r,
+                "abs_path": str(fr["abs_path"] or ""),
+                "subfolder_label": _compute_subfolder_label(rel_r, project_roots_tuple),
+                "branch_key": b_key,
+                "branch_label": b_lbl,
+                "mtime_iso": t_f["mtime_iso"],
+                "date_ymd": t_f["date_ymd"],
+                "days_ago": t_f["days_ago"],
+                "is_recent_7d": t_f["is_recent_7d"],
+                "is_recent_30d": t_f["is_recent_30d"],
+                "ext": ext_r,
+                "modality": str(_rget(fr, "modality") or "doc"),
+                "summary": h_sum,
+                "thumb_url": make_file_thumb_url(fid_r, ext_rl, fallback_name=nm_r, width=360),
+                "size_bytes": int(_rget(fr, "size_bytes") or 0),
+                "file_id": fid_r,
+                "session_id": None,
+                "project_id": pid_r,
+                "project_label": p_lbl,
+                "_sort_ts": dt_r.timestamp() if dt_r is not None else 0.0,
+                "_sort_tier": tier_rank,
+                "_sort_rich": 1 if ext_rl in _RECENT_RICH_EXTS else 0,
+            }
+        )
+        return True
+
+    # Tier A: Non-regenerable meaningful files (prioritized; indexed fast-path on >4.5k mega-projects!)
+    if is_mega_struct:
+        tier_a_rows = conn.execute(
+            f"""
+            SELECT {_LIGHT_FILE_COLS}, ({sql_branch_expr}) AS _bid
+            FROM files INDEXED BY idx_files_ext_mtime
+            WHERE ext IN ('.pdf', '.pptx', '.docx', '.xlsx', '.html', '.htm', '.png', '.svg', '.md', '.py', '.ipynb', '.opju', '.mph', '.tif', '.tiff')
+              AND +project_id IN ({ph_sc}) AND +is_excluded = 0
+              AND COALESCE(review_state, '') != 'rejected'
+              AND COALESCE(adoption_state, '') != 'withdrawn'
+              AND COALESCE(version_state, 'current') NOT IN ('historical', 'duplicate')
+              AND COALESCE(archetype, '') != 'qa_render'
+              AND COALESCE(verification_tier, '') NOT IN ('ai_draft', 'regenerable', 'superseded')
+              AND COALESCE(origin, '') != 'agent'
+              AND COALESCE(is_regenerable, 0) = 0
+              AND NOT {_SQL_IS_VENDORED}
+              AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+            ORDER BY mtime_ns DESC
+            LIMIT 24;
+            """,
+            scope_pids,
+        ).fetchall()
+    else:
+        tier_a_rows = conn.execute(
+            f"""
+            SELECT {_LIGHT_FILE_COLS}, ({sql_branch_expr}) AS _bid
+            FROM files
+            WHERE ({scope_sql}) AND is_excluded = 0
+              AND COALESCE(review_state, '') != 'rejected'
+              AND COALESCE(adoption_state, '') != 'withdrawn'
+              AND COALESCE(version_state, 'current') NOT IN ('historical', 'duplicate')
+              AND COALESCE(archetype, '') != 'qa_render'
+              AND COALESCE(verification_tier, '') NOT IN ('ai_draft', 'regenerable', 'superseded')
+              AND COALESCE(origin, '') != 'agent'
+              AND COALESCE(is_regenerable, 0) = 0
+              AND NOT {_SQL_IS_VENDORED}
+              AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+              AND LOWER(ext) NOT IN ('.log', '.lock', '.tmp', '.pyc', '.pyo', '.bak', '.cache')
+            ORDER BY mtime_iso DESC, mtime_ns DESC
+            LIMIT 24;
+            """,
+            scope_params,
+        ).fetchall()
+    tier_a_count = 0
+    tier_a_has_recent_14d = False
+    for fr_a in tier_a_rows:
+        if _add_recent_file_candidate(fr_a, tier_rank=2):
+            tier_a_count += 1
+            t_d = recent_candidates[-1].get("days_ago")
+            if t_d is not None and float(t_d) <= 14.0:
+                tier_a_has_recent_14d = True
+        if tier_a_count >= 10:
+            break
+
+    # Tier B: Fallback regenerable/simulation recent outputs (e.g. recent visualizer/figure/script or sparse projects)
+    tier_b_cap = 3 if tier_a_has_recent_14d else (5 if tier_a_count < 6 else 4)
+    if is_mega_struct:
+        tier_b_rows = conn.execute(
+            f"""
+            SELECT {_LIGHT_FILE_COLS}, ({sql_branch_expr}) AS _bid
+            FROM files INDEXED BY idx_files_ext_mtime
+            WHERE ext IN ('.html', '.htm', '.pdf', '.pptx', '.docx', '.png', '.svg', '.md', '.py', '.ipynb', '.xlsx', '.opju', '.tif', '.tiff')
+              AND mtime_ns >= ?
+              AND +project_id IN ({ph_sc}) AND +is_excluded = 0
+              AND COALESCE(review_state, '') != 'rejected'
+              AND COALESCE(adoption_state, '') != 'withdrawn'
+              AND COALESCE(version_state, 'current') NOT IN ('historical', 'duplicate')
+              AND COALESCE(archetype, '') != 'qa_render'
+              AND COALESCE(origin, '') != 'agent'
+              AND NOT {_SQL_IS_VENDORED}
+              AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+            ORDER BY
+                CASE WHEN ext IN ('.html','.htm','.pdf','.pptx','.docx','.png','.svg','.md','.py') THEN 0 ELSE 1 END ASC,
+                mtime_ns DESC
+            LIMIT 24;
+            """,
+            [cutoff_14d_ns, *scope_pids],
+        ).fetchall()
+    else:
+        tier_b_rows = conn.execute(
+            f"""
+            SELECT {_LIGHT_FILE_COLS}, ({sql_branch_expr}) AS _bid
+            FROM files
+            WHERE ({scope_sql}) AND is_excluded = 0
+              AND COALESCE(review_state, '') != 'rejected'
+              AND COALESCE(adoption_state, '') != 'withdrawn'
+              AND COALESCE(version_state, 'current') NOT IN ('historical', 'duplicate')
+              AND NOT {_SQL_IS_VENDORED}
+              AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+              AND LOWER(ext) NOT IN ('.log', '.lock', '.tmp', '.pyc', '.pyo', '.bak', '.cache')
+              AND (NULLIF(mtime_iso, '') >= ? OR ? < 6)
+            ORDER BY
+                CASE WHEN LOWER(ext) IN ('.pdf','.pptx','.ppt','.docx','.doc','.html','.htm','.md','.png','.svg','.tif','.tiff','.jpg','.jpeg','.py','.ipynb','.xlsx','.opju') THEN 0 ELSE 1 END ASC,
+                mtime_iso DESC, mtime_ns DESC
+            LIMIT 24;
+            """,
+            [*scope_params, cutoff_14d_iso, tier_a_count],
+        ).fetchall()
+    tier_b_added = 0
+    for fr_b in tier_b_rows:
+        if tier_b_added >= tier_b_cap:
+            break
+        if _add_recent_file_candidate(fr_b, tier_rank=1):
+            tier_b_added += 1
+
+    # Recent Sessions (deduplicated)
+    recent_conv_rows = conn.execute(
+        f"""
+        SELECT id, native_id, agent, project_id, title, preview, last_modified_at, created_at, deep_link_uri
+        FROM conversations
+        WHERE project_id IN ({ph_sc}) AND is_archived = 0
+          AND NULLIF(last_modified_at, '') IS NOT NULL
+        ORDER BY last_modified_at DESC
+        LIMIT 12;
+        """,
+        scope_pids,
+    ).fetchall()
+    accepted_recent_sess: list[tuple[str, datetime | None]] = []
+    recent_sess_added = 0
+    for cr_s in recent_conv_rows:
+        cid_s = str(cr_s["id"])
+        s_title = clean_anchor_text(str(cr_s["title"] or cr_s["native_id"] or cid_s), 120)
+        s_iso = _iso_from_mtime(cr_s["last_modified_at"]) or _iso_from_mtime(cr_s["created_at"])
+        s_dt = _parse_utc_iso_dt(s_iso)
+        s_norm = _normalize_session_dedup_key(s_title)
+        if _is_duplicate_session_entry(s_norm, s_dt, accepted_recent_sess):
+            continue
+        accepted_recent_sess.append((s_norm, s_dt))
+        t_s = _compute_temporal_fields(s_iso, now_utc=now_utc)
+        pid_s = str(cr_s["project_id"] or project_id)
+        p_lbl_s = proj_lookup.get(pid_s, {}).get("short_label") or str(prow["short_label"] or prow["name"])
+        if is_umbrella and pid_s in subproj_to_branch_id:
+            s_bkey = subproj_to_branch_id[pid_s]
+            s_blbl = branch_info_by_id.get(s_bkey, {}).get("label") or p_lbl_s
+        else:
+            s_bkey = "sessions-decisions-branch"
+            s_blbl = "关键对话"
+        agent_s = str(cr_s["agent"] or "")
+        s_summary = clean_anchor_text(str(cr_s["preview"] or ""), 180) or (f"{agent_s.upper()} 对话" if agent_s else "对话记录")
+        recent_candidates.append(
+            {
+                "id": f"session:{cid_s}",
+                "kind": "session",
+                "title": s_title,
+                "rel_path": "",
+                "abs_path": None,
+                "branch_key": s_bkey,
+                "branch_label": s_blbl,
+                "mtime_iso": t_s["mtime_iso"],
+                "date_ymd": t_s["date_ymd"],
+                "days_ago": t_s["days_ago"],
+                "is_recent_7d": t_s["is_recent_7d"],
+                "is_recent_30d": t_s["is_recent_30d"],
+                "ext": "",
+                "modality": "session",
+                "summary": s_summary,
+                "thumb_url": None,
+                "file_id": None,
+                "session_id": cid_s,
+                "agent": agent_s,
+                "deep_link_uri": str(cr_s["deep_link_uri"] or ""),
+                "project_id": pid_s,
+                "project_label": p_lbl_s,
+                "_sort_ts": s_dt.timestamp() if s_dt is not None else 0.0,
+                "_sort_tier": 2,
+                "_sort_rich": 1,
+            }
+        )
+        recent_sess_added += 1
+        if recent_sess_added >= 4:
+            break
+
+    recent_candidates.sort(
+        key=lambda x: (float(x["_sort_ts"]), int(x["_sort_tier"]), int(x["_sort_rich"])),
+        reverse=True,
+    )
+    latest_items_out: list[dict[str, Any]] = [
+        {k: v for k, v in item.items() if not k.startswith("_")}
+        for item in recent_candidates[:8]
+    ]
+    recent_activity_out: dict[str, Any] = {
+        "window_days": 7,
+        "recent_file_count": int(project_recent_file_count_7d),
+        "recent_session_count": int(recent_session_count_7d),
+        "latest_items": latest_items_out,
     }
 
     edge_rows = conn.execute(
@@ -7253,7 +9182,23 @@ def query_project_structure(
             )
 
     # Assemble project `causal_edges` (AST/JSON `reads` & `generates` + `embedded_in` + `shares_content` + `decided_at`)
-    causal_idx = _get_corpus_ast_causal_index(conn)
+    # Non-blocking on cold multi-project corpus (warm cache used in <0.1 ms; general/software repos skip scientific AST scan!)
+    if is_general_domain:
+        causal_idx: dict[str, Any] = {"file_by_id": {}, "edges_by_project": {}}
+    else:
+        db_key_st = db_file_st or "default"
+        cached_causal = _CORPUS_CAUSAL_CACHE.get(db_key_st)
+        if cached_causal is not None and (time.monotonic() - cached_causal[0]) < 60.0:
+            causal_idx = cached_causal[1]
+        else:
+            has_gt20_py = conn.execute(
+                "SELECT 1 FROM files WHERE ext = '.py' AND is_excluded = 0 LIMIT 1 OFFSET 20;"
+            ).fetchone()
+            if has_gt20_py is None:
+                causal_idx = _get_corpus_ast_causal_index(conn)
+            else:
+                _trigger_corpus_causal_warm_bg(conn)
+                causal_idx = {"file_by_id": {}, "edges_by_project": {}}
     causal_file_by_id: dict[str, sqlite3.Row] = causal_idx["file_by_id"]
     causal_edges_out: list[dict[str, Any]] = []
     seen_struct_ce: set[str] = set()
@@ -7460,7 +9405,7 @@ def query_project_structure(
         cl["evidence_items"] = cl["evidence_items"][:4]
 
     # Dataset Suites (`build_data_suites` — target-neutral base with internal `_all_member_fids` kept for `_finalize_structure_payload`)
-    project_suites = build_data_suites(
+    project_suites_raw = build_data_suites(
         conn,
         scope_sql=scope_sql,
         scope_params=scope_params,
@@ -7468,6 +9413,10 @@ def query_project_structure(
         max_suites=18,
         keep_internal_members=True,
     )
+    project_suites = [
+        _enrich_data_suite_temporal(json.loads(json.dumps(st_raw)), now_utc=now_utc)
+        for st_raw in project_suites_raw
+    ]
 
     # Astra P0-3: Strict single-owner suite placement — ZERO duplicate suites between `branches[*].data_suites` and top-level `unassigned_data_suites` / `data_suites`!
     for b in branches_out:
@@ -7478,7 +9427,8 @@ def query_project_structure(
             (
                 b
                 for b in reversed(branches_out)
-                if any(k in b["label"] for k in ("数据", "实验", "表征"))
+                if str(b.get("branch_id") or "").endswith("-data")
+                or any(k in b["label"] for k in ("数据", "实验", "表征"))
             ),
             None,
         )
@@ -7519,6 +9469,10 @@ def query_project_structure(
         slide_cnt_by_fid=slide_cnt_by_fid,
         max_results=5,
     )
+    for kr_item in key_results_out:
+        _attach_temporal_fields(kr_item, kr_item.get("mtime_iso"), now_utc=now_utc)
+
+    entries_bundle = query_project_entries(conn, project_id, include_archived=True, now_utc=now_utc) or {}
 
     base_payload = {
         "project_id": project_id,
@@ -7527,6 +9481,10 @@ def query_project_structure(
         "summary": str(prow["summary"] or ""),
         "is_umbrella": is_umbrella,
         "total_files": total_project_files,
+        "last_activity_at": last_activity_at,
+        "recent_activity": recent_activity_out,
+        "entries": entries_bundle.get("entries") or [],
+        "activity_timeline": entries_bundle.get("activity_timeline") or [],
         "target_file_id": None,
         "target_locator": None,
         "branches": branches_out,
@@ -7538,7 +9496,11 @@ def query_project_structure(
         "key_sessions": key_sessions,
         "cross_project_links": cross_links,
     }
-    _STRUCTURE_BASE_CACHE[project_id] = (time.monotonic(), base_payload)
+    clean_default_payload = _finalize_structure_payload(conn, base_payload, project_id, None)
+    if cache_key_st:
+        _STRUCTURE_BASE_CACHE[cache_key_st] = (time.monotonic(), base_payload, clean_default_payload)
+    if not target_file_id:
+        return clean_default_payload
     return _finalize_structure_payload(conn, base_payload, project_id, target_file_id)
 
 
@@ -7571,16 +9533,40 @@ def query_file_structure(
     return query_project_structure(conn, pid, target_file_id=file_id)
 
 
+def invalidate_all_caches() -> None:
+    """Single authoritative cache invalidation helper invoked across all mutating endpoints."""
+    global _LINEAGE_ALL_CACHE, _LINEAGE_SIMPLE_CACHE
+    _LINEAGE_ALL_CACHE = None
+    _LINEAGE_SIMPLE_CACHE = None
+    _STRUCTURE_BASE_CACHE.clear()
+    _PROJECT_FILES_COUNTS_CACHE.clear()
+    _PROJECT_DETAIL_CACHE.clear()
+    _DATA_SUITES_CACHE.clear()
+    _FOLDER_TREE_CACHE.clear()
+    _WORKSPACE_DIR_ROLLUP_CACHE.clear()
+    _OVERVIEW_ENRICH_CACHE.clear()
+    _CORPUS_CAUSAL_CACHE.clear()
+    _SERIALIZED_FILE_CACHE.clear()
+    _WS_SIZE_CACHE.clear()
+    invalidate_entries_cache()
+    invalidate_search_accelerator()
+
+
 def record_file_decision(
     conn: sqlite3.Connection,
     file_id: str,
     *,
     review_state: str | None = None,
     adoption_state: str | None = None,
+    decision_scope: str | None = None,
     note: str | None = None,
     reset: bool = False,
 ) -> dict[str, Any] | None:
-    """Persist or reset user verification/adoption decision into `file_decisions`, update `files` & sync `search_docs`."""
+    """Persist or reset user verification/adoption decision into `file_decisions`, update `files` & sync `search_docs`.
+
+    Supports non-destructive `hidden_from_kr` (hides from Key Results while keeping file canonical & searchable)
+    distinct from destructive `rejected_noise` (demotes file as noise/superseded).
+    """
     ensure_migrations(conn)
     frow = conn.execute("SELECT * FROM files WHERE id = ? AND is_excluded = 0;", (file_id,)).fetchone()
     if frow is None:
@@ -7600,6 +9586,62 @@ def record_file_decision(
         or adoption_state == "reset"
         or (review_state == "unreviewed" and adoption_state in ("candidate", "proposed", None))
     )
+    is_hidden_from_kr = bool(
+        not is_reset
+        and (
+            review_state == "hidden_from_kr"
+            or adoption_state == "hidden_from_kr"
+            or (decision_scope == "key_results" and (review_state in ("rejected", "hidden_from_kr") or adoption_state in ("withdrawn", "hidden_from_kr")))
+        )
+    )
+    is_rejected_noise = bool(
+        not is_reset
+        and not is_hidden_from_kr
+        and (review_state == "rejected_noise" or adoption_state == "rejected_noise")
+    )
+
+    try:
+        meta_obj = json.loads(str(frow["metadata_json"] or "{}"))
+        if not isinstance(meta_obj, dict):
+            meta_obj = {}
+    except Exception:
+        meta_obj = {}
+    ext_dec = normalize_ext(str(frow["ext"] or ""), str(frow["name"] or ""))
+    new_is_regen = int(frow["is_regenerable"] or 0)
+    new_deliv_role = str(_rget(frow, "deliverable_role") or meta_obj.get("deliverable_role") or "")
+
+    if is_hidden_from_kr:
+        # Non-destructive hide from Key Results: keep file canonical, searchable, and NOT labeled as AI trash!
+        new_review = cur_review
+        new_adopt = cur_adopt
+        is_canon = int(frow["is_canonical"] or 0)
+        tier = str(frow["verification_tier"] or "unreviewed")
+        weight = float(frow["verify_weight"] or 0.5)
+        meta_obj["hidden_from_kr"] = True
+        meta_obj.pop("user_confirmed", None)
+        meta_obj.pop("advisor_confirmed", None)
+        conn.execute(
+            """
+            INSERT INTO file_decisions (file_id, review_state, adoption_state, note, decided_at, source)
+            VALUES (?, 'hidden_from_kr', 'hidden_from_kr', ?, ?, 'user');
+            """,
+            (file_id, (note or "").strip(), now_iso),
+        )
+        conn.execute(
+            "UPDATE files SET metadata_json = ? WHERE id = ?;",
+            (json.dumps(meta_obj, ensure_ascii=False), file_id),
+        )
+        conn.commit()
+        invalidate_all_caches()
+        updated_file = query_file_detail(conn, file_id)
+        return {
+            "ok": True,
+            "file_id": file_id,
+            "review_state": "hidden_from_kr",
+            "adoption_state": "hidden_from_kr",
+            "is_canonical": bool(is_canon),
+            "file": updated_file,
+        }
 
     if is_reset:
         # Restore clean heuristic baseline via taxonomy.classify_file(decision=None) so AI drafts return to ai_draft!
@@ -7636,8 +9678,13 @@ def record_file_decision(
         # Remove prior user overrides so future fs_indexer scans don't re-apply revoked decisions
         conn.execute("DELETE FROM file_decisions WHERE file_id = ?;", (file_id,))
     else:
-        norm_adopt = "proposed" if adoption_state == "candidate" else adoption_state
-        new_review = review_state or cur_review
+        if is_rejected_noise:
+            norm_review = "rejected"
+            norm_adopt = "withdrawn"
+        else:
+            norm_review = "verified" if review_state == "approved" else review_state
+            norm_adopt = "proposed" if adoption_state == "candidate" else ("withdrawn" if adoption_state == "rejected" else adoption_state)
+        new_review = norm_review or cur_review
         new_adopt = norm_adopt or cur_adopt
 
         # Align state transitions 1-to-1 with taxonomy.apply_user_file_decision()
@@ -7669,27 +9716,27 @@ def record_file_decision(
             INSERT INTO file_decisions (file_id, review_state, adoption_state, note, decided_at, source)
             VALUES (?, ?, ?, ?, ?, 'user');
             """,
-            (file_id, new_review, new_adopt, (note or "").strip(), now_iso),
+            (
+                file_id,
+                "rejected_noise" if is_rejected_noise else new_review,
+                "rejected_noise" if is_rejected_noise else new_adopt,
+                (note or "").strip(),
+                now_iso,
+            ),
         )
-
-    try:
-        meta_obj = json.loads(str(frow["metadata_json"] or "{}"))
-        if not isinstance(meta_obj, dict):
-            meta_obj = {}
-    except Exception:
-        meta_obj = {}
-    ext_dec = normalize_ext(str(frow["ext"] or ""), str(frow["name"] or ""))
-    new_is_regen = int(frow["is_regenerable"] or 0)
-    new_deliv_role = str(_rget(frow, "deliverable_role") or meta_obj.get("deliverable_role") or "")
 
     if is_reset:
         meta_obj.pop("user_confirmed", None)
         meta_obj.pop("advisor_confirmed", None)
         meta_obj.pop("user_rejected", None)
+        meta_obj.pop("hidden_from_kr", None)
+        meta_obj.pop("rejected_noise", None)
     elif new_review == "verified":
         new_is_regen = 0
         meta_obj["user_confirmed"] = True
         meta_obj.pop("user_rejected", None)
+        meta_obj.pop("hidden_from_kr", None)
+        meta_obj.pop("rejected_noise", None)
         is_adv = bool(new_adopt in ("submitted", "published") or "导师" in (note or "") or "老师" in (note or ""))
         if is_adv:
             meta_obj["advisor_confirmed"] = True
@@ -7704,6 +9751,8 @@ def record_file_decision(
         meta_obj["user_confirmed"] = False
         meta_obj["advisor_confirmed"] = False
         meta_obj["user_rejected"] = True
+        if is_rejected_noise:
+            meta_obj["rejected_noise"] = True
 
     try:
         conn.execute(
@@ -7766,13 +9815,7 @@ def record_file_decision(
         (is_canon, round(weight, 4), file_id),
     )
     conn.commit()
-    _STRUCTURE_BASE_CACHE.clear()
-    _PROJECT_FILES_COUNTS_CACHE.clear()
-    _PROJECT_DETAIL_CACHE.clear()
-    _DATA_SUITES_CACHE.clear()
-    _FOLDER_TREE_CACHE.clear()
-    _OVERVIEW_ENRICH_CACHE.clear()
-    invalidate_search_accelerator()
+    invalidate_all_caches()
 
     updated_file = query_file_detail(conn, file_id)
     return {
@@ -9500,26 +11543,45 @@ def _enrich_overview_projects_visuals_and_resonance(
                 return (4, 0)
             return (5, 0)
 
-        pool_rows.sort(key=_hero_rank)
-        for vr in pool_rows:
-            v_rel = str(vr["rel_path"] or "")
-            if is_privacy_excluded(v_rel)[0]:
-                continue
-            vfid = str(vr["id"])
-            vname = str(vr["name"] or "")
-            vext = normalize_ext(str(vr["ext"] or ""), vname)
-            if vext not in _STRICT_HERO_EXTS:
-                continue
-            hero_fid = vfid
-            hero_url = (
-                f"/api/slides/{vfid}/1/thumb"
-                if vext == ".pptx"
-                else make_file_thumb_url(vfid, vext, fallback_name=vname, width=420, page=1)
-            )
-            _, _, h_sum = infer_file_role_and_summary(vr)
-            hero_lbl = clean_inline_text(h_sum or Path(vname).stem, 72)
-            if hero_url:
-                break
+        # Authoritative unified hero lookup via `deliverable_evidence.resolve_project_hero` (safe fallback to pool)
+        hero_fid: str | None = None
+        hero_url: str | None = None
+        hero_lbl: str | None = None
+        resolve_hero_fn = getattr(_deliverable_evidence_mod, "resolve_project_hero", None)
+        if callable(resolve_hero_fn):
+            try:
+                auth_hero = resolve_hero_fn(conn, pid)
+                if isinstance(auth_hero, dict) and auth_hero.get("thumb_url"):
+                    hero_fid = str(auth_hero.get("file_id") or "") or None
+                    hero_url = str(auth_hero["thumb_url"])
+                    hero_lbl = clean_inline_text(
+                        str(auth_hero.get("label") or auth_hero.get("human_summary") or auth_hero.get("name") or ""),
+                        72,
+                    )
+            except Exception:
+                pass
+
+        if not hero_url:
+            pool_rows.sort(key=_hero_rank)
+            for vr in pool_rows:
+                v_rel = str(vr["rel_path"] or "")
+                if is_privacy_excluded(v_rel)[0]:
+                    continue
+                vfid = str(vr["id"])
+                vname = str(vr["name"] or "")
+                vext = normalize_ext(str(vr["ext"] or ""), vname)
+                if vext not in _STRICT_HERO_EXTS:
+                    continue
+                hero_fid = vfid
+                hero_url = (
+                    f"/api/slides/{vfid}/1/thumb"
+                    if vext == ".pptx"
+                    else make_file_thumb_url(vfid, vext, fallback_name=vname, width=420, page=1)
+                )
+                _, _, h_sum = infer_file_role_and_summary(vr)
+                hero_lbl = clean_inline_text(h_sum or Path(vname).stem, 72)
+                if hero_url:
+                    break
 
         # 2. Compute concrete entity-backed `resonance_evidence`
         resonance: dict[str, Any] | None = None
@@ -9634,21 +11696,6 @@ def _enrich_overview_projects_visuals_and_resonance(
                         "evidence_state": "prior",
                         "concise_reason_zh": f"与「{peer_info['short_label']}」机理/方法共振：{anc_s}"[:96],
                     }
-
-        # Fallback `resonance_evidence` for manually shelved (`status == 'dormant'`) projects that had 0 cross-project edges
-        if resonance is None and pid not in active_set:
-            fallback_peer_id = next((ap_id for ap_id in active_set if _family_root(ap_id) != _family_root(pid)), next(iter(active_set), pid))
-            peer_info_fb = proj_lookup.get(fallback_peer_id, {"short_label": fallback_peer_id})
-            fb_title = hero_lbl or str(p.get("short_label") or p.get("name") or pid)
-            resonance = {
-                "peer_project_id": fallback_peer_id,
-                "peer_short_label": peer_info_fb["short_label"],
-                "shared_file_id": hero_fid,
-                "shared_title": fb_title[:56],
-                "shared_thumb_url": hero_url,
-                "evidence_state": "prior",
-                "concise_reason_zh": f"可复用研究储备：{fb_title}"[:96],
-            }
 
         enriched_by_pid[pid] = {
             "hero_file_id": hero_fid,
@@ -10170,19 +12217,27 @@ def create_app(
                         file_grp_params.extend(sorted(proj_ids))
                     file_grp_sql = f"AND ({' OR '.join(fg_parts)})" if fg_parts else "AND 1=0"
 
-                # Use idx_files_ext_mtime on primary document/code extensions for sub-20ms overview load
+                # Use idx_files_ext_mtime on primary document/code/visualizer extensions for sub-20ms overview load
+                cutoff_14d_ns_ov = int((datetime.now(timezone.utc) - timedelta(days=14)).timestamp() * 1e9)
+                file_grp_sql_unq = file_grp_sql.replace("f.workspace_id", "workspace_id").replace("f.project_id", "project_id")
                 file_rows = conn.execute(
                     f"""
-                    SELECT f.* FROM files f
-                    LEFT JOIN projects p ON p.id = f.project_id
-                    WHERE f.ext IN ('.md','.pdf','.docx','.pptx','.py','.ts','.tsx','.xlsx')
-                      AND f.is_excluded = 0 AND f.is_canonical = 1 AND f.is_regenerable = 0
-                      AND (? = 'all' OR COALESCE(p.domain, 'research') = ?)
-                      {file_grp_sql}
-                    ORDER BY f.mtime_ns DESC
+                    SELECT * FROM files INDEXED BY idx_files_ext_mtime
+                    WHERE ext IN ('.md','.pdf','.docx','.pptx','.py','.ts','.tsx','.xlsx','.html','.htm','.png')
+                      AND +is_excluded = 0
+                      AND (
+                          (+is_canonical = 1 AND +is_regenerable = 0)
+                          OR (ext IN ('.html', '.htm') AND COALESCE(origin, '') = 'simulation' AND COALESCE(adoption_state, '') != 'withdrawn' AND COALESCE(review_state, '') != 'rejected')
+                          OR (ext IN ('.png', '.pdf', '.svg') AND COALESCE(origin, '') = 'simulation' AND COALESCE(archetype, '') IN ('plot_figure', 'figure', 'curated_figure') AND mtime_ns >= ? AND COALESCE(adoption_state, '') != 'withdrawn' AND COALESCE(review_state, '') != 'rejected')
+                      )
+                      AND NOT {_SQL_IS_VENDORED}
+                      AND NOT {_SQL_IS_SCRATCH_OR_COPY}
+                      AND (? = 'all' OR project_id IN (SELECT id FROM projects WHERE COALESCE(domain, 'research') = ?))
+                      {file_grp_sql_unq}
+                    ORDER BY mtime_ns DESC
                     LIMIT 12;
                     """,
-                    (eff_domain, eff_domain, *file_grp_params),
+                    (cutoff_14d_ns_ov, eff_domain, eff_domain, *file_grp_params),
                 ).fetchall()
                 if not file_rows:
                     file_rows = conn.execute(
@@ -10328,8 +12383,7 @@ def create_app(
             exists = conn.execute("SELECT 1 FROM projects WHERE id = ?;", (project_id,)).fetchone()
             if exists is None:
                 raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
-            _PROJECT_DETAIL_CACHE.clear()
-            _OVERVIEW_ENRICH_CACHE.clear()
+            invalidate_all_caches()
             return _fallback_apply_project_action(
                 conn,
                 project_id,
@@ -10379,6 +12433,144 @@ def create_app(
             res = query_project_structure(conn, project_id, target_file_id=target_file_id)
             if res is None:
                 raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
+            return res
+        finally:
+            conn.close()
+
+    # 4b-2a. Human-AI Collaborative Project Semantic Entries (`project_entries`)
+    @app.get("/api/projects/{project_id}/entries/agent-prompt")
+    def api_project_entries_agent_prompt(project_id: str) -> dict[str, Any]:
+        conn = _open_conn(read_only=resolved_db.exists())
+        try:
+            res = generate_entries_agent_prompt(conn, project_id)
+            if res is None:
+                raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
+            return res
+        finally:
+            conn.close()
+
+    @app.post("/api/projects/{project_id}/entries/merge")
+    def api_project_entries_merge(
+        project_id: str,
+        req: ProjectEntryMergeRequest,
+    ) -> dict[str, Any]:
+        conn = _open_conn(read_only=False)
+        try:
+            res = merge_project_entries(
+                conn,
+                project_id,
+                source_entry_ids=req.source_entry_ids,
+                target_entry_id=req.target_entry_id,
+                title=req.title,
+                summary=req.summary,
+                origin=req.origin,
+            )
+            invalidate_all_caches()
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        finally:
+            conn.close()
+
+    @app.get("/api/projects/{project_id}/entries")
+    def api_project_entries_list(
+        project_id: str,
+        include_archived: bool = Query(True),
+        include_process: bool = Query(False),
+    ) -> dict[str, Any]:
+        conn = _open_conn(read_only=resolved_db.exists())
+        try:
+            res = query_project_entries(
+                conn,
+                project_id,
+                include_archived=include_archived,
+                include_process=include_process,
+            )
+            if res is None:
+                raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
+            return res
+        finally:
+            conn.close()
+
+    @app.post("/api/projects/{project_id}/entries")
+    def api_project_entries_upsert(
+        project_id: str,
+        req: ProjectEntryUpsertRequest,
+    ) -> dict[str, Any]:
+        conn = _open_conn(read_only=False)
+        try:
+            res = upsert_project_entry(
+                conn,
+                project_id,
+                title=req.title,
+                entry_key=req.entry_key,
+                summary=req.summary,
+                kind=req.kind,
+                file_ids=req.file_ids,
+                session_ids=req.session_ids,
+                excluded_file_ids=req.excluded_file_ids,
+                human_note=req.human_note,
+                is_pinned=req.is_pinned,
+                is_verified=req.is_verified,
+                is_archived=req.is_archived,
+                representative_file_id=req.representative_file_id,
+                sort_order=req.sort_order,
+                origin=req.origin,
+                force=req.force,
+            )
+            invalidate_all_caches()
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            conn.close()
+
+    @app.patch("/api/projects/{project_id}/entries/{entry_id}")
+    def api_project_entries_patch(
+        project_id: str,
+        entry_id: str,
+        req: ProjectEntryPatchRequest,
+    ) -> dict[str, Any]:
+        conn = _open_conn(read_only=False)
+        try:
+            res = patch_project_entry(
+                conn,
+                project_id,
+                entry_id,
+                title=req.title,
+                summary=req.summary,
+                human_note=req.human_note,
+                kind=req.kind,
+                is_pinned=req.is_pinned,
+                is_verified=req.is_verified,
+                is_archived=req.is_archived,
+                representative_file_id=req.representative_file_id,
+                add_file_ids=req.add_file_ids,
+                remove_file_ids=req.remove_file_ids,
+                add_session_ids=req.add_session_ids,
+                remove_session_ids=req.remove_session_ids,
+                sort_order=req.sort_order,
+                origin=req.origin,
+                force=req.force,
+            )
+            invalidate_all_caches()
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        finally:
+            conn.close()
+
+    @app.post("/api/projects/{project_id}/entries/{entry_id}/reset")
+    def api_project_entries_reset(
+        project_id: str,
+        entry_id: str,
+    ) -> dict[str, Any]:
+        conn = _open_conn(read_only=False)
+        try:
+            res = reset_project_entry(conn, project_id, entry_id)
+            invalidate_all_caches()
             return res
         finally:
             conn.close()
@@ -10545,11 +12737,11 @@ def create_app(
                 file_id,
                 review_state=req.review_state,
                 adoption_state=req.adoption_state,
+                decision_scope=req.decision_scope,
                 note=req.note,
                 reset=req.reset,
             )
-            _PROJECT_DETAIL_CACHE.clear()
-            _SERIALIZED_FILE_CACHE.clear()
+            invalidate_all_caches()
             if res is None:
                 raise HTTPException(status_code=404, detail=f"File not found: {file_id}")
             return res

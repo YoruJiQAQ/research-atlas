@@ -41,6 +41,12 @@ import type {
   ProjectActionRequest,
   ProjectActionResponse,
   ProjectDetailResponse,
+  ProjectEntriesResponse,
+  ProjectEntryAgentPromptResponse,
+  ProjectEntryMergeRequest,
+  ProjectEntryPatchRequest,
+  ProjectEntryRecord,
+  ProjectEntryUpsertRequest,
   ProjectFilesResponse,
   ProjectFilesTab,
   ProjectListResponse,
@@ -221,6 +227,62 @@ export const atlasApi = {
         target_file_id: targetFileId ?? undefined,
       })}`,
       { signal }
+    ),
+
+  getProjectEntries: (
+    projectId: string,
+    opts?: { include_archived?: boolean },
+    signal?: AbortSignal
+  ) =>
+    requestJson<ProjectEntriesResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/entries${buildQuery({
+        include_archived: opts?.include_archived ? true : undefined,
+      })}`,
+      { signal }
+    ),
+
+  upsertProjectEntry: (projectId: string, body: ProjectEntryUpsertRequest) =>
+    requestJson<{ ok?: boolean; entry?: ProjectEntryRecord; entries?: ProjectEntryRecord[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/entries`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  patchProjectEntry: (
+    projectId: string,
+    entryId: string,
+    body: ProjectEntryPatchRequest
+  ) =>
+    requestJson<{ ok?: boolean; entry?: ProjectEntryRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/entries/${encodeURIComponent(entryId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  mergeProjectEntries: (projectId: string, body: ProjectEntryMergeRequest) =>
+    requestJson<{ ok?: boolean; entry?: ProjectEntryRecord; entries?: ProjectEntryRecord[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/entries/merge`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  resetProjectEntry: (projectId: string, entryId: string) =>
+    requestJson<{ ok?: boolean; entry?: ProjectEntryRecord }>(
+      `/api/projects/${encodeURIComponent(projectId)}/entries/${encodeURIComponent(entryId)}/reset`,
+      {
+        method: "POST",
+      }
+    ),
+
+  getProjectEntriesAgentPrompt: (projectId: string) =>
+    requestJson<ProjectEntryAgentPromptResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/entries/agent-prompt`
     ),
 
   getFileStructure: (fileId: string, signal?: AbortSignal) =>

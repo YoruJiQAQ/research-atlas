@@ -45,6 +45,14 @@ from .onboarding import (
     generate_agent_init_prompt,
     get_onboarding_status,
 )
+from .project_entries import (
+    generate_entries_agent_prompt,
+    merge_project_entries,
+    patch_project_entry,
+    query_project_entries,
+    reset_project_entry,
+    upsert_project_entry,
+)
 from .extractors import extract_file_content
 from .guides_store import (
     delete_archive_guide,
@@ -1077,6 +1085,127 @@ def _cmd_onboarding(args: argparse.Namespace, db_path: Path) -> int:
     return 1
 
 
+def _parse_csv_arg(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    return parts
+
+
+def _cmd_entries(args: argparse.Namespace, db_path: Path) -> int:
+    act = str(args.action or "list").strip().lower()
+    project_id = str(args.project_id or "").strip()
+    if not project_id:
+        _print_json({"ok": False, "error": "project_id is required"})
+        return 1
+
+    if act == "list":
+        conn = _open_db(db_path, read_only=db_path.exists())
+        try:
+            res = query_project_entries(
+                conn,
+                project_id,
+                include_archived=not bool(args.no_archived),
+                include_process=bool(args.include_process),
+            )
+            if res is None:
+                _print_json({"ok": False, "error": f"Project not found: {project_id}"})
+                return 1
+            _print_json(res)
+            return 0
+        finally:
+            conn.close()
+
+    if act == "prompt":
+        conn = _open_db(db_path, read_only=db_path.exists())
+        try:
+            res = generate_entries_agent_prompt(conn, project_id)
+            if res is None:
+                _print_json({"ok": False, "error": f"Project not found: {project_id}"})
+                return 1
+            _print_json(res)
+            return 0
+        finally:
+            conn.close()
+
+    conn = _open_db(db_path, read_only=False)
+    try:
+        if act == "upsert":
+            if not args.title:
+                _print_json({"ok": False, "error": "--title is required for entries upsert"})
+                return 1
+            res = upsert_project_entry(
+                conn,
+                project_id,
+                title=str(args.title),
+                entry_key=args.entry_key,
+                summary=args.summary,
+                kind=args.kind,
+                file_ids=_parse_csv_arg(args.file_ids),
+                session_ids=_parse_csv_arg(args.session_ids),
+                human_note=args.note,
+                is_pinned=True if args.pin else None,
+                is_verified=True if args.verify else None,
+                is_archived=True if args.archive else None,
+                origin=str(args.origin or "agent"),
+                force=bool(args.force),
+            )
+            _print_json(res)
+            return 0
+        if act == "patch":
+            if not args.entry_id:
+                _print_json({"ok": False, "error": "--entry-id is required for entries patch"})
+                return 1
+            res = patch_project_entry(
+                conn,
+                project_id,
+                str(args.entry_id),
+                title=args.title,
+                summary=args.summary,
+                human_note=args.note,
+                kind=args.kind,
+                is_pinned=True if args.pin else None,
+                is_verified=True if args.verify else None,
+                is_archived=True if args.archive else None,
+                add_file_ids=_parse_csv_arg(args.file_ids),
+                add_session_ids=_parse_csv_arg(args.session_ids),
+                origin=str(args.origin or "agent"),
+                force=bool(args.force),
+            )
+            _print_json(res)
+            return 0
+        if act == "merge":
+            src_ids = _parse_csv_arg(args.sources) or []
+            if not args.target or not src_ids:
+                _print_json({"ok": False, "error": "--target and --sources are required for entries merge"})
+                return 1
+            res = merge_project_entries(
+                conn,
+                project_id,
+                source_entry_ids=src_ids,
+                target_entry_id=str(args.target),
+                title=args.title,
+                summary=args.summary,
+                origin=str(args.origin or "agent"),
+            )
+            _print_json(res)
+            return 0
+        if act == "reset":
+            if not args.entry_id:
+                _print_json({"ok": False, "error": "--entry-id is required for entries reset"})
+                return 1
+            res = reset_project_entry(conn, project_id, str(args.entry_id))
+            _print_json(res)
+            return 0
+        _print_json({"ok": False, "error": f"Unknown entries action: {act}"})
+        return 1
+    except (KeyError, ValueError) as exc:
+        _print_json({"ok": False, "error": str(exc)})
+        return 1
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Argument Parser
 # ---------------------------------------------------------------------------
@@ -1264,6 +1393,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_onb.add_argument("--skills-json", dest="skills_json", default=None, help="JSON object of optional companion skill toggles")
     p_onb.add_argument("--lang", choices=("zh", "en"), default=None)
 
+    # 15. entries (Human-AI collaborative semantic project entries & timeline)
+    p_ent = sub.add_parser(
+        "entries",
+        parents=[common],
+        help="Manage Human-AI collaborative project entries: list | upsert | patch | merge | reset | prompt",
+    )
+    p_ent.add_argument("action", choices=("list", "upsert", "patch", "merge", "reset", "prompt"))
+    p_ent.add_argument("project_id")
+    p_ent.add_argument("--entry-id", dest="entry_id", default=None)
+    p_ent.add_argument("--entry-key", dest="entry_key", default=None)
+    p_ent.add_argument("--title", default=None)
+    p_ent.add_argument("--summary", default=None)
+    p_ent.add_argument("--kind", choices=("workstream", "deliverable", "manual", "dataset", "session_group"), default=None)
+    p_ent.add_argument("--file-ids", dest="file_ids", default=None, help="Comma-separated file IDs")
+    p_ent.add_argument("--session-ids", dest="session_ids", default=None, help="Comma-separated session IDs")
+    p_ent.add_argument("--note", default=None)
+    p_ent.add_argument("--pin", action="store_true", default=False)
+    p_ent.add_argument("--verify", action="store_true", default=False)
+    p_ent.add_argument("--archive", action="store_true", default=False)
+    p_ent.add_argument("--target", default=None, help="Target entry ID for merge")
+    p_ent.add_argument("--sources", default=None, help="Comma-separated source entry IDs for merge")
+    p_ent.add_argument("--origin", choices=("auto", "agent", "human"), default="agent")
+    p_ent.add_argument("--force", action="store_true", default=False)
+    p_ent.add_argument("--no-archived", dest="no_archived", action="store_true", default=False)
+    p_ent.add_argument("--include-process", dest="include_process", action="store_true", default=False)
+
     return parser
 
 
@@ -1288,6 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
         "guides": _cmd_guides,
         "compute": _cmd_compute,
         "onboarding": _cmd_onboarding,
+        "entries": _cmd_entries,
     }
     handler = dispatch[args.command]
     return int(handler(args, db_path))

@@ -217,32 +217,33 @@ def recompute_ranking(conn: sqlite3.Connection, active_context: str = "") -> dic
     except sqlite3.Error:
         pass
 
-    # Preload autonomous cross-project edge evidence highlights for concrete resurf_reason_detail
+    # Preload curated & autonomous cross-project edge evidence highlights for concrete resurf_reason_detail
     proj_short_labels = {str(p["id"]): str(p["short_label"]) for p in projects}
     inferred_link_notes: dict[str, list[str]] = defaultdict(list)
     try:
         for er in conn.execute(
             """
-            SELECT ke.source_id, ke.target_id, ke.label, ke.evidence_count,
+            SELECT ke.source_id, ke.target_id, ke.label, ke.evidence_count, ke.origin,
                    COUNT(ee.id) AS ev_cnt,
                    MAX(ee.title) AS sample_title
             FROM knowledge_edges ke
             LEFT JOIN edge_evidence ee ON ee.edge_id = ke.id
             WHERE ke.source_kind = 'project'
               AND ke.target_kind = 'project'
-              AND ke.origin = 'inferred_evidence'
+              AND ke.origin IN ('human', 'agent', 'inferred_evidence')
               AND ke.invalid_at IS NULL
             GROUP BY ke.id
-            ORDER BY ke.weight DESC, ke.evidence_count DESC;
+            ORDER BY CASE ke.origin WHEN 'human' THEN 0 WHEN 'agent' THEN 1 ELSE 2 END ASC,
+                     ke.weight DESC, ke.evidence_count DESC;
             """
         ).fetchall():
             s_id, t_id = str(er["source_id"]), str(er["target_id"])
             ev_n = max(int(er["evidence_count"] or 0), int(er["ev_cnt"] or 0))
-            sample_t = str(er["sample_title"] or "").strip()
+            sample_t = str(er["sample_title"] or er["label"] or "").strip()
             s_lbl = proj_short_labels.get(s_id, s_id)
             t_lbl = proj_short_labels.get(t_id, t_id)
-            note_s = f"跨课题实证引用「{t_lbl}」({ev_n} 条依据" + (f"：{sample_t[:72]}" if sample_t else "") + ")"
-            note_t = f"被活跃课题「{s_lbl}」实证引用({ev_n} 条依据" + (f"：{sample_t[:72]}" if sample_t else "") + ")"
+            note_s = f"跨项目关联「{t_lbl}」({ev_n} 条依据" + (f"：{sample_t[:72]}" if sample_t else "") + ")"
+            note_t = f"被活跃项目「{s_lbl}」关联({ev_n} 条依据" + (f"：{sample_t[:72]}" if sample_t else "") + ")"
             inferred_link_notes[s_id].append(note_s)
             inferred_link_notes[t_id].append(note_t)
     except sqlite3.Error:
@@ -331,8 +332,8 @@ def recompute_ranking(conn: sqlite3.Connection, active_context: str = "") -> dic
             s_main = 0.01 * importance_prior
         else:
             pin_mult = 1.25 if is_pinned else 1.0
-            # Light domain damping for non-research reference/personal buckets in primary radar
-            dom_mult = 1.0 if domain == "research" else (0.65 if domain == "coursework" else 0.45)
+            # Equal 1.0 primary weight for both research & general engineering projects; light damping for reference/personal buckets
+            dom_mult = 1.0 if domain in ("research", "general") else (0.65 if domain == "coursework" else 0.45)
             s_main = (activity_score + 0.05) * importance_prior * pin_mult * dom_mult
 
         tags = json.loads(p["tags_json"] or "[]")
@@ -356,12 +357,12 @@ def recompute_ranking(conn: sqlite3.Connection, active_context: str = "") -> dic
             "s_main": s_main,
         }
 
-    # Build active context set from explicit active_context string + top-3 active research projects
+    # Build active context set from explicit active_context string + top-3 active primary (`research`/`general`) projects
     top_active_research = sorted(
         (
             pid
             for pid, info in prelim.items()
-            if info["row"]["domain"] == "research" and info["is_archived"] == 0
+            if info["row"]["domain"] in ("research", "general") and info["is_archived"] == 0
         ),
         key=lambda pid: prelim[pid]["s_main"],
         reverse=True,
@@ -582,10 +583,10 @@ def recompute_ranking(conn: sqlite3.Connection, active_context: str = "") -> dic
             ),
         )
 
-        if domain == "research" and info["s_main"] > best_main_score:
+        if domain in ("research", "general") and info["s_main"] > best_main_score:
             best_main_score = info["s_main"]
             best_main_id = pid
-        if domain == "research" and s_resurf > best_resurf_score:
+        if domain in ("research", "general") and s_resurf > best_resurf_score:
             best_resurf_score = s_resurf
             best_resurf_id = pid
 

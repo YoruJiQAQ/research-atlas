@@ -8,8 +8,9 @@
  * - Direct read-only queries (`search`, `locate`, `projects`, `media`, `timeline`,
  *   `detail`, `status`) use Node v22 built-in `node:sqlite` ({ readOnly: true }):
  *   typical local Dual-FTS5 ~15–50 ms in-process; CLI cold start ~70–105 ms.
- * - Maintenance / Stage-2 LLM calls (`reconcile`, `deepseek`) delegate to the local API
- *   (`http://127.0.0.1:8765`) or isolated Python CLI (`backend\.venv\Scripts\python.exe`).
+ * - Maintenance / Stage-2 LLM / Entry curation calls (`reconcile`, `deepseek`, `entries-*`,
+ *   `compute-*`, `save-guide`) delegate to the local API (`http://127.0.0.1:8765`) with
+ *   clean fallback to the isolated Python CLI (`backend/.venv/...`).
  */
 
 import fs from "node:fs";
@@ -1472,7 +1473,10 @@ function httpRequestJsonDetailed(method, urlStr, bodyObj = null, extraHeaders = 
 }
 
 function delegatePythonCliDetailed(pyArgs, { timeoutMs = 180_000, dbPath = null } = {}) {
-  const pyExe = path.join(DEFAULT_REPO_ROOT, "backend", ".venv", "Scripts", "python.exe");
+  const pyExe =
+    process.platform === "win32"
+      ? path.join(DEFAULT_REPO_ROOT, "backend", ".venv", "Scripts", "python.exe")
+      : path.join(DEFAULT_REPO_ROOT, "backend", ".venv", "bin", "python");
   if (!fs.existsSync(pyExe)) {
     return { status: 1, data: { ok: false, error: `Isolated Python runtime not found at ${pyExe}` } };
   }
@@ -1530,6 +1534,21 @@ const BOOLEAN_FLAGS = new Set([
   "gpu",
   "needs-gpu",
   "heartbeat",
+  "pin",
+  "unpin",
+  "verify",
+  "verified",
+  "unverify",
+  "archive",
+  "archived",
+  "unarchive",
+  "is-pinned",
+  "is-verified",
+  "is-archived",
+  "include-archived",
+  "no-archived",
+  "include-process",
+  "force",
 ]);
 
 function parseArgs(argv) {
@@ -1585,6 +1604,48 @@ function boolFlag(val) {
   return false;
 }
 
+function optBoolFlag(val) {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val === "boolean") return val;
+  const s = String(val).trim().toLowerCase();
+  if (s === "true" || s === "1" || s === "yes") return true;
+  if (s === "false" || s === "0" || s === "no") return false;
+  return undefined;
+}
+
+function resolveToggleFlag(flags, posNames, negName) {
+  for (const name of posNames) {
+    if (name in flags) {
+      const v = optBoolFlag(flags[name]);
+      if (v !== undefined) return v;
+    }
+  }
+  if (negName && negName in flags) {
+    const v = optBoolFlag(flags[negName]);
+    if (v === true) return false;
+    if (v === false) return true;
+  }
+  return undefined;
+}
+
+function csvListFlag(val) {
+  if (typeof val !== "string") return null;
+  return val
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function isApiClientError(resp) {
+  if (!resp || resp.ok) return false;
+  if (![400, 404, 409, 422].includes(resp.status)) return false;
+  if (!resp.data || typeof resp.data !== "object") return false;
+  if (resp.status === 404 && resp.data.detail === "Not Found" && !("ok" in resp.data)) {
+    return false;
+  }
+  return true;
+}
+
 function printJson(obj, pretty) {
   process.stdout.write(JSON.stringify(obj, null, pretty ? 2 : 0) + "\n");
 }
@@ -1604,6 +1665,12 @@ async function main() {
           "search <query> [--mode local|deepseek] [--modality all|doc|code|slide|media|session|data|project] [--project <id>] [--domain all|research|general] [--limit 15]",
           "locate <query> [--agent all|antigravity|codex] [--project <id>] [--domain all|research|general] [--limit 10]",
           "projects [project_id] [--domain all|research|general] [--status <status>] [--include-resurface]",
+          "entries-list <project_id> (alias: entries list) [--no-archived] [--include-process]",
+          "entries-upsert <project_id> --title \"...\" (alias: entries upsert) [--entry-key <key>] [--summary \"...\"] [--kind workstream|deliverable|manual|dataset|session_group] [--file-ids id1,id2] [--session-ids s1,s2] [--human-note \"...\"] [--pin|--unpin] [--verify|--unverify] [--archive] [--origin agent|human] [--force]",
+          "entries-update <project_id> <entry_id> (alias: entries update|patch) [--title \"...\"] [--summary \"...\"] [--human-note \"...\"] [--pin|--unpin] [--verify|--unverify] [--archive|--unarchive] [--add-file-ids id1,id2] [--remove-file-ids id1,id2] [--origin agent|human] [--force]",
+          "entries-merge <project_id> --target <entry_id> --sources <id1,id2> (alias: entries merge) [--title \"...\"] [--summary \"...\"] [--origin agent|human]",
+          "entries-reset <project_id> <entry_id> (alias: entries reset)",
+          "entries-prompt <project_id> (alias: entries prompt)",
           "media [query] [--modality all|sem|tem|fib|om|ebsd|plot|figure|cad] [--project <id>] [--limit 20]",
           "timeline <session_id> [--around <int>] [--window 5]",
           "detail <ref...>   (file:<id>, slide:<id>, media:<id>, anchor:<id>, conversation:<id>, project:<id>, guide:<id>)",
@@ -1679,6 +1746,418 @@ async function main() {
     if (payload.pinned) pyArgs.push("--pinned");
     if (typeof flags.db === "string") pyArgs.push("--db", dbPath);
     printJson(delegatePythonCli(pyArgs), pretty);
+    return;
+  }
+
+  if (
+    cmd === "entries" ||
+    cmd === "entries-list" ||
+    cmd === "entries-upsert" ||
+    cmd === "entries-update" ||
+    cmd === "entries-patch" ||
+    cmd === "entries-merge" ||
+    cmd === "entries-reset" ||
+    cmd === "entries-prompt"
+  ) {
+    let entriesAction = cmd === "entries" ? String(positional[1] || "").trim().toLowerCase() : cmd.slice("entries-".length);
+    const entriesPos = cmd === "entries" ? positional.slice(2) : positional.slice(1);
+    if (entriesAction === "patch") entriesAction = "update";
+
+    if (!entriesAction || entriesAction === "help" || entriesAction === "--help" || entriesAction === "-h") {
+      printJson(
+        {
+          ok: Boolean(entriesAction),
+          usage: "node --no-warnings atlas-ctl.mjs entries <list|upsert|update|merge|reset|prompt> ...",
+          aliases: ["entries-list", "entries-upsert", "entries-update", "entries-merge", "entries-reset", "entries-prompt"],
+        },
+        pretty
+      );
+      if (!entriesAction) process.exitCode = 1;
+      return;
+    }
+
+    const hasExplicitDb = typeof flags.db === "string";
+    const hasDbOverride = Boolean(
+      hasExplicitDb || process.env.RESEARCH_ATLAS_DB || process.env.RESEARCH_ATLAS_HOME
+    );
+    const dbArg = hasExplicitDb ? dbPath : process.env.RESEARCH_ATLAS_DB ? dbPath : null;
+
+    const rawOrigin = typeof flags.origin === "string" ? flags.origin.trim().toLowerCase() : "agent";
+    if (!["agent", "human", "auto"].includes(rawOrigin)) {
+      printJson({ ok: false, error: `Invalid --origin '${rawOrigin}'; expected agent, human, or auto.` }, pretty);
+      process.exitCode = 1;
+      return;
+    }
+
+    const emitApiError = (resp) => {
+      const out = "ok" in resp.data ? resp.data : { ok: false, status: resp.status, ...resp.data };
+      printJson(out, pretty);
+      process.exitCode = 1;
+    };
+
+    if (entriesAction === "list") {
+      const projectId = String(entriesPos[0] || (typeof flags.project === "string" ? flags.project : "")).trim();
+      if (!projectId) {
+        printJson({ ok: false, error: "entries-list requires <project_id>." }, pretty);
+        process.exitCode = 1;
+        return;
+      }
+      const includeArchived = resolveToggleFlag(flags, ["include-archived"], "no-archived");
+      const includeProcess = boolFlag(flags["include-process"]);
+      if (!hasDbOverride) {
+        const qs = new URLSearchParams();
+        if (includeArchived !== undefined) qs.set("include_archived", String(includeArchived));
+        if (includeProcess) qs.set("include_process", "true");
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        const resp = await httpRequestJsonDetailed(
+          "GET",
+          `${API_URL}/api/projects/${encodeURIComponent(projectId)}/entries${suffix}`,
+          null,
+          {},
+          10000
+        );
+        if (resp.ok && resp.data && typeof resp.data === "object") {
+          printJson(resp.data, pretty);
+          return;
+        }
+        if (isApiClientError(resp)) {
+          emitApiError(resp);
+          return;
+        }
+      }
+      const pyArgs = ["entries", "list", projectId];
+      if (includeArchived === false) pyArgs.push("--no-archived");
+      if (includeProcess) pyArgs.push("--include-process");
+      if (hasExplicitDb) pyArgs.push("--db", dbPath);
+      const res = delegatePythonCliDetailed(pyArgs, { dbPath: dbArg });
+      printJson(res.data, pretty);
+      if (res.status !== 0) process.exitCode = res.status;
+      return;
+    }
+
+    if (entriesAction === "upsert") {
+      const projectId = String(entriesPos[0] || (typeof flags.project === "string" ? flags.project : "")).trim();
+      const title = typeof flags.title === "string" ? flags.title.trim() : "";
+      if (!projectId || !title) {
+        printJson({ ok: false, error: "entries-upsert requires <project_id> and --title." }, pretty);
+        process.exitCode = 1;
+        return;
+      }
+      const entryKey = String(
+        typeof flags["entry-key"] === "string"
+          ? flags["entry-key"]
+          : typeof flags.key === "string"
+            ? flags.key
+            : ""
+      ).trim();
+      const summary = typeof flags.summary === "string" ? flags.summary : null;
+      const kind = typeof flags.kind === "string" ? flags.kind.trim() : "";
+      const fileIds = csvListFlag(flags["file-ids"]);
+      const sessionIds = csvListFlag(flags["session-ids"]);
+      const humanNote =
+        typeof flags["human-note"] === "string"
+          ? flags["human-note"]
+          : typeof flags.note === "string"
+            ? flags.note
+            : null;
+      const isPinned = resolveToggleFlag(flags, ["pin", "pinned", "is-pinned"], "unpin");
+      const isVerified = resolveToggleFlag(flags, ["verify", "verified", "is-verified"], "unverify");
+      const isArchived = resolveToggleFlag(flags, ["archive", "archived", "is-archived"], "unarchive");
+      const force = boolFlag(flags.force);
+
+      const payload = { title, origin: rawOrigin };
+      if (entryKey) payload.entry_key = entryKey;
+      if (summary !== null) payload.summary = summary;
+      if (kind) payload.kind = kind;
+      if (fileIds !== null) payload.file_ids = fileIds;
+      if (sessionIds !== null) payload.session_ids = sessionIds;
+      if (humanNote !== null) payload.human_note = humanNote;
+      if (isPinned !== undefined) payload.is_pinned = isPinned;
+      if (isVerified !== undefined) payload.is_verified = isVerified;
+      if (isArchived !== undefined) payload.is_archived = isArchived;
+      if (force) payload.force = true;
+
+      if (!hasDbOverride) {
+        const resp = await httpRequestJsonDetailed(
+          "POST",
+          `${API_URL}/api/projects/${encodeURIComponent(projectId)}/entries`,
+          payload,
+          {},
+          10000
+        );
+        if (resp.ok && resp.data && typeof resp.data === "object") {
+          printJson(resp.data, pretty);
+          return;
+        }
+        if (isApiClientError(resp)) {
+          emitApiError(resp);
+          return;
+        }
+      }
+
+      const pyArgs = ["entries", "upsert", projectId, "--title", title, "--origin", rawOrigin];
+      if (entryKey) pyArgs.push("--entry-key", entryKey);
+      if (summary !== null) pyArgs.push("--summary", summary);
+      if (kind) pyArgs.push("--kind", kind);
+      if (fileIds !== null && fileIds.length) pyArgs.push("--file-ids", fileIds.join(","));
+      if (sessionIds !== null && sessionIds.length) pyArgs.push("--session-ids", sessionIds.join(","));
+      if (humanNote !== null) pyArgs.push("--note", humanNote);
+      if (isPinned === true) pyArgs.push("--pin");
+      if (isVerified === true) pyArgs.push("--verify");
+      if (isArchived === true) pyArgs.push("--archive");
+      if (force) pyArgs.push("--force");
+      if (hasExplicitDb) pyArgs.push("--db", dbPath);
+      const res = delegatePythonCliDetailed(pyArgs, { dbPath: dbArg });
+      printJson(res.data, pretty);
+      if (res.status !== 0) process.exitCode = res.status;
+      return;
+    }
+
+    if (entriesAction === "update") {
+      const explicitProj = typeof flags.project === "string" ? flags.project.trim() : "";
+      const explicitEntry =
+        typeof flags["entry-id"] === "string"
+          ? flags["entry-id"].trim()
+          : typeof flags.entry === "string"
+            ? flags.entry.trim()
+            : "";
+      let projectId = "";
+      let entryId = "";
+      if (explicitProj && !explicitEntry && entriesPos.length === 1) {
+        projectId = explicitProj;
+        entryId = String(entriesPos[0] || "").trim();
+      } else {
+        projectId = String(entriesPos[0] || explicitProj).trim();
+        entryId = String(entriesPos[1] || explicitEntry).trim();
+      }
+      if (!projectId || !entryId) {
+        printJson({ ok: false, error: "entries-update requires <project_id> and <entry_id>." }, pretty);
+        process.exitCode = 1;
+        return;
+      }
+
+      const title = typeof flags.title === "string" ? flags.title.trim() : "";
+      const summary = typeof flags.summary === "string" ? flags.summary : null;
+      const kind = typeof flags.kind === "string" ? flags.kind.trim() : "";
+      const humanNote =
+        typeof flags["human-note"] === "string"
+          ? flags["human-note"]
+          : typeof flags.note === "string"
+            ? flags.note
+            : null;
+      const isPinned = resolveToggleFlag(flags, ["pin", "pinned", "is-pinned"], "unpin");
+      const isVerified = resolveToggleFlag(flags, ["verify", "verified", "is-verified"], "unverify");
+      const isArchived = resolveToggleFlag(flags, ["archive", "archived", "is-archived"], "unarchive");
+      const addFileIds = csvListFlag(flags["add-file-ids"] ?? flags["file-ids"]);
+      const removeFileIds = csvListFlag(flags["remove-file-ids"]);
+      const addSessionIds = csvListFlag(flags["add-session-ids"] ?? flags["session-ids"]);
+      const removeSessionIds = csvListFlag(flags["remove-session-ids"]);
+      const force = boolFlag(flags.force);
+
+      const payload = { origin: rawOrigin };
+      if (title) payload.title = title;
+      if (summary !== null) payload.summary = summary;
+      if (kind) payload.kind = kind;
+      if (humanNote !== null) payload.human_note = humanNote;
+      if (isPinned !== undefined) payload.is_pinned = isPinned;
+      if (isVerified !== undefined) payload.is_verified = isVerified;
+      if (isArchived !== undefined) payload.is_archived = isArchived;
+      if (addFileIds !== null && addFileIds.length) payload.add_file_ids = addFileIds;
+      if (removeFileIds !== null && removeFileIds.length) payload.remove_file_ids = removeFileIds;
+      if (addSessionIds !== null && addSessionIds.length) payload.add_session_ids = addSessionIds;
+      if (removeSessionIds !== null && removeSessionIds.length) payload.remove_session_ids = removeSessionIds;
+      if (force) payload.force = true;
+
+      if (!hasDbOverride) {
+        const resp = await httpRequestJsonDetailed(
+          "PATCH",
+          `${API_URL}/api/projects/${encodeURIComponent(projectId)}/entries/${encodeURIComponent(entryId)}`,
+          payload,
+          {},
+          10000
+        );
+        if (resp.ok && resp.data && typeof resp.data === "object") {
+          printJson(resp.data, pretty);
+          return;
+        }
+        if (isApiClientError(resp)) {
+          emitApiError(resp);
+          return;
+        }
+      }
+
+      const pyArgs = ["entries", "patch", projectId, "--entry-id", entryId, "--origin", rawOrigin];
+      if (title) pyArgs.push("--title", title);
+      if (summary !== null) pyArgs.push("--summary", summary);
+      if (kind) pyArgs.push("--kind", kind);
+      if (humanNote !== null) pyArgs.push("--note", humanNote);
+      if (isPinned === true) pyArgs.push("--pin");
+      if (isVerified === true) pyArgs.push("--verify");
+      if (isArchived === true) pyArgs.push("--archive");
+      if (addFileIds !== null && addFileIds.length) pyArgs.push("--file-ids", addFileIds.join(","));
+      if (addSessionIds !== null && addSessionIds.length) pyArgs.push("--session-ids", addSessionIds.join(","));
+      if (force) pyArgs.push("--force");
+      if (hasExplicitDb) pyArgs.push("--db", dbPath);
+      const res = delegatePythonCliDetailed(pyArgs, { dbPath: dbArg });
+      printJson(res.data, pretty);
+      if (res.status !== 0) process.exitCode = res.status;
+      return;
+    }
+
+    if (entriesAction === "merge") {
+      const projectId = String(entriesPos[0] || (typeof flags.project === "string" ? flags.project : "")).trim();
+      const targetId = String(
+        typeof flags.target === "string"
+          ? flags.target
+          : typeof flags["target-entry-id"] === "string"
+            ? flags["target-entry-id"]
+            : ""
+      ).trim();
+      const sourceIds = csvListFlag(flags.sources ?? flags["source-ids"] ?? flags["source-entry-ids"]);
+      if (!projectId || !targetId || !sourceIds || !sourceIds.length) {
+        printJson(
+          { ok: false, error: "entries-merge requires <project_id>, --target <entry_id>, and --sources <id1,id2>." },
+          pretty
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const title = typeof flags.title === "string" ? flags.title.trim() : "";
+      const summary = typeof flags.summary === "string" ? flags.summary : null;
+
+      const payload = {
+        source_entry_ids: sourceIds,
+        target_entry_id: targetId,
+        origin: rawOrigin,
+      };
+      if (title) payload.title = title;
+      if (summary !== null) payload.summary = summary;
+
+      if (!hasDbOverride) {
+        const resp = await httpRequestJsonDetailed(
+          "POST",
+          `${API_URL}/api/projects/${encodeURIComponent(projectId)}/entries/merge`,
+          payload,
+          {},
+          10000
+        );
+        if (resp.ok && resp.data && typeof resp.data === "object") {
+          printJson(resp.data, pretty);
+          return;
+        }
+        if (isApiClientError(resp)) {
+          emitApiError(resp);
+          return;
+        }
+      }
+
+      const pyArgs = [
+        "entries",
+        "merge",
+        projectId,
+        "--target",
+        targetId,
+        "--sources",
+        sourceIds.join(","),
+        "--origin",
+        rawOrigin,
+      ];
+      if (title) pyArgs.push("--title", title);
+      if (summary !== null) pyArgs.push("--summary", summary);
+      if (hasExplicitDb) pyArgs.push("--db", dbPath);
+      const res = delegatePythonCliDetailed(pyArgs, { dbPath: dbArg });
+      printJson(res.data, pretty);
+      if (res.status !== 0) process.exitCode = res.status;
+      return;
+    }
+
+    if (entriesAction === "reset") {
+      const explicitProj = typeof flags.project === "string" ? flags.project.trim() : "";
+      const explicitEntry =
+        typeof flags["entry-id"] === "string"
+          ? flags["entry-id"].trim()
+          : typeof flags.entry === "string"
+            ? flags.entry.trim()
+            : "";
+      let projectId = "";
+      let entryId = "";
+      if (explicitProj && !explicitEntry && entriesPos.length === 1) {
+        projectId = explicitProj;
+        entryId = String(entriesPos[0] || "").trim();
+      } else {
+        projectId = String(entriesPos[0] || explicitProj).trim();
+        entryId = String(entriesPos[1] || explicitEntry).trim();
+      }
+      if (!projectId || !entryId) {
+        printJson({ ok: false, error: "entries-reset requires <project_id> and <entry_id>." }, pretty);
+        process.exitCode = 1;
+        return;
+      }
+      if (!hasDbOverride) {
+        const resp = await httpRequestJsonDetailed(
+          "POST",
+          `${API_URL}/api/projects/${encodeURIComponent(projectId)}/entries/${encodeURIComponent(entryId)}/reset`,
+          {},
+          {},
+          10000
+        );
+        if (resp.ok && resp.data && typeof resp.data === "object") {
+          printJson(resp.data, pretty);
+          return;
+        }
+        if (isApiClientError(resp)) {
+          emitApiError(resp);
+          return;
+        }
+      }
+      const pyArgs = ["entries", "reset", projectId, "--entry-id", entryId];
+      if (hasExplicitDb) pyArgs.push("--db", dbPath);
+      const res = delegatePythonCliDetailed(pyArgs, { dbPath: dbArg });
+      printJson(res.data, pretty);
+      if (res.status !== 0) process.exitCode = res.status;
+      return;
+    }
+
+    if (entriesAction === "prompt") {
+      const projectId = String(entriesPos[0] || (typeof flags.project === "string" ? flags.project : "")).trim();
+      if (!projectId) {
+        printJson({ ok: false, error: "entries-prompt requires <project_id>." }, pretty);
+        process.exitCode = 1;
+        return;
+      }
+      if (!hasDbOverride) {
+        const resp = await httpRequestJsonDetailed(
+          "GET",
+          `${API_URL}/api/projects/${encodeURIComponent(projectId)}/entries/agent-prompt`,
+          null,
+          {},
+          10000
+        );
+        if (resp.ok && resp.data && typeof resp.data === "object") {
+          printJson(resp.data, pretty);
+          return;
+        }
+        if (isApiClientError(resp)) {
+          emitApiError(resp);
+          return;
+        }
+      }
+      const pyArgs = ["entries", "prompt", projectId];
+      if (hasExplicitDb) pyArgs.push("--db", dbPath);
+      const res = delegatePythonCliDetailed(pyArgs, { dbPath: dbArg });
+      printJson(res.data, pretty);
+      if (res.status !== 0) process.exitCode = res.status;
+      return;
+    }
+
+    printJson(
+      {
+        ok: false,
+        error: `Unknown entries action: ${entriesAction}. Expected list, upsert, update, merge, reset, or prompt.`,
+      },
+      pretty
+    );
+    process.exitCode = 1;
     return;
   }
 

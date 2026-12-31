@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_right
+from collections import Counter
+from datetime import datetime, timezone
+from functools import lru_cache
 import json
+import math
 import os
 import re
 import sqlite3
 import struct
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,7 +28,7 @@ from .config import (
     load_settings,
 )
 from .extractors import clean_anchor_text, tokenize_bilingual
-from .schema import try_load_sqlite_vec
+from .schema import make_stable_id, try_load_sqlite_vec
 from .thumb_engine import (
     ROLE_BADGE_MAP,
     infer_file_role_and_summary,
@@ -50,6 +55,10 @@ _MATERIAL_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("haadf", "stem", "HAADF"),
     ("ebsd", "ipf", "EBSD"),
     ("测温", "红外测温", "thermography", "thermal"),
+    ("涂层", "镀层", "coating", "film"),
+    ("厚度", "thickness"),
+    ("氧化层", "氧化物", "oxide"),
+    ("晶粒", "grain"),
     ("architecture", "架构", "设计文档", "system design"),
     ("unittest", "pytest", "vitest", "单元测试", "测试"),
     # Workspace-wide bilingual academic, calendar & documentation concept groups
@@ -164,6 +173,8 @@ _EN_STOPWORDS: frozenset[str] = frozenset(
 
 _RE_CJK_RUN = re.compile(r"[\u4e00-\u9fff]{2,}")
 _RE_ALNUM_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-\.]{1,32}")
+_RE_COMPACT_SCI_CODE = re.compile(r"^([A-Za-z]{2,8})(\d{2,6}[A-Za-z]?)$")
+_RE_HYPHEN_SCI_CODE = re.compile(r"^([A-Za-z]{2,8})[-_](\d{2,6}[A-Za-z]?)$")
 _RE_SPECIAL_FTS = re.compile(r'["\'*^{}()\[\]:;!?~<>|\\]+')
 
 
@@ -172,6 +183,39 @@ def _quote_fts_term(term: str) -> str:
     if not cleaned:
         return ""
     return f'"{cleaned}"'
+
+
+def _expand_alnum_code_variants(raw_query: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """Generic hyphen-agnostic scientific/engineering code expansion (`al6061` <-> `al-6061` / `al 6061`, `ep450` <-> `ep-450`)."""
+    variants: list[str] = []
+    split_pairs: list[tuple[str, str]] = []
+    seen_v: set[str] = set()
+    for tok in re.findall(r"[A-Za-z0-9_-]{4,24}", raw_query or ""):
+        m_c = _RE_COMPACT_SCI_CODE.match(tok)
+        if m_c:
+            pfx, num = m_c.group(1), m_c.group(2)
+            for cand in (f"{pfx}-{num}", f"{pfx} {num}"):
+                cl = cand.lower()
+                if cl not in seen_v:
+                    seen_v.add(cl)
+                    variants.append(cand)
+            if len(num) >= 3:
+                split_pairs.append((pfx, num))
+                if num.lower() not in seen_v:
+                    seen_v.add(num.lower())
+                    variants.append(num)
+            continue
+        m_h = _RE_HYPHEN_SCI_CODE.match(tok)
+        if m_h:
+            pfx, num = m_h.group(1), m_h.group(2)
+            for cand in (f"{pfx}{num}", f"{pfx} {num}"):
+                cl = cand.lower()
+                if cl not in seen_v:
+                    seen_v.add(cl)
+                    variants.append(cand)
+            if len(num) >= 3:
+                split_pairs.append((pfx, num))
+    return variants[:8], split_pairs[:4]
 
 
 def extract_query_signals(query: str, *, strip_conversational: bool = False) -> dict[str, Any]:
@@ -228,6 +272,17 @@ def extract_query_signals(query: str, *, strip_conversational: bool = False) -> 
 
     orig_uni_tokens = list(uni_tokens)
 
+    # Generic hyphen-agnostic alphanumeric code expansion (`al6061` <-> `Al-6061`, `ep450` <-> `EP-450`)
+    alnum_variants, split_and_pairs = _expand_alnum_code_variants(work)
+    for av in alnum_variants:
+        avl = av.lower()
+        if avl not in seen_uni:
+            seen_uni.add(avl)
+            uni_tokens.append(av)
+        if len(av) >= 3 and avl not in seen_tri:
+            seen_tri.add(avl)
+            tri_terms.append(av)
+
     # Expand bilingual workspace & materials-science synonyms cleanly (`R33`)
     syn_added = expand_material_synonyms(work, uni_tokens + alloy_hits, max_added=10)
     for st in syn_added:
@@ -247,6 +302,8 @@ def extract_query_signals(query: str, *, strip_conversational: bool = False) -> 
         "tri_terms": tri_terms[:16],
         "alloy_tokens": alloy_hits[:10],
         "synonym_tokens": syn_added,
+        "alnum_variants": alnum_variants,
+        "split_and_pairs": split_and_pairs,
     }
 
 
@@ -277,13 +334,13 @@ def _build_scope_where(
     clauses: list[str] = [f"{alias}.is_excluded = 0"]
     params: list[Any] = []
 
-    dom_l = (domain or "research").lower().strip()
+    dom_l = (domain or "all").lower().strip()
     if dom_l != "all":
         if dom_l == "research":
-            # Keep external hobby/infra AI chat sessions isolated while keeping indexed workspace files searchable
+            # Keep external hobby/infra AI chat sessions isolated while keeping indexed research & general workspace files searchable
             clauses.append(
-                f"(({alias}.entity_kind IN ('file', 'slide', 'media', 'project') AND {alias}.domain IN ('research', 'coursework', 'personal')) "
-                f"OR ({alias}.entity_kind NOT IN ('file', 'slide', 'media', 'project') AND {alias}.domain = 'research'))"
+                f"(({alias}.entity_kind IN ('file', 'slide', 'media', 'project') AND {alias}.domain IN ('research', 'general', 'coursework', 'personal')) "
+                f"OR ({alias}.entity_kind NOT IN ('file', 'slide', 'media', 'project') AND {alias}.domain IN ('research', 'general')))"
             )
         else:
             clauses.append(f"{alias}.domain = ?")
@@ -306,10 +363,521 @@ def _build_scope_where(
 
 
 SYNTH_DOC_ID_BASE = 10_000_000
-_SEARCH_ACCEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+SYNTH_ENTRY_DOC_ID_BASE = 20_000_000
+_SEARCH_ACCEL_CACHE: dict[str, tuple[float, int, int, dict[str, Any]]] = {}
 _SEARCH_ACCEL_LOCK = threading.Lock()
 _VECTOR_STATUS_CACHE: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
+_SETTINGS_CACHE: tuple[float, dict[str, Any]] = (-1.0, {})
 _RE_PURE_EXT_QUERY = re.compile(r"^\*?(\.[a-z0-9]{1,12})$", re.IGNORECASE)
+
+# Quality-flag bitmask packed into 1 byte per indexed file inside the in-memory accelerator
+_QF_CANONICAL = 1 << 0
+_QF_REGENERABLE = 1 << 1
+_QF_JUNK_OR_REJECTED = 1 << 2
+_QF_VENDORED = 1 << 3
+_QF_VERSION_OR_DUP = 1 << 4
+_QF_VERIFIED_OR_SUBMITTED = 1 << 5
+_QF_RAW_DATA = 1 << 6
+
+_COMPILED_BINARY_EXTS: frozenset[str] = frozenset(
+    {".dll", ".pdb", ".so", ".dylib", ".pyd", ".pyc", ".pyo", ".class", ".obj", ".o", ".lib", ".a", ".whl", ".jar"}
+)
+_JUNK_FILE_EXTS: frozenset[str] = frozenset(
+    {".log", ".lock", ".tmp", ".bak", ".cache", ".swp", ".ds_store"}
+)
+_LOCKFILE_NAMES: frozenset[str] = frozenset(
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "poetry.lock",
+        "uv.lock",
+        "cargo.lock",
+        "composer.lock",
+        "gemfile.lock",
+        "pipfile.lock",
+    }
+)
+_DOC_FAMILY_EXTS: frozenset[str] = frozenset(
+    {".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".md", ".rtf", ".odt", ".html", ".htm"}
+)
+_DELIVERABLE_DOC_EXTS: frozenset[str] = frozenset(
+    {".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".md", ".html", ".htm", ".py", ".ipynb"}
+)
+_DELIVERABLE_VISUAL_EXTS: frozenset[str] = _DELIVERABLE_DOC_EXTS | frozenset({".png", ".svg"})
+_RAW_TELEMETRY_EXTS: frozenset[str] = frozenset(
+    {".csv", ".tsv", ".dat", ".ini", ".cfg", ".json", ".npz", ".npy", ".raw", ".crc", ".cpr", ".h5oina", ".xml", ".txt", ".log"}
+)
+_RAW_MICROGRAPH_EXTS: frozenset[str] = frozenset({".tif", ".tiff", ".emd", ".dm3", ".dm4", ".ser", ".emi"})
+_GENERIC_CROSS_DIR_STEMS: frozenset[str] = frozenset(
+    {
+        "readme", "index", "main", "app", "init", "notes", "note", "report", "summary", "overview",
+        "config", "settings", "test", "tests", "run", "plot", "script", "data", "output", "results",
+        "result", "figure", "figures", "draft", "final", "license", "changelog", "todo", "plan",
+        "spec", "design", "architecture", "template", "example", "demo", "sample", "utils", "common",
+        "types", "api", "cli", "schema", "models", "server", "client", "package", "manifest",
+    }
+)
+_CROSS_FORMAT_WRAPPER_DIRS: frozenset[str] = frozenset(
+    {"tiff", "tif", "png", "svg", "vector", "pdf", "jpg", "jpeg", "webp", "eps", "images", "img"}
+)
+_PROCESS_OR_TEMP_DIR_SEGS: frozenset[str] = frozenset(
+    {
+        "validation",
+        "live_preview",
+        "svg_final",
+        "svg_output",
+        "qa_audit",
+        "docx_render_check",
+        "render",
+        "_render",
+        "render_tmp",
+        "figcheck",
+        "tmp",
+        "_tmp",
+        "temp",
+        "backup",
+        "backups",
+        "staging",
+        "win-unpacked",
+        "mac-unpacked",
+        "linux-unpacked",
+        "dist",
+        "build",
+        "logs",
+        "log",
+        "cache",
+        "cache_stage2",
+        "__pycache__",
+        "embedded_projects",
+        "measuredata",
+    }
+)
+_GENERIC_WORKSTREAM_SKIP_DIRS: frozenset[str] = _PROCESS_OR_TEMP_DIR_SEGS | _CROSS_FORMAT_WRAPPER_DIRS | frozenset(
+    {
+        "research",
+        "files",
+        "output",
+        "outputs",
+        "result",
+        "results",
+        "export",
+        "exports",
+        "final",
+        "draft",
+        "drafts",
+        "notes",
+        "data",
+        "figures",
+        "figure",
+        "fig",
+        "figs",
+        "plots",
+        "plot",
+        "reports",
+        "docs",
+        "doc",
+        "src",
+        "source",
+        "sources",
+        "work",
+        "workspace",
+        "projects",
+        "设备",
+        "组会",
+    }
+)
+
+_RE_HIDDEN_DOT_DIR = re.compile(r"(?:^|/)\.[^/]+(?:/|$)")
+_RE_VENDORED_PKG_TREE = re.compile(
+    r"(?:^|/)(?:packages/[^/]+/|site-packages/|dist-packages/|node_modules/|vendor/|_internal/|deps/|private/deps/|release_stage_[^/]*/|release_verify_[^/]*/|win-unpacked/|staging/|backups?/|logs?/|dist/|pytz/zoneinfo/|jre/|jdk[^/]*/|mobilesam/|poppler-[^/]*/|\.venv/|venv/|\.codex-build/|\.tmp_pdfium/)",
+    re.IGNORECASE,
+)
+_RE_SYNC_CONFLICT_S = re.compile(r"\.sync-conflict-[^\s.]*", re.IGNORECASE)
+_RE_COPY_PREFIX_S = re.compile(r"^(?:copy\s+of\s+|copy\s*-\s*)", re.IGNORECASE)
+_RE_COPY_SUFFIX_S = re.compile(r"(?:\s*-\s*copy(?:\s*\(\d+\))?|\s*副本\d*)+$", re.IGNORECASE)
+_RE_PAREN_NUM_S = re.compile(r"(?:\s*[\(（]\s*\d+\s*[\)）])+\s*$")
+_RE_VERSION_TAIL_S = re.compile(
+    r"(?:[_\-\s]+(?:v\d+(?:[._]\d+)*|ver\.?\s*\d+(?:[._]\d+)*|rev\.?\s*\d*|r\d+|final|draft|new|old|bak|backup|revised|fixed|en|cn|zh|chs|eng))+$",
+    re.IGNORECASE,
+)
+_RE_DATE_TAIL_S = re.compile(r"(?:[_\-\s]+(?:19|20)\d{2}[-_.]?\d{2}[-_.]?\d{2}(?:[_\-\s]+\d{6})?)+$")
+_RE_CN_ROLE_TAIL_S = re.compile(
+    r"(?:[_\-\s]*(?:操作应急处理[^\s/]*|应急处理[^\s/]*|应急预案[^\s/]*|使用说明书|操作说明书|操作说明|使用说明|操作手册|使用手册|维护手册|安装手册|用户手册|用户指南|使用指南|操作指南|操作规程|说明书|手册|指南|中文版|英文版|双语版|最新版|定稿|草稿|总结|汇总|清单|记录|模板|说明)(?:[-_\s]+[A-Za-z0-9]{1,6}(?:-[A-Za-z0-9]{1,6})?)?)+$",
+    re.IGNORECASE,
+)
+_RE_CN_LEAD_VERB_S = re.compile(r"^(?:使用|关于)")
+_RE_EN_ROLE_PHRASE_S = re.compile(
+    r"(?:^|[_\-\s]+)(?:user[_\-\s]+guide|user[_\-\s]+manual|instruction[_\-\s]+manual|operating[_\-\s]+manual|operation[_\-\s]+manual|quick[_\-\s]+start(?:[_\-\s]+guide)?|manual|guide|handbook|summary|overview|final|draft|revised)(?:(?:[-_\s]+[A-Z]{2,5}(?:-[A-Z]{2,5})?)?(?=$|[_\-\s]+))",
+    re.IGNORECASE,
+)
+_RE_CJK_CHAR_S = re.compile(r"[\u4e00-\u9fff]")
+_RE_STRUCTURAL_PREFIX_S = re.compile(
+    r"^(?:fig(?:ure)?|tab(?:le)?|chap(?:ter)?|sec(?:tion)?|sample|site|line|case|run|step|exp|ep|slide|panel|part|图|表|第|样品|试样|序列)\s*[\d_.-]+",
+    re.IGNORECASE,
+)
+_RE_TRAILING_DIGITS_S = re.compile(r"^(.+?)[\s_-]*(\d{1,2})$")
+_RE_STRUCTURAL_TAIL_S = re.compile(
+    r"(?:第|图|表|章|节|页|组|号|期|次|年|月|日|点|样品|样本|试样|批次|系列|通道|阶段|方案|模型|数据|曲线|位置|区域|\b(?:fig|figure|tab|table|chap|chapter|sec|section|sample|site|line|case|run|step|ep|part|panel|slide|ch|no|v|ver))$",
+    re.IGNORECASE,
+)
+_RE_SESSION_DUP_SUFFIX_S = re.compile(r"\s*(?:\(\d+\)|#\d+|\[(?:ord|step)\s+\d+\].*)$", re.IGNORECASE)
+_RE_SCRATCH_BASENAME_S = re.compile(
+    r"^(?:1\.(?:docx|pptx)|(?:candidate|log_only|round_only)\.pptx|oleobject\d*\.[^/]+)$|(?:_smoke\.pptx|_pdf_verified(?:_p\d+)?\.png|_render(?:ed)?\.png|_qa_check\.png)$|~[$]",
+    re.IGNORECASE,
+)
+_RE_UUID_REL_PREFIX_S = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/", re.IGNORECASE)
+_RE_VERSION_NUM_EXTRACT = re.compile(
+    r"(?:(?:^|[_\-\s])(?:v|ver\.?|rev\.?|r)(\d+(?:\.\d+)*)|([\u4e00-\u9fff]{2,}|[A-Za-z]{4,})[\s_-]?(\d{1,2}))(?=$|[_\-\s.(（])",
+    re.IGNORECASE,
+)
+_RE_ADMIN_RECEIPT_S = re.compile(
+    r"(?:approval|receipt|inform\s+student|checks?\s+pass|committee|notice|publication\s+screen|acceptable\s+use\s+policy|agreement\s+[a-z0-9-]+|审批|回执|通知书|申请表|签字|协议)",
+    re.IGNORECASE,
+)
+_RE_QUERY_COV_SPLIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-.]*|[\u4e00-\u9fff]{2,}")
+_RE_RUNTIME_NOISE_INTENT = re.compile(r"\b(?:log|logs|staging|render|rendered|audit|tmp|temp|backup|backups|package-lock|oleobject|vendor)\b|日志|临时|备份", re.IGNORECASE)
+
+
+def _get_cached_settings(ttl_s: float = 10.0) -> dict[str, Any]:
+    """Read settings with a short in-memory TTL so hot Stage-1 queries avoid repeated mkdir/disk I/O."""
+    global _SETTINGS_CACHE
+    now_m = time.monotonic()
+    if _SETTINGS_CACHE[0] >= 0.0 and (now_m - _SETTINGS_CACHE[0]) < ttl_s:
+        return _SETTINGS_CACHE[1]
+    data = load_settings()
+    _SETTINGS_CACHE = (now_m, data)
+    return data
+
+
+def _parse_utc_iso_epoch(raw: str | None) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-":
+            try:
+                return datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                return None
+        return None
+
+
+def _format_temporal_meta(
+    mtime_iso: str | None,
+    *,
+    now_ts: float,
+    mtime_epoch: float | None = None,
+) -> dict[str, Any]:
+    ep = mtime_epoch if (mtime_epoch is not None and mtime_epoch > 0.0) else _parse_utc_iso_epoch(mtime_iso)
+    clean_iso = str(mtime_iso or "").strip() or None
+    if ep is None or ep <= 0.0:
+        return {
+            "mtime_iso": clean_iso,
+            "date_ymd": clean_iso[:10] if (clean_iso and len(clean_iso) >= 10 and clean_iso[4:5] == "-") else None,
+            "days_ago": None,
+            "is_recent_7d": False,
+            "is_recent_30d": False,
+        }
+    delta_days = max(0.0, (now_ts - ep) / 86400.0)
+    if clean_iso and len(clean_iso) >= 10 and clean_iso[4:5] == "-" and clean_iso[7:8] == "-":
+        iso_s = clean_iso
+        ymd_s = clean_iso[:10]
+    else:
+        dt = datetime.fromtimestamp(ep, tz=timezone.utc)
+        iso_s = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ymd_s = iso_s[:10]
+    return {
+        "mtime_iso": iso_s,
+        "date_ymd": ymd_s,
+        "days_ago": round(delta_days, 2),
+        "is_recent_7d": delta_days <= 7.0,
+        "is_recent_30d": delta_days <= 30.0,
+    }
+
+
+_RE_NON_ALNUM_CJK_S = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
+_RE_NON_ALNUM_CJK_LOW_S = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+_RE_WS_SEP_S = re.compile(r"[\s_-]+")
+_RE_ASCII_ALPHA_S = re.compile(r"[A-Za-z]")
+_RE_LEAD_NUM_SEP_S = re.compile(r"^\d{1,3}[_\-\s]")
+
+
+def _fast_stem(name: str) -> str:
+    s = (name or "").strip()
+    if not s:
+        return ""
+    # Strip any path prefix just in case
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    if "\\" in s:
+        s = s.rsplit("\\", 1)[-1]
+    dot = s.rfind(".")
+    return s[:dot].strip() if dot > 0 else s
+
+
+def _fast_ext(ext: str, name: str = "") -> str:
+    """Zero-allocation extension normalizer (avoids Path() construction on hot search loops)."""
+    e = (ext or "").strip().lower()
+    if e:
+        return e if e.startswith(".") else f".{e}"
+    s = (name or "").strip()
+    if not s:
+        return ""
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    if "\\" in s:
+        s = s.rsplit("\\", 1)[-1]
+    dot = s.rfind(".")
+    if dot <= 0 or dot == len(s) - 1:
+        return ""
+    return s[dot:].lower()
+
+
+def _strip_revision_digits_generic(stem: str) -> str:
+    cur = stem.strip(" _-.")
+    if not cur or _RE_LEAD_NUM_SEP_S.match(cur) or _RE_STRUCTURAL_PREFIX_S.match(cur):
+        return cur
+    m = _RE_TRAILING_DIGITS_S.match(cur)
+    if not m:
+        return cur
+    prefix = m.group(1).strip(" _-.")
+    if not prefix or _RE_STRUCTURAL_TAIL_S.search(prefix):
+        return cur
+    cjk_cnt = len(_RE_CJK_CHAR_S.findall(prefix))
+    ascii_cnt = len(_RE_ASCII_ALPHA_S.findall(prefix))
+    if cjk_cnt >= 2 or (cjk_cnt == 0 and ascii_cnt >= 3 and len(prefix) >= 4):
+        return prefix
+    return cur
+
+
+@lru_cache(maxsize=4096)
+def _strip_revision_family_stem(name: str) -> str:
+    """Normalize a filename stem for same-directory cross-format & version-chain collapsing (CJK >=2 & ASCII >=3)."""
+    raw_stem = _fast_stem(name)
+    if not raw_stem:
+        return ""
+    cur = _RE_SYNC_CONFLICT_S.sub("", raw_stem).strip()
+    cur = _RE_COPY_PREFIX_S.sub("", cur).strip()
+    cur = _RE_COPY_SUFFIX_S.sub("", cur).strip()
+    for _ in range(3):
+        prev = cur
+        cand = _RE_PAREN_NUM_S.sub("", cur).strip(" _-.")
+        cand = _RE_VERSION_TAIL_S.sub("", cand).strip(" _-.")
+        cand = _RE_DATE_TAIL_S.sub("", cand).strip(" _-.")
+        cand = _strip_revision_digits_generic(cand)
+        if len(_RE_NON_ALNUM_CJK_S.sub("", cand)) >= 2:
+            cur = cand
+        if cur == prev:
+            break
+    return _RE_WS_SEP_S.sub(" ", cur).strip().lower()
+
+
+@lru_cache(maxsize=4096)
+def _extract_generic_entity_stem(name: str) -> tuple[str, str]:
+    """Extract normalized entity key + clean human core title (100% generic, zero hardcoded names)."""
+    raw_stem = _fast_stem(name)
+    if not raw_stem:
+        return "", ""
+    cur = _RE_SYNC_CONFLICT_S.sub("", raw_stem).strip()
+    cur = _RE_COPY_PREFIX_S.sub("", cur).strip()
+    cur = _RE_COPY_SUFFIX_S.sub("", cur).strip()
+    cur = _RE_PAREN_NUM_S.sub("", cur).strip(" _-.")
+    cleaned_display = cur or raw_stem
+
+    core = cur
+    for _ in range(4):
+        prev = core
+        cand = _RE_PAREN_NUM_S.sub("", core).strip(" _-.")
+        cand = _RE_COPY_SUFFIX_S.sub("", cand).strip(" _-.")
+        cand = _RE_CN_ROLE_TAIL_S.sub("", cand).strip(" _-.")
+        cand = _RE_VERSION_TAIL_S.sub("", cand).strip(" _-.")
+        cand = _RE_DATE_TAIL_S.sub("", cand).strip(" _-.")
+        cand = _RE_EN_ROLE_PHRASE_S.sub(" ", cand).strip(" _-.")
+        cand = _RE_VERSION_TAIL_S.sub("", cand).strip(" _-.")
+        cand = _RE_PAREN_NUM_S.sub("", cand).strip(" _-.")
+        cand_lead = _RE_CN_LEAD_VERB_S.sub("", cand).strip(" _-.")
+        if len(_RE_NON_ALNUM_CJK_S.sub("", cand_lead)) >= 2:
+            cand = cand_lead
+        cand = _strip_revision_digits_generic(cand)
+        if len(_RE_NON_ALNUM_CJK_S.sub("", cand)) >= 2:
+            core = cand
+        if core == prev:
+            break
+
+    core_clean = _RE_WS_SEP_S.sub(" ", core).strip()
+    norm_key = core_clean.lower()
+    if not norm_key:
+        norm_key = _RE_WS_SEP_S.sub(" ", cleaned_display).strip().lower()
+        core_clean = cleaned_display
+    return norm_key, core_clean
+
+
+@lru_cache(maxsize=2048)
+def _normalize_cross_format_dir(parent_dir: str) -> str:
+    """Fold format-only wrapper dirs (`tiff/`, `vector/`, `pdf/`, `svg/`) up to their parent workstream dir."""
+    norm = str(parent_dir or "").replace("\\", "/").strip("/")
+    if not norm:
+        return ""
+    parts = [p for p in norm.split("/") if p]
+    while len(parts) >= 2 and parts[-1].lower() in _CROSS_FORMAT_WRAPPER_DIRS:
+        parts.pop()
+    return "/".join(parts).lower()
+
+
+def _is_explicit_copy_name(name: str) -> bool:
+    nm_l = (name or "").strip().lower()
+    return (
+        "sync-conflict" in nm_l
+        or "- copy" in nm_l
+        or nm_l.startswith("copy of ")
+        or nm_l.startswith("copy - ")
+        or "副本" in nm_l
+    )
+
+
+def _path_has_process_or_hidden_dir(rel_path_low: str) -> bool:
+    if not rel_path_low:
+        return False
+    norm = "/" + rel_path_low.replace("\\", "/").strip("/")
+    if _RE_HIDDEN_DOT_DIR.search(norm):
+        return True
+    if "/embedded_projects/word/" in norm:
+        return True
+    segs = [s for s in norm.split("/")[:-1] if s]
+    return any(
+        (
+            seg in _PROCESS_OR_TEMP_DIR_SEGS
+            or seg.startswith("cache")
+            or seg.startswith(".tmp")
+            or seg.startswith("tmp_")
+            or seg.endswith("_tmp")
+            or seg.startswith("rendered")
+            or seg.endswith("_render")
+            or "_render_" in seg
+            or "pptx_render" in seg
+            or "docx_render" in seg
+            or seg.endswith("_render_check")
+            or seg.endswith("_audit")
+            or "_audit_" in seg
+        )
+        for seg in segs
+    )
+
+
+@lru_cache(maxsize=4096)
+def _extract_version_rank_search(name: str) -> tuple[int, ...]:
+    """Generic numeric version rank for survivor election (higher version beats older on same day)."""
+    stem = _fast_stem(name)
+    if not stem:
+        return (0,)
+    if _RE_STRUCTURAL_PREFIX_S.match(stem):
+        return (0,)
+    best: tuple[int, ...] = (0,)
+    for m in _RE_VERSION_NUM_EXTRACT.finditer(stem):
+        if m.group(1):
+            parts = tuple(int(p) for p in m.group(1).split(".") if p.isdigit())
+            if parts and parts > best:
+                best = parts
+        elif m.group(2) and m.group(3):
+            pfx = m.group(2)
+            if not _RE_STRUCTURAL_TAIL_S.search(pfx):
+                v = (int(m.group(3)),)
+                if v > best:
+                    best = v
+    return best
+
+
+def _query_anchor_coverage(
+    query: str,
+    title: str,
+    rel_path: str,
+    abstract: str,
+    alnum_variants: list[str] | None = None,
+    synonym_tokens: list[str] | None = None,
+) -> float:
+    """Measure fraction of distinctive query tokens matched in title/path/abstract (0.0..1.0), hyphen-, CJK- & synonym-aware."""
+    q_toks = [t.lower() for t in _RE_QUERY_COV_SPLIT.findall(query or "") if len(t) >= 2]
+    if not q_toks:
+        return 1.0
+    head_l = f"{title} {rel_path}".lower()
+    head_compact = head_l.replace("-", "").replace("_", "")
+    full_l = f"{head_l} {abstract}".lower()
+    full_compact = full_l.replace("-", "").replace("_", "")
+    alt_vars = [v.lower() for v in (alnum_variants or []) if len(v) >= 3]
+    syn_vars = [s.lower() for s in (synonym_tokens or []) if len(s) >= 3]
+
+    head_hits = 0.0
+    full_hits = 0.0
+    for qt in q_toks:
+        qt_comp = qt.replace("-", "").replace("_", "")
+        if qt in head_l or (len(qt_comp) >= 4 and qt_comp in head_compact):
+            head_hits += 1.0
+            full_hits += 1.0
+        elif qt in full_l or (len(qt_comp) >= 4 and qt_comp in full_compact):
+            full_hits += 0.65
+        elif any(av in head_l for av in alt_vars):
+            head_hits += 0.90
+            full_hits += 0.90
+        elif any(av in full_l for av in alt_vars):
+            full_hits += 0.60
+        else:
+            cjk_runs = _RE_CJK_RUN.findall(qt)
+            if cjk_runs:
+                bgs = [run[i : i + 2] for run in cjk_runs for i in range(len(run) - 1)]
+                if bgs:
+                    frac_h = sum(1 for bg in bgs if bg in head_l) / len(bgs)
+                    frac_f = sum(1 for bg in bgs if bg in full_l) / len(bgs)
+                    if frac_h == 0.0 and syn_vars:
+                        syn_h = sum(1 for sv in syn_vars if sv in head_l)
+                        if syn_h > 0:
+                            frac_h = min(0.85, 0.45 * syn_h)
+                            frac_f = max(frac_f, frac_h)
+                    head_hits += frac_h
+                    full_hits += max(frac_h, 0.65 * frac_f)
+    return min(1.0, (0.65 * head_hits + 0.35 * full_hits) / len(q_toks))
+
+
+@lru_cache(maxsize=4096)
+def _infer_auto_entry_label(
+    project_id: str,
+    rel_path: str,
+    name: str,
+    matched_multi_root_leaf: str = "",
+) -> tuple[str, str]:
+    """Derive deterministic semantic entry key & clean display title aligned with multi-root workstreams."""
+    if matched_multi_root_leaf:
+        ck = f"ws:{matched_multi_root_leaf.lower()}"
+        return f"ent-{make_stable_id('entry', project_id or 'ws', ck, length=14)}", matched_multi_root_leaf
+    ek_norm, core_clean = _extract_generic_entity_stem(name)
+    norm_rel = str(rel_path or "").replace("\\", "/").strip("/")
+    parent = norm_rel.rsplit("/", 1)[0] if "/" in norm_rel else ""
+    segs = [s for s in parent.split("/") if s]
+
+    meaningful_segs = [
+        s for s in segs if s.lower() not in _GENERIC_WORKSTREAM_SKIP_DIRS and not s.startswith(".")
+    ]
+    if ek_norm and (
+        not meaningful_segs
+        or (len(meaningful_segs) == 1 and len(segs) <= 2)
+        or (core_clean and len(core_clean) >= 2 and _fast_ext("", name) in _DOC_FAMILY_EXTS)
+    ):
+        ck = f"entity:{ek_norm}"
+        return f"ent-{make_stable_id('entry', project_id or 'ws', ck, length=14)}", core_clean
+    if meaningful_segs:
+        ws_seg = meaningful_segs[-1]
+        ck = f"ws:{ws_seg.lower()}"
+        return f"ent-{make_stable_id('entry', project_id or 'ws', ck, length=14)}", ws_seg
+    fallback_lbl = core_clean or _fast_stem(name) or name or "未分类条目"
+    ck = f"entity:{fallback_lbl.lower()}"
+    return f"ent-{make_stable_id('entry', project_id or 'ws', ck, length=14)}", fallback_lbl
 
 
 def _conn_db_cache_key(conn: sqlite3.Connection) -> str:
@@ -322,35 +890,263 @@ def _conn_db_cache_key(conn: sqlite3.Connection) -> str:
     return f"mem:{id(conn)}"
 
 
+def _conn_data_version(conn: sqlite3.Connection) -> int:
+    try:
+        row = conn.execute("PRAGMA data_version;").fetchone()
+        if row is not None:
+            return int(row[0] or 0)
+    except Exception:
+        pass
+    return 0
+
+
 def invalidate_search_accelerator() -> None:
-    """Clear in-memory filename/media search accelerator caches after re-indexing."""
+    """Clear in-memory filename/media/entry/settings search accelerator caches after re-indexing."""
+    global _SETTINGS_CACHE
     _SEARCH_ACCEL_CACHE.clear()
     _VECTOR_STATUS_CACHE.clear()
+    _SETTINGS_CACHE = (-1.0, {})
+
+
+def _load_entries_index(
+    conn: sqlite3.Connection,
+    *,
+    proj_dom: dict[str, str],
+    proj_name_by_id: dict[str, str],
+    file_doc_map: dict[str, int],
+    fid_to_idx: dict[str, int],
+    doc_ids: array,
+    doc_meta_by_id: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    """Load persisted `project_entries` (when table exists) into O(1) lookup maps + in-memory entry search index."""
+    entries_by_id: dict[str, dict[str, Any]] = {}
+    file_to_entry_id: dict[str, str] = {}
+    session_to_entry_id: dict[str, str] = {}
+    entry_search_rows: list[dict[str, Any]] = []
+
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_entries';"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        has_tbl = None
+    if not has_tbl:
+        return {
+            "has_entries_table": False,
+            "entries_by_id": entries_by_id,
+            "file_to_entry_id": file_to_entry_id,
+            "session_to_entry_id": session_to_entry_id,
+            "entry_search_rows": entry_search_rows,
+        }
+
+    # Map session_id -> search_docs doc_id for session_group entries
+    conv_doc_map: dict[str, int] = {}
+    for did_k, dm in doc_meta_by_id.items():
+        if dm.get("entity_kind") == "conversation":
+            conv_doc_map[str(dm.get("entity_id") or "")] = did_k
+
+    try:
+        erows = conn.execute(
+            """
+            SELECT id, project_id, entry_key, title, summary, kind, origin,
+                   is_pinned, is_verified, is_archived, representative_file_id,
+                   member_file_ids_json, member_session_ids_json, excluded_file_ids_json,
+                   human_note, latest_mtime_iso, updated_at
+            FROM project_entries
+            ORDER BY is_archived ASC,
+                     CASE origin WHEN 'human' THEN 0 WHEN 'agent' THEN 1 ELSE 2 END ASC,
+                     is_pinned DESC, is_verified DESC, COALESCE(latest_mtime_iso, updated_at, '') DESC;
+            """
+        ).fetchall()
+    except sqlite3.OperationalError:
+        erows = []
+
+    for e_idx, er in enumerate(erows):
+        eid = str(er[0])
+        pid = str(er[1] or "")
+        ekey = str(er[2] or "")
+        title = str(er[3] or ekey or eid).strip()
+        summary = str(er[4] or "").strip()
+        kind = str(er[5] or "deliverable").strip()
+        origin = str(er[6] or "auto").strip().lower()
+        is_pinned = bool(int(er[7] or 0))
+        is_verified = bool(int(er[8] or 0))
+        is_archived = bool(int(er[9] or 0))
+        rep_fid = str(er[10] or "").strip() or None
+        human_note = str(er[14] or "").strip()
+        latest_mtime_iso = str(er[15] or "").strip() or None
+        updated_at = str(er[16] or "").strip() or None
+
+        try:
+            member_fids = [str(x).strip() for x in json.loads(er[11] or "[]") if str(x).strip()]
+        except Exception:
+            member_fids = []
+        try:
+            member_sids = [str(x).strip() for x in json.loads(er[12] or "[]") if str(x).strip()]
+        except Exception:
+            member_sids = []
+        try:
+            excluded_fids = {str(x).strip() for x in json.loads(er[13] or "[]") if str(x).strip()}
+        except Exception:
+            excluded_fids = set()
+
+        if rep_fid and rep_fid not in excluded_fids and rep_fid not in member_fids:
+            member_fids = [rep_fid, *member_fids]
+        member_fids = [f for f in member_fids if f not in excluded_fids]
+
+        rep_did: int | None = None
+        if rep_fid:
+            rep_did = file_doc_map.get(rep_fid)
+            if rep_did is None and rep_fid in fid_to_idx:
+                rep_did = int(doc_ids[fid_to_idx[rep_fid]])
+        if rep_did is None:
+            for mf in member_fids:
+                cand_d = file_doc_map.get(mf)
+                if cand_d is None and mf in fid_to_idx:
+                    cand_d = int(doc_ids[fid_to_idx[mf]])
+                if cand_d is not None:
+                    rep_did = cand_d
+                    if rep_fid is None:
+                        rep_fid = mf
+                    break
+        if rep_did is None and member_sids:
+            for ms in member_sids:
+                if ms in conv_doc_map:
+                    rep_did = conv_doc_map[ms]
+                    break
+
+        dom_e = proj_dom.get(pid, "research")
+        synth_did = SYNTH_ENTRY_DOC_ID_BASE + e_idx
+        ent_info = {
+            "id": eid,
+            "project_id": pid,
+            "project_name": proj_name_by_id.get(pid),
+            "domain": dom_e,
+            "entry_key": ekey,
+            "title": title,
+            "summary": summary,
+            "kind": kind,
+            "origin": origin,
+            "is_pinned": is_pinned,
+            "is_verified": is_verified,
+            "is_archived": is_archived,
+            "representative_file_id": rep_fid,
+            "rep_did": rep_did,
+            "synth_did": synth_did,
+            "member_file_ids": member_fids,
+            "member_session_ids": member_sids,
+            "human_note": human_note,
+            "latest_mtime_iso": latest_mtime_iso or updated_at,
+            "latest_mtime_epoch": _parse_utc_iso_epoch(latest_mtime_iso or updated_at) or 0.0,
+            "updated_at": updated_at,
+        }
+        entries_by_id[eid] = ent_info
+
+        for mf in member_fids:
+            file_to_entry_id.setdefault(mf, eid)
+        for ms in member_sids:
+            session_to_entry_id.setdefault(ms, eid)
+
+        # Index title + summary + human_note for instant entry_mem recall (<0.1 ms)
+        hay_s = f"{title} {summary} {human_note} {ekey}".strip().lower()
+        if hay_s:
+            entry_search_rows.append(
+                {
+                    "e_idx": e_idx,
+                    "entry_id": eid,
+                    "project_id": pid,
+                    "domain": dom_e,
+                    "title_low": title.lower(),
+                    "note_low": human_note.lower(),
+                    "hay_low": hay_s,
+                    "origin": origin,
+                    "is_pinned": is_pinned,
+                    "is_verified": is_verified,
+                    "is_archived": is_archived,
+                    "target_did": rep_did if rep_did is not None else synth_did,
+                    "synth_did": synth_did,
+                }
+            )
+
+    return {
+        "has_entries_table": True,
+        "entries_by_id": entries_by_id,
+        "file_to_entry_id": file_to_entry_id,
+        "session_to_entry_id": session_to_entry_id,
+        "entry_search_rows": entry_search_rows,
+    }
 
 
 def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Preload non-excluded `files` and `media_assets` into an in-memory buffer for <2 ms filename/path recall."""
+    """Preload non-excluded `files`, `media_assets`, `ppt_slides`, and `project_entries` for <5 ms grouped search."""
     cache_key = _conn_db_cache_key(conn)
     now_m = time.monotonic()
+    cur_dv = _conn_data_version(conn)
+    cur_tc = int(getattr(conn, "total_changes", 0) or 0)
     cached = _SEARCH_ACCEL_CACHE.get(cache_key)
-    if cached is not None and (now_m - cached[0]) < 120.0:
-        return cached[1]
+    if (
+        cached is not None
+        and (now_m - cached[0]) < 120.0
+        and cached[1] == cur_dv
+        and cached[2] == cur_tc
+    ):
+        return cached[3]
 
     with _SEARCH_ACCEL_LOCK:
         cached = _SEARCH_ACCEL_CACHE.get(cache_key)
+        cur_dv = _conn_data_version(conn)
+        cur_tc = int(getattr(conn, "total_changes", 0) or 0)
+        if (
+            cached is not None
+            and (time.monotonic() - cached[0]) < 120.0
+            and cached[1] == cur_dv
+            and cached[2] == cur_tc
+        ):
+            return cached[3]
+
+        # Fast incremental hot-reload when ONLY `project_entries` changed on an already-warm DB!
         if cached is not None and (time.monotonic() - cached[0]) < 120.0:
-            return cached[1]
+            prev_accel = cached[3]
+            try:
+                cur_fcnt = int(conn.execute("SELECT COUNT(*) FROM files WHERE is_excluded = 0;").fetchone()[0] or 0)
+                cur_sdcnt = int(conn.execute("SELECT COUNT(*) FROM search_docs WHERE is_excluded = 0;").fetchone()[0] or 0)
+            except sqlite3.OperationalError:
+                cur_fcnt, cur_sdcnt = -1, -1
+            if cur_fcnt == prev_accel.get("_raw_file_count") and cur_sdcnt == prev_accel.get("_raw_sdoc_count"):
+                ent_idx = _load_entries_index(
+                    conn,
+                    proj_dom=prev_accel["proj_dom"],
+                    proj_name_by_id=prev_accel["proj_name_by_id"],
+                    file_doc_map=prev_accel["file_doc_map"],
+                    fid_to_idx=prev_accel["fid_to_idx"],
+                    doc_ids=prev_accel["doc_ids"],
+                    doc_meta_by_id=prev_accel["doc_meta_by_id"],
+                )
+                prev_accel.update(ent_idx)
+                _SEARCH_ACCEL_CACHE[cache_key] = (time.monotonic(), cur_dv, cur_tc, prev_accel)
+                return prev_accel
 
         # Ensure jieba tokenizer dictionary is warm once
         tokenize_bilingual("search workspace 索引 测试", max_chars=32)
 
         proj_dom: dict[str, str] = {}
         proj_name_by_id: dict[str, str] = {}
+        proj_info_by_id: dict[str, dict[str, Any]] = {}
         try:
-            for pr in conn.execute("SELECT id, domain, name FROM projects;").fetchall():
+            for pr in conn.execute("SELECT id, parent_id, domain, name, short_label FROM projects;").fetchall():
                 pid_0 = str(pr[0])
-                proj_dom[pid_0] = str(pr[1] or "research").lower()
-                proj_name_by_id[pid_0] = str(pr[2] or pid_0)
+                p_par = str(pr[1]) if pr[1] else None
+                p_dom = str(pr[2] or "research").lower()
+                p_nm = str(pr[3] or pid_0)
+                p_sl = str(pr[4] or p_nm or pid_0)
+                proj_dom[pid_0] = p_dom
+                proj_name_by_id[pid_0] = p_nm
+                proj_info_by_id[pid_0] = {
+                    "name": p_nm,
+                    "short_label": p_sl,
+                    "parent_id": p_par,
+                    "domain": p_dom,
+                }
         except sqlite3.OperationalError:
             pass
 
@@ -364,6 +1160,7 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
         file_doc_map: dict[str, int] = {}
         media_doc_map: dict[str, tuple[int, str]] = {}
         doc_meta_by_id: dict[int, dict[str, Any]] = {}
+        raw_sdoc_count = 0
         try:
             for sr in conn.execute(
                 """
@@ -374,6 +1171,7 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
                 WHERE is_excluded = 0;
                 """
             ).fetchall():
+                raw_sdoc_count += 1
                 did_0 = int(sr[0])
                 ek_s = str(sr[1])
                 eid_0 = str(sr[2])
@@ -404,10 +1202,55 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
         except sqlite3.OperationalError:
             pass
 
-        # Split filenames (2.42 MB) and deduplicated parent_dirs (0.81 MB) -> 3.23 MB total UTF-8 buffer (<0.6 ms SIMD scan!)
+        # Load active artifact_lineage clusters so version chains collapse even if files.version_group_id is absent
+        lineage_vg_by_fid: dict[str, str] = {}
+        lineage_older_fids: set[str] = set()
+        try:
+            for lr in conn.execute(
+                """
+                SELECT cluster_key, older_file_id, newer_file_id
+                FROM artifact_lineage
+                WHERE invalid_at IS NULL
+                  AND relation IN ('supersedes', 'version_of', 'duplicate_of');
+                """
+            ).fetchall():
+                ck_l = str(lr[0] or "").strip()
+                ofid = str(lr[1] or "")
+                nfid = str(lr[2] or "")
+                if ofid:
+                    lineage_older_fids.add(ofid)
+                if ck_l:
+                    if ofid:
+                        lineage_vg_by_fid.setdefault(ofid, ck_l)
+                    if nfid:
+                        lineage_vg_by_fid.setdefault(nfid, ck_l)
+        except sqlite3.OperationalError:
+            pass
+
+        # Discover optional columns on `files` dynamically (supports both fresh init_db & live migrated atlas.db)
+        file_cols: set[str] = set()
+        try:
+            file_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(files);").fetchall()}
+        except sqlite3.OperationalError:
+            file_cols = set()
+
+        sel_deliv = "deliverable_role" if "deliverable_role" in file_cols else "'' AS deliverable_role"
+        sel_vg = "version_group_id" if "version_group_id" in file_cols else "'' AS version_group_id"
+        sel_sha = "full_sha256" if "full_sha256" in file_cols else "NULL AS full_sha256"
+        sel_chash = "content_hash" if "content_hash" in file_cols else "NULL AS content_hash"
+        sel_rev = "review_state" if "review_state" in file_cols else "NULL AS review_state"
+        sel_vstate = "version_state" if "version_state" in file_cols else "NULL AS version_state"
+        sel_adopt = "adoption_state" if "adoption_state" in file_cols else "NULL AS adoption_state"
+
+        # Split filenames and deduplicated parent_dirs into compact UTF-8 C-SIMD buffers + 1-byte quality flags
+        # Plus a small L2-cache-resident `clean_name_blob` (~400 KB) of non-vendored/non-junk/non-regenerable files!
         name_chunks_b: list[bytes] = []
         name_starts = array("I")
         name_ends = array("I")
+        clean_name_chunks_b: list[bytes] = []
+        clean_name_starts = array("I")
+        clean_name_ends = array("I")
+        clean_orig_idx = array("I")
         dir_chunks_b: list[bytes] = []
         dir_starts = array("I")
         dir_ends = array("I")
@@ -416,17 +1259,29 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
         file_dir_idx = array("I")
         doc_ids = array("I")
         flags_arr = array("B")  # bit0: is_canonical, bits1..2: verify_tier_bucket
+        quality_flags = array("B")
+        mtime_epochs = array("d")
+        size_bytes_arr = array("Q")
         fids: list[str] = []
+        fid_to_idx: dict[str, int] = {}
         scopes: list[tuple[str, str, str, str]] = []  # (domain, modality, project_id, workspace_id)
+        deliv_roles: list[str] = []
+        sha_by_idx: dict[int, str] = {}
+        vg_by_idx: dict[int, str] = {}
         by_ext: dict[str, list[int]] = {}
 
         cur_nm_off = 0
+        cur_clean_nm_off = 0
         cur_dir_off = 0
         rec_idx = 0
+        raw_file_count = 0
         try:
             f_rows = conn.execute(
-                """
-                SELECT id, workspace_id, project_id, name, parent_dir, rel_path, ext, modality, is_canonical, verify_weight
+                f"""
+                SELECT id, workspace_id, project_id, name, parent_dir, rel_path, ext, modality,
+                       is_canonical, verify_weight, is_regenerable, size_bytes, mtime_iso, mtime_ns,
+                       archetype, verification_tier, {sel_deliv}, {sel_vg}, {sel_sha}, {sel_chash},
+                       {sel_rev}, {sel_vstate}, {sel_adopt}
                 FROM files
                 WHERE is_excluded = 0
                 ORDER BY is_canonical DESC, verify_weight DESC, mtime_ns DESC;
@@ -436,23 +1291,95 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
             f_rows = []
 
         for fr in f_rows:
+            raw_file_count += 1
             rel_raw = str(fr[5] or "")
-            if is_privacy_excluded(rel_raw)[0]:
+            if "%20" in rel_raw or is_privacy_excluded(rel_raw)[0]:
                 continue
             fid = str(fr[0])
             wid = str(fr[1] or "")
             pid = str(fr[2] or "")
-            nm_low = str(fr[3] or "").lower().replace("\n", " ")
+            nm_orig = str(fr[3] or "")
+            nm_low = nm_orig.lower().replace("\n", " ")
             pdir_low = str(fr[4] or "").replace("\\", "/").lower().replace("\n", " ")
+            rel_low = rel_raw.replace("\\", "/").lower()
             ext_low = normalize_ext(str(fr[6] or ""), nm_low)
             mod_low = str(fr[7] or "doc").lower()
             dom_low = proj_dom.get(pid) or ws_dom.get(wid) or "research"
             is_can = 1 if int(fr[8] or 0) == 1 else 0
             vw_bucket = min(3, max(0, int(round(float(fr[9] or 0.5) * 3.0))))
+            is_reg = int(fr[10] or 0) == 1
+            sz_b = max(0, int(fr[11] or 0))
+            mtime_iso_raw = str(fr[12] or "")
+            mtime_ns_i = int(fr[13] or 0)
+            arch_s = str(fr[14] or "").lower()
+            vtier_s = str(fr[15] or "").lower()
+            drole_s = str(fr[16] or "").lower()
+            vg_s = str(fr[17] or "").strip() or lineage_vg_by_fid.get(fid, "")
+            sha_raw = str(fr[18] or fr[19] or "").strip()
+            rev_s = str(fr[20] or "").lower()
+            vstate_s = str(fr[21] or "").lower()
+            adopt_s = str(fr[22] or "").lower()
+
+            # Compute compact 1-byte quality mask (strictly respects non-destructive `hidden_from_kr`!)
+            qfl = 0
+            if is_can:
+                qfl |= _QF_CANONICAL
+            if is_reg or vtier_s in ("regenerable", "ai_draft"):
+                qfl |= _QF_REGENERABLE
+
+            is_hidden_only = adopt_s == "hidden_from_kr"
+            is_rejected_noise = (
+                adopt_s in ("rejected_noise", "rejected", "withdrawn")
+                or (rev_s == "rejected" and not is_hidden_only)
+            )
+            is_vend = (
+                drole_s == "vendored_env"
+                or ext_low in _COMPILED_BINARY_EXTS
+                or bool(_RE_VENDORED_PKG_TREE.search(f"/{rel_low}"))
+            )
+            is_junk = (
+                is_rejected_noise
+                or drole_s == "ai_process_junk"
+                or arch_s == "qa_render"
+                or ext_low in _JUNK_FILE_EXTS
+                or nm_low in _LOCKFILE_NAMES
+                or bool(_RE_SCRATCH_BASENAME_S.search(nm_low))
+                or _path_has_process_or_hidden_dir(rel_low)
+            )
+            is_ver_or_dup = (
+                drole_s == "version_history"
+                or vstate_s in ("historical", "duplicate")
+                or vtier_s == "superseded"
+                or fid in lineage_older_fids
+                or _is_explicit_copy_name(nm_orig)
+            )
+            is_verif = (
+                (rev_s == "verified" and not is_rejected_noise)
+                or adopt_s in ("submitted", "published", "adopted")
+                or drole_s == "submitted_final"
+            )
+            is_raw = drole_s in ("raw_experimental", "raw_simulation")
+
+            if is_vend:
+                qfl |= _QF_VENDORED
+            if is_junk and not is_verif:
+                qfl |= _QF_JUNK_OR_REJECTED
+            if is_ver_or_dup and not is_verif:
+                qfl |= _QF_VERSION_OR_DUP
+            if is_verif:
+                qfl |= _QF_VERIFIED_OR_SUBMITTED
+            if is_raw:
+                qfl |= _QF_RAW_DATA
+
+            ep_val = _parse_utc_iso_epoch(mtime_iso_raw)
+            if ep_val is None and mtime_ns_i > 0:
+                ep_val = mtime_ns_i / 1e9
 
             nm_b = nm_low.encode("utf-8", "ignore")
             pdir_b = pdir_low.encode("utf-8", "ignore")
 
+            is_deliverable_ext = ext_low in _DELIVERABLE_VISUAL_EXTS
+            is_clean_deliv_for_dir = (not is_vend) and (not is_junk) and (not is_raw or is_deliverable_ext)
             d_idx = dir_id_by_bytes.get(pdir_b)
             if d_idx is None:
                 d_idx = len(dir_chunks_b)
@@ -463,7 +1390,17 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
                 cur_dir_off += len(pdir_b) + 1
                 dir_top_files.append([rec_idx])
             elif len(dir_top_files[d_idx]) < 8:
-                dir_top_files[d_idx].append(rec_idx)
+                if is_clean_deliv_for_dir:
+                    dir_top_files[d_idx].insert(0, rec_idx)
+                else:
+                    dir_top_files[d_idx].append(rec_idx)
+            elif is_clean_deliv_for_dir:
+                # Replace a raw/junk trailing slot with a clean deliverable so directory hits surface reports before raw bursts
+                cur_lst = dir_top_files[d_idx]
+                last_i = cur_lst[-1]
+                if quality_flags[last_i] & (_QF_RAW_DATA | _QF_JUNK_OR_REJECTED | _QF_VENDORED):
+                    cur_lst.pop()
+                    cur_lst.insert(0, rec_idx)
 
             did = file_doc_map.get(fid)
             if did is None:
@@ -472,11 +1409,32 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
             name_chunks_b.append(nm_b)
             name_starts.append(cur_nm_off)
             name_ends.append(cur_nm_off + len(nm_b))
+            # Tier-1 L2-cache filename buffer keeps ALL clean deliverables (incl. generated `.html`/`.png`/`.pdf`/`.md`/`.py`!)
+            # while isolating vendored packages, AI process junk, and regenerable raw telemetry files
+            in_clean_buf = (
+                not (qfl & (_QF_VENDORED | _QF_JUNK_OR_REJECTED))
+                and not ((qfl & _QF_REGENERABLE) and ext_low in _RAW_TELEMETRY_EXTS)
+            )
+            if in_clean_buf:
+                clean_name_chunks_b.append(nm_b)
+                clean_name_starts.append(cur_clean_nm_off)
+                clean_name_ends.append(cur_clean_nm_off + len(nm_b))
+                clean_orig_idx.append(rec_idx)
+                cur_clean_nm_off += len(nm_b) + 1
             file_dir_idx.append(d_idx)
             doc_ids.append(did)
             flags_arr.append((vw_bucket << 1) | is_can)
+            quality_flags.append(qfl)
+            mtime_epochs.append(float(ep_val or 0.0))
+            size_bytes_arr.append(sz_b)
             fids.append(fid)
+            fid_to_idx[fid] = rec_idx
             scopes.append((dom_low, mod_low, pid, wid))
+            deliv_roles.append(sys.intern(drole_s) if drole_s else "")
+            if len(sha_raw) >= 16:
+                sha_by_idx[rec_idx] = sha_raw
+            if vg_s:
+                vg_by_idx[rec_idx] = vg_s
             if ext_low:
                 by_ext.setdefault(ext_low, []).append(rec_idx)
 
@@ -484,9 +1442,18 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
             rec_idx += 1
 
         name_blob = b"\n".join(name_chunks_b)
+        clean_name_blob = b"\n".join(clean_name_chunks_b)
         dir_blob = b"\n".join(dir_chunks_b)
 
-        # Preload 2,835 media_assets + occurrences (<0.45 MB RAM) so Channel-4 runs in <0.5 ms instead of 65 ms!
+        # Preload ppt_slides (id -> (file_id, slide_no)) so slide hits collapse cleanly with parent file hits in O(1)
+        slide_info_by_sid: dict[str, tuple[str, int]] = {}
+        try:
+            for slr in conn.execute("SELECT id, file_id, slide_no FROM ppt_slides;").fetchall():
+                slide_info_by_sid[str(slr[0])] = (str(slr[1]), int(slr[2] or 1))
+        except sqlite3.OperationalError:
+            pass
+
+        # Preload media_assets + occurrences (<0.5 MB RAM) so Channel-4 + media->file collapse run in <0.5 ms!
         occ_snip_by_mid: dict[str, str] = {}
         try:
             for orow in conn.execute(
@@ -499,19 +1466,21 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
             pass
 
         media_entries: list[tuple[int, str, str, str, str, str, str, str, str, float | None, str, bool]] = []
+        media_fid_by_mid: dict[str, str] = {}
         try:
             for mr in conn.execute(
                 """
                 SELECT m.id, m.project_id, m.workspace_id, m.modality, m.detector,
                        m.instrument_vendor, m.instrument_model, m.accelerating_kv, m.magnification,
                        m.verified_caption, m.inherited_caption, m.context_hint, m.ocr_text,
-                       m.provenance_tier, f.name
+                       m.provenance_tier, f.name, m.file_id
                 FROM media_assets m
                 JOIN files f ON f.id = m.file_id
                 WHERE f.is_excluded = 0;
                 """
             ).fetchall():
                 mid = str(mr[0])
+                media_fid_by_mid[mid] = str(mr[15])
                 md_pair = media_doc_map.get(mid)
                 if md_pair is None:
                     continue
@@ -543,11 +1512,153 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
         except sqlite3.OperationalError:
             pass
 
+        ent_idx = _load_entries_index(
+            conn,
+            proj_dom=proj_dom,
+            proj_name_by_id=proj_name_by_id,
+            file_doc_map=file_doc_map,
+            fid_to_idx=fid_to_idx,
+            doc_ids=doc_ids,
+            doc_meta_by_id=doc_meta_by_id,
+        )
+
+        # Preload lightweight graph-centrality, web_app bindings, file_decisions & multi-root paths (<15 ms once!)
+        user_verified_fids: set[str] = set()
+        user_rejected_fids: set[str] = set()
+        try:
+            for drow in conn.execute("SELECT file_id, review_state, adoption_state FROM file_decisions;").fetchall():
+                dfid = str(drow[0] or "")
+                drev = str(drow[1] or "").lower()
+                dad = str(drow[2] or "").lower()
+                if not dfid:
+                    continue
+                if dad in ("rejected", "rejected_noise", "withdrawn") or (drev == "rejected" and dad != "hidden_from_kr"):
+                    user_rejected_fids.add(dfid)
+                elif drev == "verified" and dad in ("submitted", "published", "adopted"):
+                    user_verified_fids.add(dfid)
+        except sqlite3.OperationalError:
+            pass
+
+        conv_cite_by_name: Counter[str] = Counter()
+        try:
+            for arow in conn.execute(
+                """
+                SELECT a.linked_paths_json, COALESCE(a.signal_score, 0.5), COALESCE(c.step_count, 1)
+                FROM conversation_anchors a
+                LEFT JOIN conversations c ON c.id = a.conversation_id
+                WHERE COALESCE(a.is_duplicate_branch, 0) = 0
+                  AND a.linked_paths_json IS NOT NULL
+                  AND a.linked_paths_json NOT IN ('', '[]');
+                """
+            ).fetchall():
+                try:
+                    lpaths = json.loads(str(arow[0]))
+                except Exception:
+                    continue
+                if not isinstance(lpaths, list):
+                    continue
+                cw = float(arow[1] or 0.5) * (1.0 + 0.2 * math.log1p(max(0, int(arow[2] or 0))))
+                for lp in lpaths:
+                    lps = str(lp).replace("\\", "/").strip().lower()
+                    if not lps:
+                        continue
+                    bn = lps.rsplit("/", 1)[-1]
+                    if "." in bn:
+                        conv_cite_by_name[bn] += cw
+                        st_c = _strip_revision_family_stem(bn)
+                        if len(st_c) >= 4:
+                            conv_cite_by_name[st_c] += cw * 0.5
+        except sqlite3.OperationalError:
+            pass
+
+        cross_deg_by_fid: Counter[str] = Counter()
+        cross_deg_by_pid: Counter[str] = Counter()
+        try:
+            for ker in conn.execute(
+                """
+                SELECT source_id, target_id, COALESCE(evidence_count, 1)
+                FROM knowledge_edges
+                WHERE invalid_at IS NULL AND source_kind = 'project' AND target_kind = 'project'
+                  AND edge_type != 'parent_child';
+                """
+            ).fetchall():
+                ec = max(1, int(ker[2] or 1))
+                cross_deg_by_pid[str(ker[0] or "")] += ec
+                cross_deg_by_pid[str(ker[1] or "")] += ec
+            for eer in conn.execute("SELECT source_kind, source_id FROM edge_evidence;").fetchall():
+                sk = str(eer[0] or "")
+                sid_e = str(eer[1] or "")
+                if sk == "conversation_file" and "->" in sid_e:
+                    cross_deg_by_fid[sid_e.split("->", 1)[1].strip()] += 1
+                elif sk == "shared_sha256" and ":" in sid_e:
+                    for part in sid_e.split(":")[1:]:
+                        if part.strip():
+                            cross_deg_by_fid[part.strip()] += 1
+                elif sk == "file" and sid_e:
+                    cross_deg_by_fid[sid_e] += 1
+        except sqlite3.OperationalError:
+            pass
+
+        media_embed_deg: Counter[str] = Counter()
+        try:
+            for mer in conn.execute(
+                "SELECT ma.file_id, COUNT(DISTINCT mo.container_file_id) FROM media_occurrences mo JOIN media_assets ma ON ma.id = mo.media_id GROUP BY ma.file_id;"
+            ).fetchall():
+                media_embed_deg[str(mer[0] or "")] = int(mer[1] or 0)
+        except sqlite3.OperationalError:
+            pass
+
+        webapp_fids: set[str] = set()
+        webapp_fid_by_wid: dict[str, str] = {}
+        webapp_title_to_fid: dict[str, str] = {}
+        try:
+            for wr in conn.execute(
+                "SELECT id, file_id, title FROM web_apps WHERE COALESCE(is_missing, 0) = 0;"
+            ).fetchall():
+                wid_a = str(wr[0] or "")
+                wfid = str(wr[1] or "")
+                wtit = str(wr[2] or "").strip().lower()
+                if wfid:
+                    webapp_fids.add(wfid)
+                    if wid_a:
+                        webapp_fid_by_wid[wid_a] = wfid
+                    if wtit:
+                        webapp_title_to_fid.setdefault(wtit, wfid)
+        except sqlite3.OperationalError:
+            pass
+
+        # Multi-root project configured roots (>=3 directory roots) so fallback `entry_title` aligns 1-to-1 with `/entries`
+        raw_roots_by_pid: dict[str, list[str]] = {}
+        try:
+            for ppr in conn.execute("SELECT project_id, rel_path FROM project_paths;").fetchall():
+                ppid = str(ppr[0] or "")
+                rp = str(ppr[1] or "").replace("\\", "/").strip("/")
+                if ppid and rp and not _fast_ext("", rp):
+                    raw_roots_by_pid.setdefault(ppid, []).append(rp)
+        except sqlite3.OperationalError:
+            pass
+        project_roots_by_pid: dict[str, list[tuple[str, str]]] = {}
+        for ppid, rlist in raw_roots_by_pid.items():
+            uniq_r = sorted(set(rlist), key=len, reverse=True)
+            if len(uniq_r) >= 3:
+                project_roots_by_pid[ppid] = [(rp.lower(), rp.rsplit("/", 1)[-1]) for rp in uniq_r]
+
         accel = {
             "count": rec_idx,
+            "_raw_file_count": raw_file_count,
+            "_raw_sdoc_count": raw_sdoc_count,
+            "file_cols": file_cols,
+            "proj_dom": proj_dom,
+            "proj_name_by_id": proj_name_by_id,
+            "proj_info_by_id": proj_info_by_id,
+            "file_doc_map": file_doc_map,
             "name_blob": name_blob,
             "name_starts": name_starts,
             "name_ends": name_ends,
+            "clean_name_blob": clean_name_blob,
+            "clean_name_starts": clean_name_starts,
+            "clean_name_ends": clean_name_ends,
+            "clean_orig_idx": clean_orig_idx,
             "dir_blob": dir_blob,
             "dir_starts": dir_starts,
             "dir_ends": dir_ends,
@@ -556,13 +1667,34 @@ def preload_search_accelerator(conn: sqlite3.Connection) -> dict[str, Any]:
             "file_dir_idx": file_dir_idx,
             "doc_ids": doc_ids,
             "flags": flags_arr,
+            "quality_flags": quality_flags,
+            "mtime_epochs": mtime_epochs,
+            "size_bytes_arr": size_bytes_arr,
             "fids": fids,
+            "fid_to_idx": fid_to_idx,
             "scopes": scopes,
+            "deliv_roles": deliv_roles,
+            "sha_by_idx": sha_by_idx,
+            "vg_by_idx": vg_by_idx,
             "by_ext": by_ext,
             "media_entries": media_entries,
+            "media_fid_by_mid": media_fid_by_mid,
+            "slide_info_by_sid": slide_info_by_sid,
             "doc_meta_by_id": doc_meta_by_id,
+            "user_verified_fids": user_verified_fids,
+            "user_rejected_fids": user_rejected_fids,
+            "conv_cite_by_name": conv_cite_by_name,
+            "cross_deg_by_fid": cross_deg_by_fid,
+            "cross_deg_by_pid": cross_deg_by_pid,
+            "media_embed_deg": media_embed_deg,
+            "webapp_fids": webapp_fids,
+            "webapp_fid_by_wid": webapp_fid_by_wid,
+            "webapp_title_to_fid": webapp_title_to_fid,
+            "project_roots_by_pid": project_roots_by_pid,
+            "role_cache": {},
+            **ent_idx,
         }
-        _SEARCH_ACCEL_CACHE[cache_key] = (time.monotonic(), accel)
+        _SEARCH_ACCEL_CACHE[cache_key] = (time.monotonic(), cur_dv, cur_tc, accel)
         return accel
 
 
@@ -571,10 +1703,28 @@ _VENDORED_NOISE_DIR_MARKERS_B: tuple[bytes, ...] = (
     b"/jre/",
     b"/jdk",
     b"site-packages",
+    b"dist-packages",
     b"node_modules",
     b".dist-info",
     b"/icons/",
     b"/deps/",
+    b"/_internal/",
+    b"/pytz/zoneinfo/",
+    b"/packages/",
+    b"/vendor/",
+    b"/release_stage_",
+    b"/release_verify_",
+    b"/win-unpacked/",
+    b"/staging/",
+    b"/backups/",
+    b"/backup/",
+    b"/logs/",
+    b"/dist/",
+    b"/.venv/",
+    b"/venv/",
+    b"/__pycache__/",
+    b"/.codex-build/",
+    b"/.tmp_pdfium/",
     b"/mobilesam/",
     b"poppler-",
 )
@@ -583,13 +1733,138 @@ _VENDORED_NOISE_DIR_MARKERS_S: tuple[str, ...] = (
     "/jre/",
     "/jdk",
     "site-packages",
+    "dist-packages",
     "node_modules",
     ".dist-info",
     "/icons/",
     "/deps/",
+    "/_internal/",
+    "/pytz/zoneinfo/",
+    "/packages/",
+    "/vendor/",
+    "/release_stage_",
+    "/release_verify_",
+    "/win-unpacked/",
+    "/staging/",
+    "/backups/",
+    "/backup/",
+    "/logs/",
+    "/dist/",
+    "/.venv/",
+    "/venv/",
+    "/__pycache__/",
+    "/.codex-build/",
+    "/.tmp_pdfium/",
     "/mobilesam/",
     "poppler-",
 )
+
+
+def _mem_entry_channel_ranks(
+    accel: dict[str, Any],
+    query: str,
+    sig: dict[str, Any],
+    *,
+    domain: str,
+    modality: str,
+    project_id: str | None,
+    limit: int = 40,
+    extra_phrases: list[str] | None = None,
+) -> tuple[dict[int, int], dict[int, str]]:
+    """Instant (<0.1 ms) in-memory search over persisted `project_entries` (title, summary, `human_note`)."""
+    rows: list[dict[str, Any]] = accel.get("entry_search_rows") or []
+    if not rows:
+        return {}, {}
+    mod_l = (modality or "all").lower().strip()
+    if mod_l not in ("all", "project", "doc", "code", "slide", "media", "data", "session"):
+        return {}, {}
+
+    q_clean = (query or "").strip().lower()
+    if not q_clean:
+        return {}, {}
+
+    dom_l = (domain or "all").lower().strip()
+    check_dom = dom_l != "all"
+    allowed_doms = ("research", "general", "coursework", "personal") if dom_l == "research" else (dom_l,)
+
+    terms = [
+        t.strip().lower()
+        for t in dict.fromkeys(
+            [q_clean]
+            + list(sig.get("orig_uni_tokens") or [])
+            + list(sig.get("synonym_tokens") or [])[:4]
+            + list(extra_phrases or [])[:4]
+        )
+        if len(t.strip()) >= 2
+    ][:12]
+    if not terms:
+        return {}, {}
+
+    scored: list[tuple[float, int, str]] = []
+    for er in rows:
+        if check_dom and er["domain"] not in allowed_doms:
+            continue
+        if project_id and er["project_id"] != project_id:
+            continue
+        if er["is_archived"]:
+            continue
+
+        title_low = er["title_low"]
+        note_low = er["note_low"]
+        hay_low = er["hay_low"]
+
+        sc = 0.0
+        if q_clean == title_low:
+            sc += 12.0
+        elif q_clean in title_low:
+            sc += 8.5
+        elif q_clean in note_low:
+            sc += 7.0
+        elif q_clean in hay_low:
+            sc += 5.5
+
+        matched = 0
+        for tk in terms[1:]:
+            if tk in title_low:
+                sc += 3.0
+                matched += 1
+            elif tk in note_low:
+                sc += 2.2
+                matched += 1
+            elif tk in hay_low:
+                sc += 1.4
+                matched += 1
+
+        if sc <= 0.0 and matched == 0:
+            continue
+
+        orig = er["origin"]
+        if orig == "human":
+            sc *= 1.28
+        elif orig == "agent":
+            sc *= 1.15
+        if er["is_verified"]:
+            sc *= 1.15
+        if er["is_pinned"]:
+            sc *= 1.18
+
+        scored.append((sc, int(er["target_did"]), str(er["entry_id"])))
+
+    if not scored:
+        return {}, {}
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    ranks: dict[int, int] = {}
+    did_to_entry_id: dict[int, str] = {}
+    rk = 1
+    for _, did, eid in scored:
+        if did not in ranks:
+            ranks[did] = rk
+            did_to_entry_id[did] = eid
+            rk += 1
+            if rk > int(limit):
+                break
+    return ranks, did_to_entry_id
 
 
 def _mem_filename_channel_ranks(
@@ -617,15 +1892,20 @@ def _mem_filename_channel_ranks(
     if accel["count"] == 0:
         return {}, False
 
-    dom_l = (domain or "research").lower().strip()
+    dom_l = (domain or "all").lower().strip()
     check_dom = dom_l != "all"
-    allowed_doms = ("research", "coursework", "personal") if dom_l == "research" else (dom_l,)
+    allowed_doms = ("research", "general", "coursework", "personal") if dom_l == "research" else (dom_l,)
     scopes = accel["scopes"]
     doc_ids = accel["doc_ids"]
     flags = accel["flags"]
+    qflags = accel["quality_flags"]
     name_blob: bytes = accel["name_blob"]
     name_starts = accel["name_starts"]
     name_ends = accel["name_ends"]
+    clean_name_blob: bytes = accel["clean_name_blob"]
+    clean_name_starts = accel["clean_name_starts"]
+    clean_name_ends = accel["clean_name_ends"]
+    clean_orig_idx = accel["clean_orig_idx"]
     dir_blob: bytes = accel["dir_blob"]
     dir_starts = accel["dir_starts"]
     dir_ends = accel["dir_ends"]
@@ -685,8 +1965,19 @@ def _mem_filename_channel_ranks(
             phrase_groups.append((ph_l.encode("utf-8", "ignore"), t_bytes, weight_mult))
 
     _add_phrase_group(q_clean, 1.0)
-    for syn_p in (sig.get("synonym_tokens") or []):
-        _add_phrase_group(str(syn_p), 0.94)
+    # Only expand single-token hyphen/alnum variants (`al6061` -> `al-6061`/`6061`) when query is single-token
+    # so multi-token queries (`ep450 stage2`) never lose their second term!
+    is_single_tok_q = len([p for p in re.split(r"[\s_\-]+", q_clean) if len(p) >= 2]) <= 1
+    if is_single_tok_q:
+        for av_p in (sig.get("alnum_variants") or [])[:3]:
+            _add_phrase_group(str(av_p), 0.97)
+    syn_toks = [str(s) for s in (sig.get("synonym_tokens") or [])]
+    # If query expanded 2+ English synonyms (e.g. `涂层`+`厚度` -> `coating`+`thickness`), add their combined phrase first!
+    en_syns = [s for s in syn_toks if s.isascii() and len(s) >= 4]
+    if len(en_syns) >= 2:
+        _add_phrase_group(f"{en_syns[0]} {en_syns[1]}", 0.95)
+    for syn_p in syn_toks:
+        _add_phrase_group(syn_p, 0.92)
     for ext_p in (extra_phrases or [])[:8]:
         _add_phrase_group(str(ext_p), 0.90)
 
@@ -694,52 +1985,145 @@ def _mem_filename_channel_ranks(
         return {}, False
 
     best_score_by_did: dict[int, float] = {}
+    primary_good_hits = 0
 
-    for ph_b, terms_b, w_mult in phrase_groups[:10]:
-        anchor_b = max(terms_b, key=len)
-        seen_idx: set[int] = set()
-        pos = name_blob.find(anchor_b, 0)
+    def _scan_name_buffer(
+        buf: bytes,
+        starts_arr: Any,
+        ends_arr: Any,
+        orig_idx_map: Any,
+        ph_b: bytes,
+        terms_b: list[bytes],
+        anchor_b: bytes,
+        w_mult: float,
+        is_primary_pg: bool,
+        is_short_asc_anchor: bool,
+        scan_cap: int,
+        seen_idx: set[int],
+    ) -> int:
+        good_added = 0
+        pos = buf.find(anchor_b, 0)
         scanned = 0
-        while pos != -1 and scanned < 120:
-            idx = bisect_right(name_starts, pos) - 1
-            n_end = name_ends[idx]
-            pos = name_blob.find(anchor_b, n_end + 1)
+        while pos != -1 and scanned < scan_cap:
+            b_idx = bisect_right(starts_arr, pos) - 1
+            n_end = ends_arr[b_idx]
+            pos = buf.find(anchor_b, n_end + 1)
+            idx = int(orig_idx_map[b_idx]) if orig_idx_map is not None else b_idx
             if idx in seen_idx or not _scope_ok(idx):
                 continue
-            nm_b = name_blob[name_starts[idx] : n_end]
+            nm_b = buf[starts_arr[b_idx] : n_end]
             pdir_b = dir_chunks_b[file_dir_idx[idx]]
             if len(terms_b) > 1:
                 if not all((tb in nm_b or tb in pdir_b) for tb in terms_b):
                     continue
             seen_idx.add(idx)
             scanned += 1
+
+            # Token boundary check for short ASCII (`NAS` != `Nassau`) AND pure numeric anchors (`6061` != `20260615`)
+            exact_boundary = True
+            if anchor_b.isdigit():
+                rel_p = nm_b.find(anchor_b)
+                if rel_p != -1:
+                    end_p = rel_p + len(anchor_b)
+                    ok_l = rel_p == 0 or not (48 <= nm_b[rel_p - 1] <= 57)
+                    ok_r = end_p >= len(nm_b) or not (48 <= nm_b[end_p] <= 57)
+                    if not (ok_l and ok_r):
+                        continue
+            elif is_short_asc_anchor:
+                rel_p = nm_b.find(anchor_b)
+                if rel_p != -1:
+                    end_p = rel_p + len(anchor_b)
+                    ok_l = rel_p == 0 or not (97 <= nm_b[rel_p - 1] <= 122 or 48 <= nm_b[rel_p - 1] <= 57)
+                    ok_r = end_p >= len(nm_b) or not (97 <= nm_b[end_p] <= 122 or 48 <= nm_b[end_p] <= 57)
+                    exact_boundary = ok_l and ok_r
+
             dot_i = nm_b.rfind(b".")
             if nm_b == ph_b or (dot_i > 0 and nm_b[:dot_i] == ph_b):
                 sc = 11.0
-            elif nm_b.startswith(ph_b) or nm_b.endswith(ph_b):
+            elif exact_boundary and (nm_b.startswith(ph_b) or nm_b.endswith(ph_b)):
                 sc = 8.8
-            elif ph_b in nm_b:
+            elif exact_boundary and ph_b in nm_b:
                 sc = 7.8
+            elif not exact_boundary and ph_b in nm_b:
+                sc = 3.2
             elif all(tb in nm_b for tb in terms_b):
                 sc = 7.0 + (0.6 if nm_b.startswith(terms_b[0]) else 0.0)
             else:
                 sc = 5.0
             fl = flags[idx]
+            qf = qflags[idx]
             if fl & 1:
                 sc += 1.15
+            if qf & _QF_VERIFIED_OR_SUBMITTED:
+                sc += 1.35
             sc += 0.22 * ((fl >> 1) & 3)
             sc -= min(0.45, 0.004 * len(nm_b))
             sc *= w_mult
-            if any(vm in pdir_b for vm in _VENDORED_NOISE_DIR_MARKERS_B):
-                sc *= 0.28
+            if qf & _QF_VENDORED:
+                sc *= 0.14
+            elif qf & _QF_JUNK_OR_REJECTED:
+                sc *= 0.16
+            elif (qf & _QF_REGENERABLE) and not (qf & _QF_VERIFIED_OR_SUBMITTED):
+                sc *= 0.45
+            elif (qf & _QF_VERSION_OR_DUP) and not (qf & _QF_VERIFIED_OR_SUBMITTED):
+                sc *= 0.55
+            elif any(vm in pdir_b for vm in _VENDORED_NOISE_DIR_MARKERS_B):
+                sc *= 0.16
+            elif is_primary_pg and exact_boundary:
+                good_added += 1
             did_i = int(doc_ids[idx])
             if sc > best_score_by_did.get(did_i, -1.0):
                 best_score_by_did[did_i] = sc
+        return good_added
 
-        if len(best_score_by_did) < 20:
+    min_clean_target = max(4, min(10, int(limit) // 2))
+    for pg_idx, (ph_b, terms_b, w_mult) in enumerate(phrase_groups[:4]):
+        # Skip scanning broad synonym phrases once primary query already found clean hits
+        if pg_idx >= 1 and (primary_good_hits >= 5 or len(best_score_by_did) >= 10):
+            break
+        anchor_b = max(terms_b, key=len)
+        is_short_asc_anchor = len(anchor_b) <= 3 and anchor_b.isascii()
+        seen_idx: set[int] = set()
+        scan_cap = 80 if pg_idx == 0 else 35
+
+        # Tier 1: L2-cache-resident clean non-vendored/non-junk/non-regenerable filename buffer (~7x faster!)
+        if clean_name_blob:
+            primary_good_hits += _scan_name_buffer(
+                clean_name_blob,
+                clean_name_starts,
+                clean_name_ends,
+                clean_orig_idx,
+                ph_b,
+                terms_b,
+                anchor_b,
+                w_mult,
+                pg_idx == 0,
+                is_short_asc_anchor,
+                scan_cap,
+                seen_idx,
+            )
+
+        # Tier 2: Full filename buffer fallback ONLY on the primary query when clean hits are sparse (<4)
+        if pg_idx == 0 and len(best_score_by_did) < min_clean_target:
+            primary_good_hits += _scan_name_buffer(
+                name_blob,
+                name_starts,
+                name_ends,
+                None,
+                ph_b,
+                terms_b,
+                anchor_b,
+                w_mult,
+                True,
+                is_short_asc_anchor,
+                min(scan_cap, 55),
+                seen_idx,
+            )
+
+        if pg_idx == 0 and len(best_score_by_did) < 8:
             d_pos = dir_blob.find(anchor_b, 0)
             d_scanned = 0
-            while d_pos != -1 and d_scanned < 20:
+            while d_pos != -1 and d_scanned < 12:
                 d_idx = bisect_right(dir_starts, d_pos) - 1
                 d_end = dir_ends[d_idx]
                 d_pos = dir_blob.find(anchor_b, d_end + 1)
@@ -754,9 +2138,14 @@ def _mem_filename_channel_ranks(
                         continue
                     seen_idx.add(idx)
                     fl = flags[idx]
+                    qf = qflags[idx]
                     sc = (3.2 + (1.15 if (fl & 1) else 0.0) + 0.22 * ((fl >> 1) & 3)) * w_mult
-                    if is_vend_dir:
-                        sc *= 0.28
+                    if is_vend_dir or (qf & _QF_VENDORED):
+                        sc *= 0.14
+                    elif qf & _QF_JUNK_OR_REJECTED:
+                        sc *= 0.16
+                    elif (qf & _QF_REGENERABLE) and not (qf & _QF_VERIFIED_OR_SUBMITTED):
+                        sc *= 0.45
                     did_i = int(doc_ids[idx])
                     if sc > best_score_by_did.get(did_i, -1.0):
                         best_score_by_did[did_i] = sc
@@ -791,7 +2180,7 @@ def _fts_channel_ranks(
         return {}
     if not has_narrow_scope:
         # Push `ORDER BY rank LIMIT` directly inside FTS5 before joining `search_docs` (6x faster on broad terms!)
-        inner_lim = max(int(limit) * 2, 160)
+        inner_lim = max(int(limit) * 2, 100)
         sql = f"""
             SELECT s.doc_id
             FROM (
@@ -835,7 +2224,7 @@ def _optional_module_on(name: str, settings: dict[str, Any] | None = None) -> bo
 
 def get_vector_status(conn: sqlite3.Connection) -> dict[str, Any]:
     """Return honest vector search configuration & index coverage status (<0.01 ms cached)."""
-    settings = load_settings()
+    settings = _get_cached_settings()
     fastembed_on = _optional_module_on("fastembed", settings)
     configured = bool(fastembed_on and settings.get("enable_embeddings", False))
     ck = (_conn_db_cache_key(conn), configured)
@@ -884,7 +2273,7 @@ def _vec_channel_ranks(
     limit: int = 40,
 ) -> dict[int, int]:
     """Optional Tier-2 `docs_vec` cosine channel (strictly gated by `optional_modules.fastembed` & `enable_embeddings`)."""
-    settings = load_settings()
+    settings = _get_cached_settings()
     if not _optional_module_on("fastembed", settings) or not bool(settings.get("enable_embeddings", False)):
         return {}
 
@@ -977,9 +2366,9 @@ def _media_channel_ranks(
     if not entries:
         return {}
 
-    dom_l = (domain or "research").lower().strip()
+    dom_l = (domain or "all").lower().strip()
     check_dom = dom_l != "all"
-    allowed_mdoms = ("research", "coursework", "personal") if dom_l == "research" else (dom_l,)
+    allowed_mdoms = ("research", "general", "coursework", "personal") if dom_l == "research" else (dom_l,)
 
     scored_docs: list[tuple[float, int]] = []
     for mdid, mdom, mpid, mwid, mod_r, det_l, inst_l, cap_l, name_l, kv_f, mag_l, has_prov in entries:
@@ -1031,13 +2420,32 @@ def _media_channel_ranks(
 
 _RE_MD_LINK = re.compile(r"\[([^\]]+)\]\((?:file:///|https?://|conversation://|codex://)[^)]+\)")
 _RE_MD_NOISE = re.compile(r"(?:<!--.*?-->|[*_`~]+|^\s{0,3}#{1,6}\s+|\s*---+\s*)", re.MULTILINE | re.DOTALL)
+_RE_FAST_WS = re.compile(r"\s+")
 _RE_SCRATCH_NAME = re.compile(r"^(?:candidate|log_only|round_only)\.pptx$|_smoke\.pptx$", re.IGNORECASE)
 
 
 def _clean_snippet_text(text: str) -> str:
     if not text:
         return ""
-    return clean_anchor_text(text, max_len=2400, preserve_newlines=False)
+    s = str(text)
+    if (
+        len(s) <= 260
+        and "\n" not in s
+        and "\r" not in s
+        and "[" not in s
+        and "#" not in s
+        and "*" not in s
+        and "`" not in s
+        and "<" not in s
+    ):
+        return s.strip()
+    if len(s) > 1200:
+        s = s[:1200]
+    if "](" in s:
+        s = _RE_MD_LINK.sub(r"\1", s)
+    if any(ch in s for ch in ("*", "_", "`", "~", "#", "<!--", "---")):
+        s = _RE_MD_NOISE.sub(" ", s)
+    return _RE_FAST_WS.sub(" ", s).strip()
 
 
 def _find_token_pos(tok: str, text: str, start_at: int = 0, text_low: str | None = None) -> int:
@@ -1127,16 +2535,22 @@ def extract_match_locations(
     raw_body = str(body or "")
     raw_abs = str(abstract or "")
 
-    # Pre-index [p.N], [Slide N], and Sheet [Name] offsets in raw_body
-    pdf_pages: list[tuple[int, int]] = [
-        (m.start(), int(m.group(1))) for m in _RE_PDF_PAGE_TAG.finditer(raw_body)
-    ]
-    ppt_slides: list[tuple[int, int]] = [
-        (m.start(), int(m.group(1))) for m in _RE_PPT_SLIDE_TAG.finditer(raw_body)
-    ]
-    xlsx_sheets: list[tuple[int, str]] = [
-        (m.start(), m.group(1).strip()) for m in _RE_SHEET_TAG.finditer(raw_body)
-    ]
+    # Pre-index [p.N], [Slide N], and Sheet [Name] offsets ONLY for matching extensions (avoids regex scans on code/md!)
+    pdf_pages: list[tuple[int, int]] = (
+        [(m.start(), int(m.group(1))) for m in _RE_PDF_PAGE_TAG.finditer(raw_body)]
+        if (ext_l == ".pdf" and "[p." in raw_body)
+        else []
+    )
+    ppt_slides: list[tuple[int, int]] = (
+        [(m.start(), int(m.group(1))) for m in _RE_PPT_SLIDE_TAG.finditer(raw_body)]
+        if (ext_l in (".pptx", ".ppt") and "[Slide" in raw_body)
+        else []
+    )
+    xlsx_sheets: list[tuple[int, str]] = (
+        [(m.start(), m.group(1).strip()) for m in _RE_SHEET_TAG.finditer(raw_body)]
+        if (ext_l in (".xlsx", ".xls") and "Sheet" in raw_body)
+        else []
+    )
 
     def _resolve_label_at(pos: int, in_body: bool) -> tuple[str, int | None, int | None, int | None, int | None]:
         # Returns (label, page, line, slide_val, step_val)
@@ -1227,8 +2641,9 @@ def extract_match_locations(
                 continue
             prefix = "…" if win_s > 0 else ""
             suffix = "…" if win_e < len(raw_body) else ""
+            frag_clean_low = frag_clean.lower()
             matched_here = [
-                t for t in cand_terms[:10] if _token_matches_text(t, frag_clean)
+                t for t in cand_terms[:8] if _find_token_pos(t, frag_clean, 0, frag_clean_low) != -1
             ][:5]
             lbl, pg_v, ln_v, sl_v, st_v = _resolve_label_at(pos, True)
             locations.append(
@@ -1246,7 +2661,8 @@ def extract_match_locations(
     # Fallback to abstract/title match if body had no direct match (e.g. filename/metadata hit)
     if not locations:
         fallback_src = f"{title} — {raw_abs}".strip(" —")
-        matched_fb = [t for t in cand_terms[:10] if _token_matches_text(t, fallback_src)][:5]
+        fb_low = fallback_src.lower()
+        matched_fb = [t for t in cand_terms[:8] if _find_token_pos(t, fallback_src, 0, fb_low) != -1][:5]
         if matched_fb and fallback_src:
             lbl, pg_v, ln_v, sl_v, st_v = _resolve_label_at(0, False)
             locations.append(
@@ -1275,34 +2691,42 @@ def extract_match_locations(
 
 def _make_snippet(title: str, abstract: str, body: str, tokens: list[str], max_len: int = 240) -> str:
     """Build a crisp Markdown-cleaned snippet centered (±120 chars) around the best matched keyword."""
-    cleaned_body = _clean_snippet_text(body)
-    cleaned_abs = _clean_snippet_text(abstract)
-    cleaned_title = _clean_snippet_text(title)
-
-    # Order tokens: prioritize alloy/numeric & longer distinctive tokens first
     ordered_toks = sorted(
         [t for t in dict.fromkeys(tokens) if len(t.strip()) >= 2],
         key=lambda t: (1 if t.isdigit() else 0, len(t)),
         reverse=True,
-    )
+    )[:8]
 
-    # Prefer body if a query token matches inside body; otherwise abstract/title
-    source = cleaned_body or cleaned_abs or cleaned_title
+    # Locate match window on raw body FIRST so we only clean ~400 chars instead of 16,000 chars!
+    raw_body = str(body or "")
+    raw_abs = str(abstract or "")
+    source = ""
     best_pos = -1
-    if cleaned_body:
+    if raw_body:
+        body_low = raw_body.lower()
         for tok in ordered_toks:
-            pos = _find_token_pos(tok, cleaned_body)
+            pos = _find_token_pos(tok, raw_body, 0, body_low)
+            if pos != -1:
+                win_s = max(0, pos - 180)
+                win_e = min(len(raw_body), pos + 240)
+                source = _clean_snippet_text(raw_body[win_s:win_e])
+                best_pos = _find_token_pos(tok, source) if source else -1
+                if win_s > 0 and source and not source.startswith("…"):
+                    source = "…" + source
+                break
+        if not source:
+            source = _clean_snippet_text(raw_body[:420])
+    if not source and raw_abs:
+        cleaned_abs = _clean_snippet_text(raw_abs)
+        abs_low = cleaned_abs.lower()
+        for tok in ordered_toks:
+            pos = _find_token_pos(tok, cleaned_abs, 0, abs_low)
             if pos != -1:
                 best_pos = pos
-                source = cleaned_body
                 break
-    if best_pos == -1 and cleaned_abs:
-        for tok in ordered_toks:
-            pos = _find_token_pos(tok, cleaned_abs)
-            if pos != -1:
-                best_pos = pos
-                source = cleaned_abs
-                break
+        source = cleaned_abs
+    if not source:
+        source = _clean_snippet_text(title)
     if not source:
         return ""
     if len(source) <= max_len:
@@ -1315,7 +2739,6 @@ def _make_snippet(title: str, abstract: str, body: str, tokens: list[str], max_l
     end = min(len(source), start + max_len - 2)
     if end - start < max_len - 2:
         start = max(0, end - (max_len - 2))
-    # Snap nicely to whitespace when nearby
     if start > 0:
         sp = source.find(" ", start, min(len(source), start + 18))
         if sp != -1 and sp < best_pos:
@@ -1376,8 +2799,60 @@ def _map_search_modality(entity_kind: str, raw_modality: str) -> str:
     return "doc"
 
 
+def _fast_file_role_and_summary(
+    fmeta: Any,
+    fid: str | None,
+    accel: dict[str, Any],
+) -> tuple[str, str, str]:
+    """Resolve `(deliverable_role, role_badge, human_summary)` with O(1) cache & zero disk stat calls on warm DBs."""
+    role_cache = accel.get("role_cache")
+    if role_cache is None:
+        role_cache = {}
+        accel["role_cache"] = role_cache
+    if fid and fid in role_cache:
+        return role_cache[fid]
+
+    # Fast path: use already-materialized DB columns when available (avoids load_taxonomy_profile() stat syscalls!)
+    drole_db = ""
+    hsum_db = ""
+    ola_db = ""
+    try:
+        keys = fmeta.keys() if hasattr(fmeta, "keys") else ()
+        if "deliverable_role" in keys:
+            drole_db = str(fmeta["deliverable_role"] or "").strip()
+        if "human_summary" in keys:
+            hsum_db = str(fmeta["human_summary"] or "").strip()
+        if "one_line_abstract" in keys:
+            ola_db = str(fmeta["one_line_abstract"] or "").strip()
+    except Exception:
+        pass
+
+    if drole_db and drole_db in ROLE_BADGE_MAP:
+        best_sum = hsum_db or ola_db
+        if best_sum and "(已索引" not in best_sum:
+            res = (drole_db, ROLE_BADGE_MAP[drole_db], best_sum[:220])
+            if fid:
+                if len(role_cache) > 8192:
+                    role_cache.clear()
+                role_cache[fid] = res
+            return res
+
+    res = infer_file_role_and_summary(fmeta)
+    if fid:
+        if len(role_cache) > 8192:
+            role_cache.clear()
+        role_cache[fid] = res
+    return res
+
+
+def _normalize_session_dedup_title(title: str) -> str:
+    clean = _RE_SESSION_DUP_SUFFIX_S.sub("", (title or "").strip().lower())
+    clean = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", clean).strip()
+    return clean[:48].strip()
+
+
 # ---------------------------------------------------------------------------
-# Stage-1 Instant Local Search (< 20 ms)
+# Stage-1 Instant Local Search (< 5 ms Entry-Grouped & Deduplicated)
 # ---------------------------------------------------------------------------
 
 
@@ -1388,12 +2863,13 @@ def stage1_local_search(
     modality: str = "all",
     project_id: str | None = None,
     workspace_id: str | None = None,
-    domain: str = "research",
+    domain: str = "all",
     limit: int = 20,
     extra_tokens: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run <20ms Dual-FTS5 + optional sqlite-vec + media 4-channel weighted RRF search."""
+    """Run <5 ms Entry-Grouped Dual-FTS5 + In-Memory Filename/Entry + Media + Optional Vec RRF search."""
     t0 = time.perf_counter()
+    now_ts = time.time()
     sig = extract_query_signals(query)
     uni_tokens = list(sig["uni_tokens"])
     tri_terms = list(sig["tri_terms"])
@@ -1416,11 +2892,13 @@ def stage1_local_search(
         workspace_id=workspace_id,
     )
 
+    accel_main = preload_search_accelerator(conn)
     channels_used: list[str] = []
-    cand_limit = max(60, int(limit) * 4)
+    # Widen pre-collapse candidate pool so collapsing duplicates/versions/entries still fills `limit` cleanly
+    cand_limit = max(50, int(limit) * 4)
     has_narrow_scope = bool(project_id or workspace_id or (modality and modality.lower() not in ("all", "")))
 
-    # Channel 0: Everything-class (<2 ms) in-memory filename & relative-path accelerator across all 78,251 files!
+    # Channel 0: Everything-class (<1 ms) in-memory filename & relative-path accelerator
     r_fname, is_pure_ext_q = _mem_filename_channel_ranks(
         conn,
         query,
@@ -1435,9 +2913,27 @@ def stage1_local_search(
     if r_fname:
         channels_used.append("filename_mem")
 
-    # Channel 1: docs_fts_uni (strictly AND only raw user query tokens `orig_uni_tokens`; OR across synonyms & extra_tokens!)
+    # Channel 0b: Instant (<0.1 ms) in-memory Human/Agent curated `project_entries` (title + summary + human_note)
+    r_entry: dict[int, int] = {}
+    entry_did_map: dict[int, str] = {}
+    if not is_pure_ext_q:
+        r_entry, entry_did_map = _mem_entry_channel_ranks(
+            accel_main,
+            query,
+            sig,
+            domain=domain,
+            modality=modality,
+            project_id=project_id,
+            limit=max(40, int(limit) * 2),
+            extra_phrases=extra_tokens,
+        )
+        if r_entry:
+            channels_used.append("entry_mem")
+
+    # Channel 1: docs_fts_uni (strictly AND raw user query tokens + hyphen-split scientific pairs; OR across synonyms!)
     r_uni: dict[int, int] = {}
     orig_uni_tokens = list(sig.get("orig_uni_tokens") or [])
+    split_and_pairs = list(sig.get("split_and_pairs") or [])
     quoted_orig_uni = [] if is_pure_ext_q else [_quote_fts_term(t) for t in orig_uni_tokens if _quote_fts_term(t)]
     quoted_uni = [] if is_pure_ext_q else [_quote_fts_term(t) for t in uni_tokens if _quote_fts_term(t)]
     if quoted_uni:
@@ -1452,6 +2948,26 @@ def stage1_local_search(
                 has_narrow_scope=has_narrow_scope,
             )
             r_uni.update(and_ranks)
+        # Hyphen-agnostic scientific AND rescue ONLY on single-token queries (`al6061` -> `"al" AND "6061"`)
+        # so multi-token queries (`ep450 stage2`) never flood with partial matches missing `stage2`!
+        if len(r_uni) < limit and split_and_pairs and len(quoted_orig_uni) <= 1:
+            for sp_pfx, sp_num in split_and_pairs[:2]:
+                q_p = _quote_fts_term(sp_pfx)
+                q_n = _quote_fts_term(sp_num)
+                if q_p and q_n:
+                    sp_ranks = _fts_channel_ranks(
+                        conn,
+                        "docs_fts_uni",
+                        f"{q_p} AND {q_n}",
+                        where_sql,
+                        where_params,
+                        limit=cand_limit,
+                        has_narrow_scope=has_narrow_scope,
+                    )
+                    off_sp = len(r_uni)
+                    for doc_id, rk in sp_ranks.items():
+                        if doc_id not in r_uni:
+                            r_uni[doc_id] = off_sp + rk
         if len(r_uni) < limit:
             or_ranks = _fts_channel_ranks(
                 conn,
@@ -1469,22 +2985,28 @@ def stage1_local_search(
     if r_uni:
         channels_used.append("fts_uni")
 
-    # Channel 2: docs_fts_tri (unspaced CJK phrases always; ASCII trigrams only when filename_mem + fts_uni are sparse!)
+    # Channel 2: docs_fts_tri (only when filename_mem + fts_uni are sparse or unspaced CJK needs trigram rescue!)
     r_tri: dict[int, int] = {}
-    need_ascii_tri = (len(r_uni) + len(r_fname)) < int(limit)
-    orig_cjk_tri = [
-        _quote_fts_term(t)
-        for t in orig_uni_tokens
-        if len(t.strip()) >= 3 and not t.isascii() and _quote_fts_term(t)
-    ]
+    combined_stage0 = len(r_uni) + len(r_fname)
+    need_tri = combined_stage0 < max(int(limit) * 2, 24)
+    need_ascii_tri = combined_stage0 < int(limit)
+    orig_cjk_tri = (
+        [
+            _quote_fts_term(t)
+            for t in orig_uni_tokens
+            if len(t.strip()) >= 3 and not t.isascii() and _quote_fts_term(t)
+        ]
+        if need_tri
+        else []
+    )
     quoted_tri = (
         []
-        if is_pure_ext_q
+        if (is_pure_ext_q or not need_tri)
         else [
             _quote_fts_term(t)
             for t in tri_terms
             if len(t.strip()) >= 3
-            and (need_ascii_tri or not t.isascii())
+            and (need_ascii_tri or (not t.isascii() and t in orig_uni_tokens))
             and _quote_fts_term(t)
         ]
     )
@@ -1525,7 +3047,7 @@ def stage1_local_search(
     # Channel 4: Preloaded in-memory media/instrument/provenance recall channel (<0.6 ms!)
     r_media = (
         {}
-        if is_pure_ext_q
+        if (is_pure_ext_q or (modality.lower() == "all" and (len(r_fname) + len(r_uni)) >= max(int(limit) * 3, 40)))
         else _media_channel_ranks(
             conn,
             query,
@@ -1540,8 +3062,8 @@ def stage1_local_search(
     if r_media:
         channels_used.append("media_direct")
 
-    # Fallback substring LIKE on search_docs if all 5 channels returned 0 (e.g. very short 2-char body-only CJK)
-    if not r_fname and not r_uni and not r_tri and not r_vec and not r_media and query.strip():
+    # Fallback substring LIKE on search_docs if all channels returned 0 (e.g. very short 2-char body-only CJK)
+    if not r_fname and not r_entry and not r_uni and not r_tri and not r_vec and not r_media and query.strip():
         like_pat = f"%{query.strip()}%"
         rows = conn.execute(
             f"""
@@ -1559,7 +3081,14 @@ def stage1_local_search(
         if r_uni:
             channels_used.append("substring_fallback")
 
-    all_doc_ids = set(r_fname.keys()) | set(r_uni.keys()) | set(r_tri.keys()) | set(r_vec.keys()) | set(r_media.keys())
+    all_doc_ids = (
+        set(r_fname.keys())
+        | set(r_entry.keys())
+        | set(r_uni.keys())
+        | set(r_tri.keys())
+        | set(r_vec.keys())
+        | set(r_media.keys())
+    )
     if not all_doc_ids:
         return {
             "stage1_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1568,22 +3097,55 @@ def stage1_local_search(
             "hits": [],
         }
 
-    # Prioritize top-ranked candidates across channels before capping at 160 (use preloaded `doc_meta_by_id` in <0.05 ms!)
+    # Prioritize top-ranked candidates across all 6 channels before capping at 180 (pure RAM lookup!)
     ordered_cand_ids = sorted(
         all_doc_ids,
         key=lambda d: min(
+            r_entry.get(d, 9999),
             r_fname.get(d, 9999),
             r_uni.get(d, 9999),
             r_tri.get(d, 9999),
             r_vec.get(d, 9999),
             r_media.get(d, 9999),
         ),
-    )[:160]
+    )[:180]
     real_doc_ids = [d for d in ordered_cand_ids if d < SYNTH_DOC_ID_BASE]
-    synth_doc_ids = [d for d in ordered_cand_ids if d >= SYNTH_DOC_ID_BASE]
+    synth_file_dids = [d for d in ordered_cand_ids if SYNTH_DOC_ID_BASE <= d < SYNTH_ENTRY_DOC_ID_BASE]
+    synth_entry_dids = [d for d in ordered_cand_ids if d >= SYNTH_ENTRY_DOC_ID_BASE]
 
-    accel_main = preload_search_accelerator(conn)
     preloaded_doc_meta: dict[int, dict[str, Any]] = accel_main["doc_meta_by_id"]
+    accel_fids: list[str] = accel_main["fids"]
+    fid_to_idx: dict[str, int] = accel_main["fid_to_idx"]
+    qflags_arr = accel_main["quality_flags"]
+    flags_arr = accel_main["flags"]
+    mtime_epochs = accel_main["mtime_epochs"]
+    size_bytes_arr = accel_main["size_bytes_arr"]
+    scopes_arr = accel_main["scopes"]
+    name_blob: bytes = accel_main["name_blob"]
+    name_starts = accel_main["name_starts"]
+    name_ends = accel_main["name_ends"]
+    dir_chunks_b: list[bytes] = accel_main["dir_chunks_b"]
+    file_dir_idx = accel_main["file_dir_idx"]
+    sha_by_idx: dict[int, str] = accel_main["sha_by_idx"]
+    vg_by_idx: dict[int, str] = accel_main["vg_by_idx"]
+    deliv_roles: list[str] = accel_main["deliv_roles"]
+    proj_name_by_id: dict[str, str] = accel_main["proj_name_by_id"]
+    slide_info_by_sid: dict[str, tuple[str, int]] = accel_main["slide_info_by_sid"]
+    media_fid_by_mid: dict[str, str] = accel_main["media_fid_by_mid"]
+    entries_by_id: dict[str, dict[str, Any]] = accel_main["entries_by_id"]
+    file_to_entry_id: dict[str, str] = accel_main["file_to_entry_id"]
+    session_to_entry_id: dict[str, str] = accel_main["session_to_entry_id"]
+    entry_search_rows: list[dict[str, Any]] = accel_main["entry_search_rows"]
+    user_verified_fids: set[str] = accel_main["user_verified_fids"]
+    user_rejected_fids: set[str] = accel_main["user_rejected_fids"]
+    conv_cite_by_name: Counter[str] = accel_main["conv_cite_by_name"]
+    cross_deg_by_fid: Counter[str] = accel_main["cross_deg_by_fid"]
+    cross_deg_by_pid: Counter[str] = accel_main["cross_deg_by_pid"]
+    media_embed_deg: Counter[str] = accel_main["media_embed_deg"]
+    webapp_fids: set[str] = accel_main["webapp_fids"]
+    webapp_fid_by_wid: dict[str, str] = accel_main["webapp_fid_by_wid"]
+    webapp_title_to_fid: dict[str, str] = accel_main["webapp_title_to_fid"]
+    project_roots_by_pid: dict[str, list[tuple[str, str]]] = accel_main["project_roots_by_pid"]
 
     docs_by_id: dict[int, Any] = {}
     uncached_real_ids: list[int] = []
@@ -1611,63 +3173,98 @@ def stage1_local_search(
         for r in doc_rows:
             docs_by_id[int(r["doc_id"])] = r
 
-    synth_files_preloaded: dict[str, sqlite3.Row] = {}
-    if synth_doc_ids:
-        accel = preload_search_accelerator(conn)
-        accel_fids = accel["fids"]
-        fid_to_sdid: dict[str, int] = {}
-        for sdid in synth_doc_ids:
-            f_idx = sdid - SYNTH_DOC_ID_BASE
-            if 0 <= f_idx < len(accel_fids):
-                fid_to_sdid[accel_fids[f_idx]] = sdid
-        if fid_to_sdid:
-            s_fids = list(fid_to_sdid.keys())
-            ph_sf = ",".join("?" for _ in s_fids)
-            for fr in conn.execute(
-                f"""
-                SELECT f.id, f.workspace_id, f.project_id, f.name, f.parent_dir, f.rel_path, f.abs_path,
-                       f.ext, f.size_bytes, f.archetype, f.modality, f.verification_tier, f.verify_weight,
-                       f.is_canonical, f.one_line_abstract, f.metadata_json, f.origin,
-                       f.review_state, f.version_state, f.adoption_state, f.mtime_iso,
-                       p.name AS project_name, COALESCE(p.domain, 'research') AS proj_domain
-                FROM files f
-                LEFT JOIN projects p ON p.id = f.project_id
-                WHERE f.id IN ({ph_sf}) AND f.is_excluded = 0;
-                """,
-                s_fids,
+    # Build lightweight in-RAM candidate records for synth file hits (ZERO SQL before collapse!)
+    for sdid in synth_file_dids:
+        f_idx = sdid - SYNTH_DOC_ID_BASE
+        if not (0 <= f_idx < len(accel_fids)):
+            continue
+        fid_s = accel_fids[f_idx]
+        dom_s, mod_s, pid_s, wid_s = scopes_arr[f_idx]
+        nm_s = name_blob[name_starts[f_idx] : name_ends[f_idx]].decode("utf-8", "ignore")
+        pdir_s = dir_chunks_b[file_dir_idx[f_idx]].decode("utf-8", "ignore")
+        rel_s = f"{pdir_s}/{nm_s}" if pdir_s else nm_s
+        fl_i = flags_arr[f_idx]
+        ep_i = float(mtime_epochs[f_idx])
+        upd_s = (
+            datetime.fromtimestamp(ep_i, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if ep_i > 0.0
+            else ""
+        )
+        docs_by_id[sdid] = {
+            "doc_id": sdid,
+            "entity_kind": "file",
+            "entity_id": fid_s,
+            "workspace_id": wid_s,
+            "project_id": pid_s,
+            "domain": dom_s,
+            "modality": mod_s,
+            "title": nm_s,
+            "subtitle": pdir_s,
+            "abstract": "",
+            "rel_path": rel_s,
+            "abs_path": "",
+            "verify_weight": round(((fl_i >> 1) & 3) / 3.0, 3),
+            "is_canonical": int(fl_i & 1),
+            "updated_at": upd_s,
+            "project_name": proj_name_by_id.get(pid_s) if pid_s else None,
+            "_synth_fidx": f_idx,
+        }
+
+    # Build lightweight in-RAM records for matched file-less persisted `project_entries`
+    for edid in synth_entry_dids:
+        e_idx = edid - SYNTH_ENTRY_DOC_ID_BASE
+        if not (0 <= e_idx < len(entry_search_rows)):
+            continue
+        ent_id_s = str(entry_search_rows[e_idx]["entry_id"])
+        ent_obj = entries_by_id.get(ent_id_s)
+        if ent_obj is None:
+            continue
+        pid_e = str(ent_obj["project_id"] or "")
+        docs_by_id[edid] = {
+            "doc_id": edid,
+            "entity_kind": "project",
+            "entity_id": pid_e or ent_id_s,
+            "workspace_id": "",
+            "project_id": pid_e,
+            "domain": ent_obj["domain"],
+            "modality": "project",
+            "title": ent_obj["title"],
+            "subtitle": ent_obj["human_note"] or ent_obj["summary"],
+            "abstract": ent_obj["summary"] or ent_obj["human_note"],
+            "rel_path": "",
+            "abs_path": "",
+            "verify_weight": 0.95 if (ent_obj["is_verified"] or ent_obj["origin"] == "human") else 0.80,
+            "is_canonical": 1,
+            "updated_at": str(ent_obj["latest_mtime_iso"] or ""),
+            "project_name": ent_obj.get("project_name"),
+            "_synth_entry_id": ent_id_s,
+        }
+
+    # Pre-resolve anchor -> (conversation_id, agent) in 1 tiny batch so conversation+anchor hits collapse cleanly!
+    prelim_anchor_ids = [
+        str(dm["entity_id"]) for dm in docs_by_id.values() if str(dm["entity_kind"]) == "anchor"
+    ]
+    pre_anchor_conv: dict[str, tuple[str, str]] = {}
+    if prelim_anchor_ids:
+        ph_pa = ",".join("?" for _ in prelim_anchor_ids)
+        try:
+            for ar in conn.execute(
+                f"SELECT id, conversation_id, agent FROM conversation_anchors WHERE id IN ({ph_pa});",
+                prelim_anchor_ids,
             ).fetchall():
-                fid_s = str(fr["id"])
-                synth_files_preloaded[fid_s] = fr
-                sdid = fid_to_sdid[fid_s]
-                docs_by_id[sdid] = {
-                    "doc_id": sdid,
-                    "entity_kind": "file",
-                    "entity_id": fid_s,
-                    "workspace_id": fr["workspace_id"],
-                    "project_id": fr["project_id"],
-                    "domain": fr["proj_domain"],
-                    "modality": fr["modality"],
-                    "title": fr["name"],
-                    "subtitle": fr["parent_dir"],
-                    "abstract": fr["one_line_abstract"],
-                    "body": "",
-                    "body_full_len": 0,
-                    "rel_path": fr["rel_path"],
-                    "abs_path": fr["abs_path"],
-                    "verify_weight": fr["verify_weight"],
-                    "is_canonical": fr["is_canonical"],
-                    "updated_at": fr["mtime_iso"],
-                    "project_name": fr["project_name"],
-                }
+                pre_anchor_conv[str(ar[0])] = (str(ar[1] or ""), str(ar[2] or ""))
+        except sqlite3.OperationalError:
+            pass
 
     # Seed top-3 hits for 1-hop knowledge_edges proximity boost
     prelim: list[tuple[float, int]] = []
     for did in docs_by_id:
         s_rrf = (
-            (1.45 / (_RRF_K + r_fname[did]) if did in r_fname else 0.0)
-            + (1.2 / (_RRF_K + r_uni[did]) if did in r_uni else 0.0)
-            + (1.0 / (_RRF_K + r_tri[did]) if did in r_tri else 0.0)
-            + (1.0 / (_RRF_K + r_vec[did]) if did in r_vec else 0.0)
+            (1.50 / (_RRF_K + r_entry[did]) if did in r_entry else 0.0)
+            + (1.45 / (_RRF_K + r_fname[did]) if did in r_fname else 0.0)
+            + (1.20 / (_RRF_K + r_uni[did]) if did in r_uni else 0.0)
+            + (1.00 / (_RRF_K + r_tri[did]) if did in r_tri else 0.0)
+            + (1.00 / (_RRF_K + r_vec[did]) if did in r_vec else 0.0)
             + (0.95 / (_RRF_K + r_media[did]) if did in r_media else 0.0)
         )
         prelim.append((s_rrf, did))
@@ -1677,16 +3274,26 @@ def stage1_local_search(
     seed_entities = [str(docs_by_id[did]["entity_id"]) for _, did in prelim[:3]]
     hop1_neighbors = _compute_hop1_proximity(conn, seed_projects, seed_entities)
 
-    # Final 5-channel weighted RRF × graph proximity × verification tie-breaker × Everything-grade filename precision boost
-    q_lower = query.strip().lower()
+    # Hybrid A+B Scoring: 6-channel RRF × Query-Anchor Coverage × Bounded Graph-Centrality Prior [0.72, 1.42] × Quality
+    q_clean_str = query.strip()
+    q_lower = q_clean_str.lower()
+    q_is_short_asc = len(q_lower) <= 3 and q_lower.isascii()
     q_parts_low = [p for p in q_lower.split() if len(p) >= 2]
+    alnum_variants_l = list(sig.get("alnum_variants") or [])
+    q_wants_runtime_noise = bool(_RE_RUNTIME_NOISE_INTENT.search(q_clean_str))
     numeric_q_tokens = [t for t in dict.fromkeys(uni_tokens + alloy_tokens) if t.isdigit() and len(t) >= 3]
     non_numeric_q_tokens = [t for t in dict.fromkeys(uni_tokens + tri_terms) if not t.isdigit() and len(t) >= 2]
-    scored_hits: list[tuple[float, int, list[str]]] = []
+    scored_hits: list[tuple[float, int, list[str], dict[str, Any]]] = []
 
     for base_rrf, did in prelim:
         row = docs_by_id[did]
+        ek = str(row["entity_kind"])
+        eid = str(row["entity_id"])
+        pid = str(row["project_id"] or "")
+
         ch_list: list[str] = []
+        if did in r_entry:
+            ch_list.append("entry_mem")
         if did in r_fname:
             ch_list.append("filename_mem")
         if did in r_uni:
@@ -1706,14 +3313,72 @@ def stage1_local_search(
         hay_head_low = hay_head.lower()
 
         # Reject date-substring false positives (e.g. '20260612' trigram-matching a 4-digit code)
-        if numeric_q_tokens and did not in r_fname and did not in r_uni and did not in r_vec and did not in r_media:
+        if (
+            numeric_q_tokens
+            and did not in r_fname
+            and did not in r_entry
+            and did not in r_uni
+            and did not in r_vec
+            and did not in r_media
+        ):
             has_num_boundary = any(_find_token_pos(nt, hay_head, 0, hay_head_low) != -1 for nt in numeric_q_tokens)
             has_other_match = any(_find_token_pos(ot, hay_head, 0, hay_head_low) != -1 for ot in non_numeric_q_tokens)
             if not has_num_boundary and not has_other_match:
                 continue
 
-        pid = str(row["project_id"] or "")
-        eid = str(row["entity_id"] or "")
+        # Resolve underlying file / slide / media / web_app / session / entry metadata in O(1) RAM
+        cand_fid: str | None = None
+        cand_slide_no: int | None = None
+        cand_conv_id: str | None = None
+        cand_agent = ""
+        if ek == "file":
+            cand_fid = eid
+        elif ek == "slide":
+            s_inf = slide_info_by_sid.get(eid)
+            if s_inf is not None:
+                cand_fid, cand_slide_no = s_inf
+        elif ek == "media":
+            cand_fid = media_fid_by_mid.get(eid)
+        elif ek == "web_app":
+            cand_fid = webapp_fid_by_wid.get(eid) or webapp_title_to_fid.get(title_low.strip())
+        elif ek == "conversation":
+            cand_conv_id = eid
+        elif ek == "anchor":
+            a_inf = pre_anchor_conv.get(eid)
+            if a_inf is not None:
+                cand_conv_id, cand_agent = a_inf
+
+        f_idx_c = row.get("_synth_fidx") if isinstance(row, dict) else None
+        if f_idx_c is None and cand_fid is not None:
+            f_idx_c = fid_to_idx.get(cand_fid)
+
+        qfl = int(qflags_arr[f_idx_c]) if f_idx_c is not None else 0
+        cand_mtime_ep = float(mtime_epochs[f_idx_c]) if f_idx_c is not None else 0.0
+        if cand_mtime_ep <= 0.0:
+            cand_mtime_ep = _parse_utc_iso_epoch(str(row["updated_at"] or "")) or 0.0
+        cand_size_b = int(size_bytes_arr[f_idx_c]) if f_idx_c is not None else 0
+        cand_sha = sha_by_idx.get(f_idx_c, "") if f_idx_c is not None else ""
+        cand_vg = vg_by_idx.get(f_idx_c, "") if f_idx_c is not None else ""
+        cand_drole = deliv_roles[f_idx_c] if f_idx_c is not None else ""
+        cand_ext = _fast_ext("", rel_raw or title_raw)
+        if f_idx_c is not None:
+            cand_nm_low = name_blob[name_starts[f_idx_c] : name_ends[f_idx_c]].decode("utf-8", "ignore")
+            cand_ext = _fast_ext("", cand_nm_low) or cand_ext
+        else:
+            cand_nm_low = (rel_raw.replace("\\", "/").rsplit("/", 1)[-1] if rel_raw else title_raw).lower()
+
+        # Resolve persisted `project_entries` membership (O(1) dict lookup)
+        persisted_ent_id: str | None = None
+        if isinstance(row, dict) and row.get("_synth_entry_id"):
+            persisted_ent_id = str(row["_synth_entry_id"])
+        elif did in entry_did_map:
+            persisted_ent_id = entry_did_map[did]
+        elif cand_fid and cand_fid in file_to_entry_id:
+            persisted_ent_id = file_to_entry_id[cand_fid]
+        elif cand_conv_id and cand_conv_id in session_to_entry_id:
+            persisted_ent_id = session_to_entry_id[cand_conv_id]
+        ent_info = entries_by_id.get(persisted_ent_id) if persisted_ent_id else None
+
         g_hop1 = 0.0
         if pid and pid in hop1_neighbors:
             g_hop1 = 1.0 if pid in seed_projects else 0.75
@@ -1727,88 +3392,530 @@ def stage1_local_search(
         for atok in alloy_tokens:
             if _find_token_pos(atok, hay_head, 0, hay_head_low) != -1:
                 alloy_matches += 1
-        alloy_boost = 1.0 + min(0.36, 0.12 * alloy_matches)
+        alloy_boost = 1.0 + min(0.32, 0.10 * alloy_matches)
         if q_lower and len(q_lower) >= 2:
-            if title_low == q_lower or title_low.startswith(q_lower) or title_low.endswith(q_lower):
-                alloy_boost *= 1.38
-            elif q_lower in title_low or (len(q_parts_low) >= 2 and all(p in title_low for p in q_parts_low)):
-                alloy_boost *= 1.26
-            elif _find_token_pos(query.strip(), title_raw, 0, title_low) != -1:
-                alloy_boost *= 1.18
-
+            if q_is_short_asc:
+                # Enforce token boundary for <=3-char ASCII queries so 'NAS' doesn't boost 'Nassau'/'nasty_*'
+                t_pos_b = _find_token_pos(q_clean_str, title_raw, 0, title_low)
+                if title_low == q_lower:
+                    alloy_boost *= 1.38
+                elif t_pos_b == 0:
+                    alloy_boost *= 1.34
+                elif t_pos_b != -1:
+                    alloy_boost *= 1.24
+            else:
+                title_comp = title_low.replace("-", "").replace("_", "")
+                q_comp = q_lower.replace("-", "").replace("_", "")
+                if title_low == q_lower or title_low.startswith(q_lower) or title_low.endswith(q_lower):
+                    alloy_boost *= 1.36
+                elif (
+                    q_lower in title_low
+                    or (len(q_comp) >= 4 and q_comp in title_comp)
+                    or (len(q_parts_low) >= 2 and all(p in title_low for p in q_parts_low))
+                ):
+                    alloy_boost *= 1.26
+                elif _find_token_pos(q_clean_str, title_raw, 0, title_low) != -1:
+                    alloy_boost *= 1.18
         elif any(sp.lower() in title_low for sp in (sig.get("synonym_tokens") or []) + (extra_tokens or []) if len(sp) >= 3):
-            alloy_boost *= 1.28
+            alloy_boost *= 1.24
 
+        # Strict quality multiplier: demote vendored/AI junk/render/logs/staging/raw-bursts behind real deliverables
         rel_low_s = rel_raw.replace("\\", "/").lower()
-        vendored_mult = 0.28 if any(vm in rel_low_s for vm in _VENDORED_NOISE_DIR_MARKERS_S) else 1.0
-        guide_boost = 1.22 if str(row["entity_kind"]) == "guide" else 1.0
+        rel_slash = "/" + rel_low_s.lstrip("/") if rel_low_s else ""
+        is_user_rej = bool(cand_fid and cand_fid in user_rejected_fids)
+        is_vend_hit = bool(
+            (qfl & _QF_VENDORED)
+            or (rel_slash and any(vm in rel_slash for vm in _VENDORED_NOISE_DIR_MARKERS_S))
+            or (rel_slash and _RE_VENDORED_PKG_TREE.search(rel_slash))
+        )
+        is_junk_hit = bool(
+            is_user_rej
+            or (qfl & _QF_JUNK_OR_REJECTED)
+            or (ek in ("file", "slide", "media", "web_app") and _path_has_process_or_hidden_dir(rel_low_s))
+        )
+        # Do NOT penalize substantive generated visual/interactive deliverables (`.html`/`.pdf`/`.md`/`.pptx`/`.docx`/curated or recent `fig*` `.png`)
+        # solely because `fs_indexer` tagged `is_regenerable=1` or `raw_simulation`!
+        is_curated_or_recent_fig = (
+            cand_ext in (".png", ".svg")
+            and (
+                cand_drole == "curated_figure"
+                or cand_nm_low.startswith(("fig_", "fig-", "figure"))
+                or "600dpi" in cand_nm_low
+                or (cand_mtime_ep > 0.0 and (now_ts - cand_mtime_ep) <= 14.0 * 86400.0)
+            )
+        )
+        is_substantive_visual = (
+            (
+                ek == "web_app"
+                or (cand_fid is not None and cand_fid in webapp_fids)
+                or cand_ext in _DELIVERABLE_DOC_EXTS
+                or is_curated_or_recent_fig
+            )
+            and not is_vend_hit
+            and not is_junk_hit
+        )
+        is_regen_hit = bool(
+            (qfl & _QF_REGENERABLE)
+            and not (qfl & _QF_VERIFIED_OR_SUBMITTED)
+            and not is_substantive_visual
+        )
+        is_ver_dup_hit = bool((qfl & _QF_VERSION_OR_DUP) and not (qfl & _QF_VERIFIED_OR_SUBMITTED))
+        is_raw_hit = bool(
+            ((qfl & _QF_RAW_DATA) or cand_ext in _RAW_MICROGRAPH_EXTS or cand_ext in _RAW_TELEMETRY_EXTS)
+            and not (qfl & _QF_VERIFIED_OR_SUBMITTED)
+            and not is_substantive_visual
+        )
+        is_hard_runtime_noise = bool(
+            is_vend_hit
+            or is_user_rej
+            or (
+                is_junk_hit
+                and bool(
+                    _RE_VENDORED_PKG_TREE.search(rel_slash)
+                    or "pptx_render" in rel_slash
+                    or "docx_render" in rel_slash
+                    or "rendered_manuscript" in rel_slash
+                    or "/qa_audit/" in rel_slash
+                    or "/embedded_projects/word/" in rel_slash
+                    or "/measuredata/" in rel_slash
+                    or cand_nm_low.startswith("oleobject")
+                    or cand_nm_low in _LOCKFILE_NAMES
+                )
+            )
+        )
 
-        final_score = base_rrf * (1.0 + 0.25 * g_hop1) * (0.85 + 0.15 * verify_w) * canonical_mult * alloy_boost * vendored_mult * guide_boost
-        scored_hits.append((final_score, did, ch_list))
+        if is_vend_hit:
+            quality_mult = 0.10
+        elif is_junk_hit:
+            quality_mult = 0.12
+        elif is_regen_hit:
+            quality_mult = 0.40
+        elif is_ver_dup_hit:
+            quality_mult = 0.48
+        elif is_raw_hit and not is_pure_ext_q and title_low != q_lower:
+            # Strong modality separation: reports/decks/visualizers strictly outrank raw `.TIF` / `.ini` / `.csv` bursts
+            quality_mult = 0.30 if cand_ext in _RAW_TELEMETRY_EXTS else 0.44
+        elif qfl & _QF_VERIFIED_OR_SUBMITTED:
+            quality_mult = 1.18
+        elif ek == "web_app" or (cand_fid is not None and cand_fid in webapp_fids):
+            quality_mult = 1.18
+        elif cand_drole in ("submitted_final", "core_deliverable", "curated_figure", "master_code", "archive_guide"):
+            quality_mult = 1.14
+        elif ek in ("file", "guide", "project"):
+            quality_mult = 1.06
+        elif ek == "slide":
+            quality_mult = 0.92
+        else:
+            quality_mult = 1.0
+
+        # Human/Agent Entry Authority Boost (`human > agent > auto`, archived entries strictly demoted!)
+        entry_mult = 1.0
+        is_archived_ent = False
+        if ent_info is not None:
+            if ent_info["is_archived"]:
+                is_archived_ent = True
+                entry_mult = 0.20
+            else:
+                e_orig = ent_info["origin"]
+                if e_orig == "human":
+                    entry_mult *= 1.24
+                elif e_orig == "agent":
+                    entry_mult *= 1.14
+                if ent_info["is_verified"]:
+                    entry_mult *= 1.15
+                if ent_info["is_pinned"]:
+                    entry_mult *= 1.18
+                if cand_fid and cand_fid == ent_info.get("representative_file_id"):
+                    entry_mult *= 1.08
+
+        # Proposal B Query-Anchor Coverage Gate + Bounded Graph-Centrality Prior (`[0.72, 1.42]`)
+        cov = _query_anchor_coverage(
+            q_clean_str, title_raw, rel_raw, abs_raw, alnum_variants_l, sig.get("synonym_tokens") or []
+        )
+        cov_mult = (0.38 + 0.82 * cov) if len(q_parts_low) >= 2 else (0.50 + 0.60 * cov)
+
+        prior_bonus = 0.0
+        if cand_fid and cand_fid in user_verified_fids:
+            prior_bonus += 0.18
+        elif (qfl & _QF_VERIFIED_OR_SUBMITTED) and not _RE_ADMIN_RECEIPT_S.search(title_low):
+            prior_bonus += 0.10
+        if not (is_vend_hit or is_junk_hit or is_archived_ent):
+            st_c_key = _strip_revision_family_stem(cand_nm_low) if cand_nm_low else ""
+            c_deg = conv_cite_by_name.get(cand_nm_low, 0.0) + (0.5 * conv_cite_by_name.get(st_c_key, 0.0) if st_c_key else 0.0)
+            x_deg = (cross_deg_by_fid.get(cand_fid, 0) if cand_fid else 0) + 0.10 * cross_deg_by_pid.get(pid, 0)
+            m_deg = media_embed_deg.get(cand_fid, 0) if cand_fid else 0
+            prior_bonus += min(0.16, 0.05 * math.log1p(c_deg) + 0.03 * math.log1p(x_deg) + 0.03 * math.log1p(m_deg))
+
+            if ek == "web_app" or (cand_fid is not None and cand_fid in webapp_fids) or cand_ext in (".html", ".htm"):
+                prior_bonus += 0.14
+            elif cand_drole in ("submitted_final", "core_deliverable", "curated_figure", "archive_guide"):
+                prior_bonus += 0.08
+            elif ek == "slide":
+                prior_bonus -= 0.12
+            elif is_raw_hit:
+                prior_bonus -= 0.22 if cand_ext in _RAW_TELEMETRY_EXTS else 0.14
+
+            if cand_mtime_ep > 0.0 and not is_regen_hit and not is_ver_dup_hit:
+                age_d = max(0.0, (now_ts - cand_mtime_ep) / 86400.0)
+                prior_bonus += 0.09 * math.exp(-age_d / 30.0) + 0.03 * math.exp(-age_d / 180.0)
+
+        gated_prior = 1.0 + (prior_bonus * cov if prior_bonus > 0.0 else prior_bonus)
+        gated_prior = max(0.72, min(1.42, gated_prior))
+
+        guide_boost = 1.22 if ek == "guide" else 1.0
+        final_score = (
+            base_rrf
+            * (1.0 + 0.22 * g_hop1)
+            * (0.85 + 0.15 * verify_w)
+            * canonical_mult
+            * alloy_boost
+            * quality_mult
+            * entry_mult
+            * cov_mult
+            * gated_prior
+            * guide_boost
+        )
+        scored_hits.append(
+            (
+                final_score,
+                did,
+                ch_list,
+                {
+                    "fid": cand_fid,
+                    "f_idx": f_idx_c,
+                    "slide_no": cand_slide_no,
+                    "conv_id": cand_conv_id,
+                    "agent": cand_agent,
+                    "mtime_ep": cand_mtime_ep,
+                    "size_bytes": cand_size_b,
+                    "sha": cand_sha,
+                    "vg": cand_vg,
+                    "drole": cand_drole,
+                    "ext": cand_ext,
+                    "cov": cov,
+                    "ent_info": ent_info,
+                    "is_noise": is_vend_hit or is_junk_hit or is_regen_hit,
+                    "is_hard_runtime_noise": is_hard_runtime_noise,
+                    "is_raw": is_raw_hit,
+                },
+            )
+        )
+
+    # Demote orphan `project_id=None` chat anchors/conversations when real project-scoped hits exist
+    has_project_scoped_hits = any(
+        (not cm["is_noise"]) and bool(str(docs_by_id[did]["project_id"] or ""))
+        for _, did, _, cm in scored_hits
+    )
+    if has_project_scoped_hits:
+        adjusted_scored: list[tuple[float, int, list[str], dict[str, Any]]] = []
+        for sc_v, did_v, ch_v, cm_v in scored_hits:
+            row_v = docs_by_id[did_v]
+            if not str(row_v["project_id"] or "") and str(row_v["entity_kind"]) in ("anchor", "conversation"):
+                orphan_mult = 0.54 if cm_v["cov"] >= 0.70 else 0.40
+                sc_v = sc_v * orphan_mult
+            adjusted_scored.append((sc_v, did_v, ch_v, cm_v))
+        scored_hits = adjusted_scored
 
     scored_hits.sort(key=lambda x: x[0], reverse=True)
-    # Hydrate enough candidates to power BOTH the requested `limit` AND the cross-project network map (<=22)
-    hydrate_cap = max(int(limit), 22)
-    top_slice = scored_hits[:hydrate_cap]
 
-    # Fetch `s.body` ONLY for the visible `top_slice[:limit]` real docs (eliminates overflow page reads!)
-    real_top_dids = [did for _, did, _ in top_slice[: int(limit)] if did < SYNTH_DOC_ID_BASE]
+    # -----------------------------------------------------------------------
+    # Multi-Key Union-Find Pre-Truncation Collapse + Canonical Survivor Election
+    # -----------------------------------------------------------------------
+    n_sc = len(scored_hits)
+    uf = list(range(n_sc))
+
+    def _uf_find(x: int) -> int:
+        while uf[x] != x:
+            uf[x] = uf[uf[x]]
+            x = uf[x]
+        return x
+
+    def _uf_union(a: int, b: int) -> None:
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            if rb < ra:
+                ra, rb = rb, ra
+            uf[rb] = ra
+
+    seen_key_owner: dict[str, tuple[int, str]] = {}
+    cand_ckeys: list[list[tuple[str, str]]] = []
+    cand_day_ymd: list[str] = []
+    cand_fn_low: list[str] = []
+
+    for idx_s, (_, did, _, cmeta) in enumerate(scored_hits):
+        row = docs_by_id[did]
+        ek = str(row["entity_kind"])
+        pid_c = str(row["project_id"] or "")
+        rel_c = str(row["rel_path"] or "")
+        title_c = str(row["title"] or "")
+        cand_fid = cmeta["fid"]
+        f_idx_c = cmeta["f_idx"]
+        cand_conv_id = cmeta["conv_id"]
+        ent_info = cmeta["ent_info"]
+
+        # Resolve canonical filename & parent_dir for file/slide/media/web_app candidates
+        if f_idx_c is not None:
+            fn_low = name_blob[name_starts[f_idx_c] : name_ends[f_idx_c]].decode("utf-8", "ignore")
+            pdir_low = dir_chunks_b[file_dir_idx[f_idx_c]].decode("utf-8", "ignore")
+            ext_c = _fast_ext("", fn_low)
+        elif ek in ("file", "slide", "media", "web_app"):
+            norm_rc = rel_c.replace("\\", "/").strip("/")
+            fn_low = (norm_rc.rsplit("/", 1)[-1] if norm_rc else title_c).lower()
+            pdir_low = norm_rc.rsplit("/", 1)[0].lower() if "/" in norm_rc else ""
+            ext_c = _fast_ext("", fn_low)
+        else:
+            fn_low = ""
+            pdir_low = ""
+            ext_c = ""
+        cand_fn_low.append(fn_low)
+
+        tf_s = _format_temporal_meta(str(row["updated_at"] or ""), now_ts=now_ts, mtime_epoch=cmeta["mtime_ep"])
+        cand_day_ymd.append(str(tf_s["date_ymd"] or ""))
+
+        ckeys: list[tuple[str, str]] = []
+        if cand_fid:
+            ckeys.append((f"file:{cand_fid}", "same_file"))
+        if len(cmeta["sha"]) >= 16 and (cmeta["size_bytes"] == 0 or cmeta["size_bytes"] >= 512):
+            ckeys.append((f"sha:{cmeta['sha']}", "exact_sha256"))
+        if fn_low and cmeta["size_bytes"] > 0:
+            ckeys.append((f"pns:{pid_c}:{fn_low}:{cmeta['size_bytes']}", "same_name_size"))
+        if fn_low and cmeta["is_noise"]:
+            ckeys.append((f"pnj:{pid_c}:{fn_low}", "duplicate_artifact"))
+        if cmeta["vg"]:
+            ckeys.append((f"vg:{pid_c}:{cmeta['vg']}", "version_group"))
+        if ent_info is not None and not ent_info["is_archived"]:
+            ckeys.append((f"entry:{ent_info['id']}", "same_entry"))
+
+        if ek == "web_app":
+            wt_norm = _RE_WS_SEP_S.sub(" ", title_c.strip().lower())
+            if len(wt_norm) >= 4:
+                ckeys.append((f"wat:{pid_c}:{wt_norm}", "same_webapp"))
+            if fn_low and fn_low.endswith((".html", ".htm")):
+                ckeys.append((f"wab:{pid_c}:{fn_low}", "same_webapp"))
+
+        if fn_low and ek in ("file", "slide", "media", "web_app"):
+            rev_stem = _strip_revision_family_stem(fn_low)
+            rev_alnum = _RE_NON_ALNUM_CJK_LOW_S.sub("", rev_stem)
+            rev_cjk = len(_RE_CJK_CHAR_S.findall(rev_alnum))
+            if rev_cjk >= 2 or len(rev_alnum) >= 3:
+                if cmeta["is_noise"]:
+                    ckeys.append((f"pnj_stem:{pid_c}:{rev_stem}", "duplicate_artifact"))
+                xfmt_dir = _normalize_cross_format_dir(pdir_low)
+                ckeys.append((f"xfmt:{pid_c}:{xfmt_dir}:{rev_stem}", "cross_format_or_version"))
+                # Cross-dir same-project substantive document/visualizer family collapse (Proposal B `docfam`)
+                if (
+                    ext_c in _DOC_FAMILY_EXTS
+                    and rev_stem not in _GENERIC_CROSS_DIR_STEMS
+                    and not _RE_STRUCTURAL_PREFIX_S.match(rev_stem)
+                    and (rev_cjk >= 2 or len(rev_alnum) >= 4)
+                ):
+                    ckeys.append((f"docfam:{pid_c}:{rev_stem}", "cross_format_or_version"))
+
+            if ext_c in _DOC_FAMILY_EXTS:
+                ek_norm, _ = _extract_generic_entity_stem(fn_low)
+                ek_alnum = _RE_NON_ALNUM_CJK_LOW_S.sub("", ek_norm)
+                ek_cjk = len(_RE_CJK_CHAR_S.findall(ek_alnum))
+                if (ek_cjk >= 2 or len(ek_alnum) >= 3) and ek_norm not in _GENERIC_CROSS_DIR_STEMS:
+                    ckeys.append((f"entfam:{pid_c}:{pdir_low}:{ek_norm}", "same_entry_family"))
+                    if not pdir_low or pdir_low.count("/") <= 1 or ek_cjk >= 2:
+                        ckeys.append((f"entfam_proj:{pid_c}:{ek_norm}", "same_entry_family"))
+
+        if cand_conv_id:
+            ckeys.append((f"conv:{cand_conv_id}", "same_session"))
+        if ek in ("conversation", "anchor"):
+            nt_sess = _normalize_session_dedup_title(title_c)
+            min_s_len = 6 if pid_c else 10
+            if len(nt_sess) >= min_s_len:
+                ckeys.append((f"sdup:{pid_c}:{cmeta['agent']}:{nt_sess}", "duplicate_session"))
+                if not pid_c and rel_c:
+                    ckeys.append((f"sdup_rel:{rel_c.lower()}:{nt_sess[:24]}", "duplicate_session"))
+
+        cand_ckeys.append(ckeys)
+        for ck_s, rsn_s in ckeys:
+            prev_own = seen_key_owner.get(ck_s)
+            if prev_own is not None:
+                _uf_union(prev_own[0], idx_s)
+            else:
+                seen_key_owner[ck_s] = (idx_s, rsn_s)
+
+    # Collect Union-Find components in highest-score order
+    comp_order: list[int] = []
+    comp_members: dict[int, list[int]] = {}
+    for idx_s in range(n_sc):
+        r_idx = _uf_find(idx_s)
+        if r_idx not in comp_members:
+            comp_order.append(r_idx)
+            comp_members[r_idx] = [idx_s]
+        else:
+            comp_members[r_idx].append(idx_s)
+
+    def _infer_pair_reason(a_i: int, b_i: int) -> str:
+        ka = {k: r for k, r in cand_ckeys[a_i]}
+        for k, r in cand_ckeys[b_i]:
+            if k in ka:
+                return ka[k]
+        return "same_entry_family"
+
+    def _survivor_rank_key(idx_s: int) -> tuple[Any, ...]:
+        sc_m, did_m, _, cm_m = scored_hits[idx_s]
+        row_m = docs_by_id[did_m]
+        ek_m = str(row_m["entity_kind"])
+        rel_m = str(row_m["rel_path"] or "").replace("\\", "/").lstrip("/")
+        ent_m = cm_m["ent_info"]
+        is_rep = 1 if (ent_m is not None and cm_m["fid"] and cm_m["fid"] == ent_m.get("representative_file_id")) else 0
+        is_non_uuid = 0 if _RE_UUID_REL_PREFIX_S.match(rel_m) else 1
+        is_full_art = 1 if ek_m not in ("slide", "media") else 0
+        dr_m = cm_m["drole"]
+        ext_m = cm_m["ext"]
+        if ek_m == "web_app" or (cm_m["fid"] and cm_m["fid"] in webapp_fids) or dr_m == "submitted_final":
+            role_tier = 3
+        elif dr_m in ("core_deliverable", "curated_figure", "master_code", "archive_guide") or ek_m in ("project", "guide"):
+            role_tier = 2
+        elif not cm_m["is_raw"] and not cm_m["is_noise"]:
+            role_tier = 1
+        else:
+            role_tier = 0
+        vrank = _extract_version_rank_search(cand_fn_low[idx_s] or str(row_m["title"] or ""))
+        edit_pref = 1 if ext_m in (".docx", ".pptx", ".xlsx", ".html", ".htm", ".md", ".py") else 0
+        return (
+            is_rep,
+            is_non_uuid,
+            is_full_art,
+            role_tier,
+            cand_day_ymd[idx_s],
+            vrank,
+            edit_pref,
+            int(cm_m["size_bytes"] or 0),
+            sc_m,
+        )
+
+    hydrate_cap = max(int(limit), 22)
+    collapsed_groups: list[dict[str, Any]] = []
+    has_any_clean_group = any(
+        any(not scored_hits[m_i][3]["is_noise"] for m_i in comp_members[r_i])
+        for r_i in comp_order
+    )
+    total_distinct_groups = 0
+
+    for r_idx in comp_order:
+        members = comp_members[r_idx]
+        non_noise_m = [m_i for m_i in members if not scored_hits[m_i][3]["is_noise"]]
+        pool_rep = non_noise_m if non_noise_m else members
+        best_sc = max(scored_hits[m_i][0] for m_i in pool_rep)
+
+        # Suppress hard runtime/render/vendored noise groups when real non-noise deliverables answered the query!
+        if (
+            has_any_clean_group
+            and not non_noise_m
+            and not q_wants_runtime_noise
+            and all(scored_hits[m_i][3]["is_hard_runtime_noise"] for m_i in members)
+        ):
+            continue
+
+        near_top = [m_i for m_i in pool_rep if scored_hits[m_i][0] >= 0.45 * best_sc]
+        primary_i = max(near_top if near_top else pool_rep, key=_survivor_rank_key)
+
+        total_distinct_groups += 1
+        if len(collapsed_groups) >= hydrate_cap:
+            continue
+
+        _, p_did, p_ch, p_cmeta = scored_hits[primary_i]
+        merged_ch = list(p_ch)
+        siblings_out: list[dict[str, Any]] = []
+        for m_i in members:
+            if m_i == primary_i:
+                continue
+            _, s_did, s_ch, s_cmeta = scored_hits[m_i]
+            for c_nm in s_ch:
+                if c_nm not in merged_ch:
+                    merged_ch.append(c_nm)
+            if len(siblings_out) < 10:
+                s_row = docs_by_id[s_did]
+                sib_tf = _format_temporal_meta(
+                    str(s_row["updated_at"] or ""), now_ts=now_ts, mtime_epoch=s_cmeta["mtime_ep"]
+                )
+                s_rel = str(s_row["rel_path"] or "")
+                siblings_out.append(
+                    {
+                        "doc_id": s_did,
+                        "entity_kind": str(s_row["entity_kind"]),
+                        "entity_id": str(s_row["entity_id"]),
+                        "file_id": s_cmeta["fid"],
+                        "title": str(s_row["title"] or "")[:160],
+                        "rel_path": s_rel,
+                        "ext": s_cmeta["ext"],
+                        "size_bytes": s_cmeta["size_bytes"] or None,
+                        "mtime_iso": sib_tf["mtime_iso"],
+                        "date_ymd": sib_tf["date_ymd"],
+                        "deliverable_role": s_cmeta["drole"] or None,
+                        "collapse_reason": _infer_pair_reason(primary_i, m_i),
+                    }
+                )
+
+        collapsed_groups.append(
+            {
+                "score": best_sc,
+                "did": p_did,
+                "ch_list": merged_ch,
+                "cmeta": p_cmeta,
+                "collapsed_count": len(members) - 1,
+                "collapsed_siblings": siblings_out,
+            }
+        )
+
+    collapsed_groups.sort(key=lambda g: float(g["score"]), reverse=True)
+
+    # Fetch `s.body` ONLY for the visible `collapsed_groups[:limit]` real docs (eliminates overflow page reads!)
+    real_top_dids = [
+        g["did"] for g in collapsed_groups[: int(limit)] if g["did"] < SYNTH_DOC_ID_BASE
+    ]
     full_body_by_did: dict[int, str] = {}
     if real_top_dids:
         ph_lb = ",".join("?" for _ in real_top_dids)
         for lbr in conn.execute(f"SELECT doc_id, body FROM search_docs WHERE doc_id IN ({ph_lb});", real_top_dids):
             full_body_by_did[int(lbr[0])] = str(lbr[1] or "")
 
-    # Hydrate entity-specific deep-link / slide / media / file fields in batch
-    slide_ids = [str(docs_by_id[did]["entity_id"]) for _, did, _ in top_slice if docs_by_id[did]["entity_kind"] == "slide"]
-    media_ids = [str(docs_by_id[did]["entity_id"]) for _, did, _ in top_slice if docs_by_id[did]["entity_kind"] == "media"]
-    anchor_ids = [str(docs_by_id[did]["entity_id"]) for _, did, _ in top_slice if docs_by_id[did]["entity_kind"] == "anchor"]
-    conv_ids = [str(docs_by_id[did]["entity_id"]) for _, did, _ in top_slice if docs_by_id[did]["entity_kind"] == "conversation"]
-    guide_ids = [str(docs_by_id[did]["entity_id"]) for _, did, _ in top_slice if docs_by_id[did]["entity_kind"] == "guide"]
-
-    slide_map: dict[str, sqlite3.Row] = {}
-    if slide_ids:
-        ph_s = ",".join("?" for _ in slide_ids)
-        for r in conn.execute(f"SELECT id, file_id, slide_no FROM ppt_slides WHERE id IN ({ph_s});", slide_ids):
-            slide_map[str(r["id"])] = r
-
-    media_file_map: dict[str, str] = {}
-    if media_ids:
-        ph_m = ",".join("?" for _ in media_ids)
-        for r in conn.execute(f"SELECT id, file_id FROM media_assets WHERE id IN ({ph_m});", media_ids):
-            media_file_map[str(r["id"])] = str(r["file_id"])
-
-    # Batch-load file records so EVERY file/slide/media hit gets exact ext, role_badge, human_summary & universal thumb_url
+    # Hydrate entity-specific deep-link / file / session fields in batch ONLY for final collapsed hits (<= 22)
     needed_file_ids: list[str] = []
     seen_nf: set[str] = set()
-    for _, did, _ in top_slice:
-        ek_i = str(docs_by_id[did]["entity_kind"])
-        eid_i = str(docs_by_id[did]["entity_id"])
-        fid_cand: str | None = None
-        if ek_i == "file":
-            fid_cand = eid_i
-        elif ek_i == "slide" and eid_i in slide_map:
-            fid_cand = str(slide_map[eid_i]["file_id"])
-        elif ek_i == "media" and eid_i in media_file_map:
-            fid_cand = media_file_map[eid_i]
+    anchor_ids: list[str] = []
+    conv_ids: list[str] = []
+    guide_ids: list[str] = []
+    for g in collapsed_groups:
+        row = docs_by_id[g["did"]]
+        ek_i = str(row["entity_kind"])
+        eid_i = str(row["entity_id"])
+        fid_cand = g["cmeta"]["fid"]
         if fid_cand and fid_cand not in seen_nf:
             seen_nf.add(fid_cand)
             needed_file_ids.append(fid_cand)
+        if ek_i == "anchor":
+            anchor_ids.append(eid_i)
+        elif ek_i == "conversation":
+            conv_ids.append(eid_i)
+        elif ek_i == "guide":
+            guide_ids.append(eid_i)
 
-    files_meta_map: dict[str, sqlite3.Row] = dict(synth_files_preloaded)
-    missing_file_ids = [fid for fid in needed_file_ids if fid not in files_meta_map]
-    if missing_file_ids:
-        ph_f = ",".join("?" for _ in missing_file_ids)
+    files_meta_map: dict[str, sqlite3.Row] = {}
+    if needed_file_ids:
+        f_cols_set: set[str] = accel_main.get("file_cols") or set()
+        extra_f_sel = []
+        if "deliverable_role" in f_cols_set:
+            extra_f_sel.append("deliverable_role")
+        if "human_summary" in f_cols_set:
+            extra_f_sel.append("human_summary")
+        extra_sql = (", " + ", ".join(extra_f_sel)) if extra_f_sel else ""
+        ph_f = ",".join("?" for _ in needed_file_ids)
         try:
             for fr in conn.execute(
                 f"""
-                SELECT id, name, rel_path, abs_path, ext, size_bytes, archetype, modality,
-                       verification_tier, is_canonical, one_line_abstract, metadata_json,
-                       origin, review_state, version_state, adoption_state
+                SELECT id, name, parent_dir, rel_path, abs_path, ext, size_bytes, mtime_iso, mtime_ns,
+                       archetype, modality, verification_tier, is_canonical, one_line_abstract,
+                       metadata_json, origin, review_state, version_state, adoption_state{extra_sql}
                 FROM files
                 WHERE id IN ({ph_f}) AND is_excluded = 0;
                 """,
-                missing_file_ids,
+                needed_file_ids,
             ):
                 files_meta_map[str(fr["id"])] = fr
         except sqlite3.OperationalError:
@@ -1819,7 +3926,7 @@ def stage1_local_search(
         ph_a = ",".join("?" for _ in anchor_ids)
         for r in conn.execute(
             f"""
-            SELECT a.id, a.conversation_id, a.step_index, a.rollout_ordinal, a.agent, c.deep_link_uri
+            SELECT a.id, a.conversation_id, a.step_index, a.rollout_ordinal, a.agent, a.created_at, c.deep_link_uri
             FROM conversation_anchors a
             LEFT JOIN conversations c ON c.id = a.conversation_id
             WHERE a.id IN ({ph_a});
@@ -1832,7 +3939,7 @@ def stage1_local_search(
     if conv_ids:
         ph_c = ",".join("?" for _ in conv_ids)
         for r in conn.execute(
-            f"SELECT id, agent, deep_link_uri, start_step_index FROM conversations WHERE id IN ({ph_c});",
+            f"SELECT id, agent, deep_link_uri, start_step_index, last_modified_at FROM conversations WHERE id IN ({ph_c});",
             conv_ids,
         ):
             conv_map[str(r["id"])] = r
@@ -1842,7 +3949,7 @@ def stage1_local_search(
         ph_g = ",".join("?" for _ in guide_ids)
         try:
             for r in conn.execute(
-                f"SELECT id, category, summary, source_session_id, source_session_uri, source_step, file_path FROM archive_guides WHERE id IN ({ph_g});",
+                f"SELECT id, category, summary, source_session_id, source_session_uri, source_step, file_path, updated_at FROM archive_guides WHERE id IN ({ph_g});",
                 guide_ids,
             ):
                 guide_map[str(r["id"])] = r
@@ -1850,46 +3957,53 @@ def stage1_local_search(
             pass
 
     all_match_tokens = list(dict.fromkeys(alloy_tokens + uni_tokens + tri_terms))
-    max_top_score = top_slice[0][0] if top_slice else 1.0
+    max_top_score = collapsed_groups[0]["score"] if collapsed_groups else 1.0
     primary_seen_projs: set[str] = set()
 
     hits_hydrated: list[dict[str, Any]] = []
-    for idx_rank, (score, did, ch_list) in enumerate(top_slice):
+    for idx_rank, grp in enumerate(collapsed_groups):
+        score = float(grp["score"])
+        did = int(grp["did"])
+        ch_list = grp["ch_list"]
+        cmeta = grp["cmeta"]
         row = docs_by_id[did]
         ek = str(row["entity_kind"])
         eid = str(row["entity_id"])
-        raw_title = _clean_snippet_text(str(row["title"] or ""))
-        raw_rel = str(row["rel_path"] or "")
-        raw_abs_path = str(row["abs_path"] or "")
+        pid_s = str(row["project_id"] or "")
 
-        resolved_fid: str | None = None
-        resolved_slide_no: int | None = None
+        resolved_fid: str | None = cmeta["fid"]
+        resolved_slide_no: int | None = cmeta["slide_no"]
         resolved_step: int | None = None
         resolved_ord: int | None = None
-        resolved_conv_id: str | None = None
-        resolved_agent: str | None = None
+        resolved_conv_id: str | None = cmeta["conv_id"]
+        resolved_agent: str | None = cmeta["agent"] or None
         resolved_uri: str | None = None
 
-        if ek == "file":
-            resolved_fid = eid
-        elif ek == "slide" and eid in slide_map:
-            resolved_slide_no = int(slide_map[eid]["slide_no"])
-            resolved_fid = str(slide_map[eid]["file_id"])
-        elif ek == "media":
-            resolved_fid = media_file_map.get(eid)
-        elif ek == "anchor" and eid in anchor_map:
+        raw_rel = str(row["rel_path"] or "")
+        raw_abs_path = str(row["abs_path"] or "")
+        raw_title_src = str(row["title"] or "")
+        raw_subtitle_src = str(row["subtitle"] or "")
+        raw_abstract_src = str(row["abstract"] or "")
+        eff_mtime_iso: str | None = str(row["updated_at"] or "") or None
+        hit_size_bytes: int | None = cmeta["size_bytes"] or None
+
+        if ek == "anchor" and eid in anchor_map:
             am = anchor_map[eid]
             resolved_conv_id = str(am["conversation_id"])
             resolved_step = int(am["step_index"]) if am["step_index"] is not None else None
             resolved_ord = int(am["rollout_ordinal"]) if am["rollout_ordinal"] is not None else None
             resolved_agent = str(am["agent"]) if am["agent"] else None
             resolved_uri = str(am["deep_link_uri"] or "") or None
+            if am["created_at"]:
+                eff_mtime_iso = str(am["created_at"])
         elif ek == "conversation" and eid in conv_map:
             cm = conv_map[eid]
             resolved_conv_id = str(cm["id"])
             resolved_step = int(cm["start_step_index"]) if cm["start_step_index"] is not None else None
             resolved_agent = str(cm["agent"]) if cm["agent"] else None
             resolved_uri = str(cm["deep_link_uri"] or "") or None
+            if cm["last_modified_at"]:
+                eff_mtime_iso = str(cm["last_modified_at"])
         elif ek == "guide" and eid in guide_map:
             gm = guide_map[eid]
             resolved_conv_id = str(gm["source_session_id"]) if gm["source_session_id"] else None
@@ -1897,44 +4011,67 @@ def stage1_local_search(
             resolved_uri = str(gm["source_session_uri"] or "") or None
             if not raw_abs_path and gm["file_path"]:
                 raw_abs_path = str(gm["file_path"])
+            if gm["updated_at"]:
+                eff_mtime_iso = str(gm["updated_at"])
 
         fmeta = files_meta_map.get(resolved_fid) if resolved_fid else None
         if fmeta is not None:
-            hit_ext = normalize_ext(str(fmeta["ext"] or ""), str(fmeta["name"] or raw_rel))
-            if not raw_abs_path:
-                raw_abs_path = str(fmeta["abs_path"] or "")
-            if not raw_rel:
-                raw_rel = str(fmeta["rel_path"] or "")
-            deliv_role, role_badge, human_sum = infer_file_role_and_summary(fmeta)
+            # Restore exact casing from `files` row (critical for synth hits whose RAM buffer is lowercase!)
+            if did >= SYNTH_DOC_ID_BASE:
+                raw_title_src = str(fmeta["name"] or raw_title_src)
+                raw_subtitle_src = str(fmeta["parent_dir"] or raw_subtitle_src)
+                raw_abstract_src = str(fmeta["one_line_abstract"] or raw_abstract_src)
+            hit_ext = _fast_ext(str(fmeta["ext"] or ""), str(fmeta["name"] or raw_rel))
+            raw_rel = str(fmeta["rel_path"] or raw_rel)
+            raw_abs_path = str(fmeta["abs_path"] or raw_abs_path)
+            if fmeta["mtime_iso"]:
+                eff_mtime_iso = str(fmeta["mtime_iso"])
+            if fmeta["size_bytes"] is not None:
+                hit_size_bytes = int(fmeta["size_bytes"] or 0)
+            deliv_role, role_badge, human_sum = _fast_file_role_and_summary(fmeta, resolved_fid, accel_main)
         elif ek == "guide":
             hit_ext = ".md"
             deliv_role = "archive_guide"
             role_badge = "归档指南"
             gm = guide_map.get(eid)
-            human_sum = _clean_snippet_text(str((gm["summary"] if gm else "") or row["abstract"] or row["subtitle"] or raw_title))[:220]
+            human_sum = _clean_snippet_text(str((gm["summary"] if gm else "") or raw_abstract_src or raw_subtitle_src or raw_title_src))[:220]
         elif ek in ("anchor", "conversation"):
             hit_ext = ""
             deliv_role = "session_record"
             role_badge = ROLE_BADGE_MAP["session_record"]
-            human_sum = _clean_snippet_text(str(row["abstract"] or row["subtitle"] or raw_title))[:220]
+            human_sum = _clean_snippet_text(str(raw_abstract_src or raw_subtitle_src or raw_title_src))[:220]
+        elif isinstance(row, dict) and row.get("_synth_entry_id"):
+            hit_ext = ""
+            deliv_role = "core_deliverable"
+            role_badge = "项目条目"
+            human_sum = _clean_snippet_text(str(raw_abstract_src or raw_subtitle_src or raw_title_src))[:220]
+        elif ek == "project":
+            hit_ext = ""
+            deliv_role = "core_deliverable"
+            role_badge = "课题总览"
+            human_sum = _clean_snippet_text(str(raw_abstract_src or raw_subtitle_src or raw_title_src))[:220]
         else:
-            hit_ext = normalize_ext("", raw_rel or raw_title)
-            deliv_role, role_badge, human_sum = infer_file_role_and_summary(row)
+            hit_ext = _fast_ext("", raw_rel or raw_title_src)
+            deliv_role, role_badge, human_sum = _fast_file_role_and_summary(row, f"{ek}:{eid}", accel_main)
 
+        raw_title = _clean_snippet_text(raw_title_src)
         hit_body_full = full_body_by_did.get(did, "")
-        match_locs = extract_match_locations(
-            entity_kind=ek,
-            ext=hit_ext,
-            title=str(row["title"] or ""),
-            abstract=str(row["abstract"] or ""),
-            body=hit_body_full if idx_rank < int(limit) else hit_body_full[:12000],
-            query=query,
-            tokens=all_match_tokens,
-            slide_no=resolved_slide_no,
-            step_index=resolved_step,
-            rollout_ordinal=resolved_ord,
-            max_locations=4 if idx_rank < int(limit) else 1,
-        )
+        if idx_rank < int(limit):
+            match_locs = extract_match_locations(
+                entity_kind=ek,
+                ext=hit_ext,
+                title=raw_title_src,
+                abstract=raw_abstract_src,
+                body=hit_body_full[:8000],
+                query=query,
+                tokens=all_match_tokens,
+                slide_no=resolved_slide_no,
+                step_index=resolved_step,
+                rollout_ordinal=resolved_ord,
+                max_locations=3,
+            )
+        else:
+            match_locs = []
 
         # Universal thumb_url — for PDF/PPTX file hits, jump directly to the exact matched page!
         matched_page = next((int(loc["page"]) for loc in match_locs if loc.get("page")), None)
@@ -1948,7 +4085,8 @@ def stage1_local_search(
                 resolved_fid, hit_ext, fallback_name=raw_rel, width=420, page=matched_page
             )
 
-        is_scratch = bool(_RE_SCRATCH_NAME.search(Path(raw_rel).name if raw_rel else raw_title))
+        base_nm_chk = raw_rel.rsplit("/", 1)[-1] if raw_rel else raw_title
+        is_scratch = bool(_RE_SCRATCH_NAME.search(base_nm_chk))
         hit_canonical = bool(
             int(row["is_canonical"] or 0) == 1
             and ek in ("file", "slide", "project", "guide")
@@ -1957,7 +4095,41 @@ def stage1_local_search(
             and float(row["verify_weight"] or 0.0) >= 0.70
         )
 
-        pid_s = str(row["project_id"] or "")
+        # Resolve authoritative Entry identity (`project_entries` persisted > clean auto-inferred semantic entry)
+        ent_info = cmeta["ent_info"]
+        hit_entry_id: str | None = None
+        hit_entry_title: str | None = None
+        hit_entry_origin: str | None = None
+        hit_entry_verified = False
+        hit_entry_pinned = False
+        if ent_info is not None:
+            hit_entry_id = str(ent_info["id"])
+            hit_entry_title = str(ent_info["title"])
+            hit_entry_origin = str(ent_info["origin"] or "auto")
+            hit_entry_verified = bool(ent_info["is_verified"])
+            hit_entry_pinned = bool(ent_info["is_pinned"])
+            if not eff_mtime_iso and ent_info.get("latest_mtime_iso"):
+                eff_mtime_iso = str(ent_info["latest_mtime_iso"])
+        elif ek in ("file", "slide", "media", "web_app") and (raw_rel or raw_title):
+            matched_leaf = ""
+            mroots = project_roots_by_pid.get(pid_s)
+            if mroots and raw_rel:
+                r_low_chk = raw_rel.replace("\\", "/").strip("/").lower()
+                for rp_l, rp_leaf in mroots:
+                    if r_low_chk == rp_l or r_low_chk.startswith(rp_l + "/"):
+                        matched_leaf = rp_leaf
+                        break
+            hit_entry_id, hit_entry_title = _infer_auto_entry_label(
+                pid_s, raw_rel, str(fmeta["name"] if fmeta is not None else raw_title), matched_leaf
+            )
+            hit_entry_origin = "auto"
+
+        t_meta = _format_temporal_meta(
+            eff_mtime_iso,
+            now_ts=now_ts,
+            mtime_epoch=cmeta["mtime_ep"] if cmeta["mtime_ep"] > 0.0 else None,
+        )
+
         is_first_in_proj = bool(pid_s and pid_s not in primary_seen_projs and len(primary_seen_projs) < 5)
         is_primary = bool(
             deliv_role not in ("ai_process_junk", "vendored_env", "version_history")
@@ -1978,22 +4150,23 @@ def stage1_local_search(
             "workspace_id": str(row["workspace_id"] or ""),
             "project_id": pid_s or None,
             "project_name": str(row["project_name"]) if row["project_name"] else None,
-            "title": raw_title or str(row["title"] or ""),
-            "subtitle": _clean_snippet_text(str(row["subtitle"] or "")),
+            "title": raw_title or raw_title_src,
+            "subtitle": _clean_snippet_text(raw_subtitle_src),
             "human_summary": human_sum,
             "snippet": (
                 match_locs[0]["excerpt"]
                 if match_locs and len(match_locs[0]["excerpt"]) >= 28
                 else _make_snippet(
-                    str(row["title"] or ""),
-                    str(row["abstract"] or ""),
-                    hit_body_full,
+                    raw_title_src,
+                    raw_abstract_src,
+                    hit_body_full[:16000],
                     all_match_tokens,
                 )
             ),
             "rel_path": raw_rel,
             "abs_path": raw_abs_path,
             "ext": hit_ext,
+            "size_bytes": hit_size_bytes,
             "deliverable_role": deliv_role,
             "role_badge": role_badge,
             "is_primary_target": is_primary,
@@ -2002,7 +4175,19 @@ def stage1_local_search(
             "is_canonical": hit_canonical,
             "score": round(score, 6),
             "channels": ch_list,
-            "updated_at": str(row["updated_at"] or ""),
+            "updated_at": str(t_meta["mtime_iso"] or row["updated_at"] or ""),
+            "mtime_iso": t_meta["mtime_iso"],
+            "date_ymd": t_meta["date_ymd"],
+            "days_ago": t_meta["days_ago"],
+            "is_recent_7d": bool(t_meta["is_recent_7d"]),
+            "is_recent_30d": bool(t_meta["is_recent_30d"]),
+            "entry_id": hit_entry_id,
+            "entry_title": hit_entry_title,
+            "entry_origin": hit_entry_origin,
+            "entry_is_verified": hit_entry_verified,
+            "entry_is_pinned": hit_entry_pinned,
+            "collapsed_count": int(grp["collapsed_count"]),
+            "collapsed_siblings": grp["collapsed_siblings"],
             "thumb_url": thumb_url,
             "slide_no": resolved_slide_no,
             "file_id": resolved_fid,
@@ -2017,7 +4202,7 @@ def stage1_local_search(
     return {
         "stage1_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "channels_used": channels_used,
-        "total_hits": len(scored_hits),
+        "total_hits": total_distinct_groups,
         "hits": hits_hydrated[: int(limit)],
         "_network_pool": hits_hydrated,
     }
@@ -2031,7 +4216,7 @@ def build_project_network(
     max_projects: int = 8,
     max_targets_per_project: int = 6,
 ) -> dict[str, Any]:
-    """Build organic 2-level cross-project target network (`SearchResponse.project_network`) in <2 ms."""
+    """Build organic 2-level cross-project target network (`SearchResponse.project_network`) in <1 ms."""
     if not hits_pool:
         return {
             "query": query,
@@ -2040,17 +4225,20 @@ def build_project_network(
             "projects": [],
         }
 
-    # Fetch short_label & parent_id for projects
-    proj_info: dict[str, dict[str, Any]] = {}
-    try:
-        for pr in conn.execute("SELECT id, parent_id, name, short_label FROM projects;").fetchall():
-            proj_info[str(pr["id"])] = {
-                "name": str(pr["name"] or pr["id"]),
-                "short_label": str(pr["short_label"] or pr["name"] or pr["id"]),
-                "parent_id": str(pr["parent_id"]) if pr["parent_id"] else None,
-            }
-    except sqlite3.OperationalError:
-        pass
+    # Reuse preloaded project metadata from search accelerator (zero extra SQL roundtrip!)
+    accel = preload_search_accelerator(conn)
+    proj_info: dict[str, dict[str, Any]] = accel.get("proj_info_by_id") or {}
+    if not proj_info:
+        proj_info = {}
+        try:
+            for pr in conn.execute("SELECT id, parent_id, name, short_label FROM projects;").fetchall():
+                proj_info[str(pr["id"])] = {
+                    "name": str(pr["name"] or pr["id"]),
+                    "short_label": str(pr["short_label"] or pr["name"] or pr["id"]),
+                    "parent_id": str(pr["parent_id"]) if pr["parent_id"] else None,
+                }
+        except sqlite3.OperationalError:
+            pass
 
     buckets: dict[str, dict[str, Any]] = {}
     for h in hits_pool[:40]:
@@ -2093,7 +4281,7 @@ def build_project_network(
     vis_pids = [b["project_id"] for b in ordered_projs]
     vis_set = set(vis_pids)
 
-    # Cross-project relations among matched projects (`knowledge_edges` + `edge_evidence` + umbrella links)
+    # Cross-project relations among matched projects (strictly prioritizing human > agent > inferred_evidence > seed)
     rel_map: dict[str, list[dict[str, Any]]] = {pid: [] for pid in vis_pids}
     seen_rel: set[tuple[str, str, str, str]] = set()
     if len(vis_pids) >= 2:
@@ -2106,7 +4294,12 @@ def build_project_network(
                 WHERE invalid_at IS NULL
                   AND source_kind = 'project' AND target_kind = 'project'
                   AND source_id IN ({ph}) AND target_id IN ({ph})
-                ORDER BY CASE WHEN origin = 'inferred_evidence' THEN 0 ELSE 1 END ASC, weight DESC;
+                ORDER BY CASE origin
+                    WHEN 'human' THEN 0
+                    WHEN 'agent' THEN 1
+                    WHEN 'inferred_evidence' THEN 2
+                    ELSE 3
+                END ASC, weight DESC;
                 """,
                 [*vis_pids, *vis_pids],
             ).fetchall()
@@ -2711,7 +4904,7 @@ def unified_search(
     modality: str = "all",
     project_id: str | None = None,
     workspace_id: str | None = None,
-    domain: str = "research",
+    domain: str = "all",
     limit: int = 20,
     everything: bool = False,
 ) -> dict[str, Any]:

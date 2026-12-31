@@ -3,7 +3,9 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUpRight,
   ExternalLink,
+  GitBranch,
   Info,
+  Layers,
   LayoutGrid,
   LayoutList,
   Loader2,
@@ -15,15 +17,20 @@ import {
   Zap,
 } from "lucide-react";
 import { atlasApi } from "../lib/api";
+import { resolveFileFormat } from "../lib/fileFormats";
 import {
   AGENT_META,
   cleanPreviewText,
+  compactDirLabel,
+  formatDateTime,
+  formatDateWithRelative,
   formatFallbackReason,
   formatHumanSummary,
   formatLatency,
   formatNumber,
   formatRelativeTime,
   groupMultiVersionFileRecords,
+  isIsoRecentDays,
   resolveDeliverableRoleBadge,
   resolveFileThumbUrl,
   SEARCH_MODALITY_LABELS,
@@ -69,7 +76,6 @@ import {
   StructureTriggerButton,
 } from "./ProjectStructurePopover";
 import { SearchHitNetworkCanvas } from "./SearchHitNetworkCanvas";
-import { FileGridTile } from "./FileIconGrid";
 
 const EXAMPLE_QUERIES = [
   "项目总结",
@@ -80,6 +86,78 @@ const EXAMPLE_QUERIES = [
 ];
 
 const LOCKED_DEEPSEEK_MODEL = "deepseek-flash";
+
+type EnrichedSearchHit = SearchHit & {
+  entry_id?: string | null;
+  entry_title?: string | null;
+  collapsed_count?: number | null;
+  collapsed_siblings?: Array<{
+    file_id?: string | null;
+    title?: string | null;
+    name?: string | null;
+    rel_path?: string | null;
+    mtime_iso?: string | null;
+  }> | null;
+  mtime_iso?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean | null;
+};
+
+function resolveHitTemporalAndEntry(hit: SearchHit, clientVersionHits: SearchHit[]) {
+  const eh = hit as EnrichedSearchHit;
+  const iso =
+    (typeof eh.mtime_iso === "string" && eh.mtime_iso.trim()) ||
+    (typeof hit.updated_at === "string" && hit.updated_at.trim()) ||
+    null;
+  const dateLabel =
+    formatDateWithRelative(iso, {
+      alwaysIncludeYear: true,
+      dateYmd: eh.date_ymd,
+      daysAgo: eh.days_ago,
+    }) || (iso ? formatRelativeTime(iso) : "");
+  const isRecent7d = isIsoRecentDays(
+    iso,
+    7,
+    eh.is_recent_7d ?? undefined,
+    eh.days_ago ?? undefined
+  );
+  const entryTitle =
+    typeof eh.entry_title === "string" && eh.entry_title.trim().length > 0
+      ? cleanPreviewText(eh.entry_title.trim()) || eh.entry_title.trim()
+      : null;
+  const backendCollapsed = Math.max(0, Number(eh.collapsed_count ?? 0) || 0);
+  const collapsedTotal = backendCollapsed + clientVersionHits.length;
+
+  const siblingNames: string[] = [];
+  if (Array.isArray(eh.collapsed_siblings)) {
+    for (const sib of eh.collapsed_siblings) {
+      const nm = (sib?.title || sib?.name || "").trim();
+      if (nm) siblingNames.push(nm);
+    }
+  }
+  for (const vh of clientVersionHits) {
+    const nm = (vh.title || "").trim();
+    if (nm && !siblingNames.includes(nm)) siblingNames.push(nm);
+  }
+  const collapsedTooltip =
+    siblingNames.length > 0
+      ? `已折叠同条目或重复副本：${siblingNames.slice(0, 6).join("、")}${
+          siblingNames.length > 6 ? ` 等 ${collapsedTotal} 份` : ""
+        }`
+      : collapsedTotal > 0
+        ? `已折叠 ${collapsedTotal} 份同条目或重复副本`
+        : undefined;
+
+  return {
+    iso,
+    dateLabel,
+    isRecent7d,
+    entryTitle,
+    collapsedTotal,
+    collapsedTooltip,
+  };
+}
 
 interface CommandSearchProps {
   health: HealthResponse | null;
@@ -437,7 +515,7 @@ export function CommandSearch({
           rel_path: hit.rel_path,
           is_canonical: hit.is_primary_target || hit.is_canonical,
           verify_weight: Math.round((hit.score ?? 0) * 1000) - origIdx,
-          mtime_iso: hit.updated_at,
+          mtime_iso: (hit as EnrichedSearchHit).mtime_iso || hit.updated_at,
           adoption_state: hit.adoption_state,
           deliverable_role: hit.deliverable_role,
           _hit: hit,
@@ -572,7 +650,7 @@ export function CommandSearch({
             absPath: matched.abs_path,
             ext: matched.ext,
             sizeBytes: matched.size_bytes,
-            mtimeIso: matched.updated_at,
+            mtimeIso: (matched as EnrichedSearchHit).mtime_iso || matched.updated_at,
             projectId: matched.project_id,
             projectName: matched.project_name,
             verificationTier: matched.verification_tier,
@@ -1220,77 +1298,7 @@ export function CommandSearch({
                       hit.entity_kind !== "anchor" &&
                       hit.modality !== "session";
 
-                    if (isFileLikeHit) {
-                      return (
-                        <FileGridTile
-                          key={`grid-${hit.entity_kind}-${hit.entity_id}-${hit.doc_id}`}
-                          fileId={resolvedFileId}
-                          mediaId={resolvedMediaId}
-                          name={hit.title}
-                          ext={
-                            hit.ext ||
-                            (hit.entity_kind === "slide" ? ".pptx" : undefined)
-                          }
-                          relPath={hit.rel_path}
-                          absPath={hit.abs_path}
-                          projectId={hit.project_id}
-                          projectName={hit.project_name}
-                          sizeBytes={hit.size_bytes}
-                          mtimeIso={hit.updated_at}
-                          thumbUrl={resolvedThumb}
-                          verificationTier={hit.verification_tier}
-                          deliverableRole={hit.deliverable_role}
-                          roleBadge={hit.role_badge}
-                          reviewState={hit.review_state}
-                          adoptionState={hit.adoption_state}
-                          isCanonical={hit.is_canonical}
-                          humanSummary={hit.human_summary}
-                          snippet={hit.snippet}
-                          slideNo={hit.slide_no}
-                          matchLocations={hit.match_locations}
-                          activeQuery={query}
-                          historyCount={versionHits.length}
-                          versions={
-                            versionHits.length > 0
-                              ? [hit, ...versionHits].map((vh, vIdx) => ({
-                                  id:
-                                    vh.file_id ??
-                                    vh.entity_id.split(":")[0],
-                                  name: vh.title,
-                                  ext: vh.ext,
-                                  rel_path: vh.rel_path,
-                                  absPath: vh.abs_path,
-                                  abs_path: vh.abs_path,
-                                  size_bytes: vh.size_bytes,
-                                  mtime_iso: vh.updated_at,
-                                  thumb_url: vh.thumb_url,
-                                  human_summary: vh.human_summary,
-                                  verification_tier: vh.verification_tier,
-                                  deliverable_role: vh.deliverable_role,
-                                  role_badge: vh.role_badge,
-                                  review_state: vh.review_state,
-                                  adoption_state: vh.adoption_state,
-                                  is_canonical: vh.is_canonical,
-                                  tag: vIdx === 0 ? "最新" : `版本 ${vIdx + 1}`,
-                                }))
-                              : undefined
-                          }
-                          isSelected={isActive}
-                          isHighlighted={hit.is_primary_target}
-                          onSelect={() => setActiveIndex(idx)}
-                          onPrimaryActivate={() => handleSelectHit(hit)}
-                          onOpenAction={(kind, payload) => {
-                            if (
-                              payload.path &&
-                              (kind === "default_app" || kind === "explorer_select")
-                            ) {
-                              onOpenFile(payload.path, kind);
-                            }
-                          }}
-                        />
-                      );
-                    }
-
+                    const hitMeta = resolveHitTemporalAndEntry(hit, versionHits);
                     const semanticBadge = getSemanticHitBadge(hit);
                     const agentInfo = hit.agent ? AGENT_META[hit.agent] : null;
                     const humanSummary = formatHumanSummary({
@@ -1303,13 +1311,64 @@ export function CommandSearch({
                       verificationTier: hit.verification_tier,
                       deliverableRole: hit.deliverable_role,
                     });
+                    const roleBadge = resolveDeliverableRoleBadge({
+                      deliverableRole: hit.deliverable_role,
+                      roleBadge: hit.role_badge,
+                      verificationTier: hit.verification_tier,
+                      reviewState: hit.review_state,
+                      adoptionState: hit.adoption_state,
+                      isCanonical: hit.is_canonical,
+                      name: hit.title,
+                      relPath: hit.rel_path,
+                      humanSummary,
+                    });
+                    const resolvedFmt = isFileLikeHit
+                      ? resolveFileFormat(
+                          hit.title,
+                          hit.ext || (hit.entity_kind === "slide" ? ".pptx" : undefined),
+                          hit.rel_path
+                        )
+                      : null;
+                    const firstLoc = hit.match_locations?.[0] ?? null;
 
                     return (
                       <div
                         key={`grid-${hit.entity_kind}-${hit.entity_id}-${hit.doc_id}`}
                         role="button"
                         tabIndex={0}
-                        onMouseEnter={() => setActiveIndex(idx)}
+                        onMouseEnter={(e) => {
+                          setActiveIndex(idx);
+                          if (hit.entity_kind !== "project") {
+                            triggerUniversalPeek(
+                              {
+                                fileId: resolvedFileId,
+                                mediaId: resolvedMediaId,
+                                name: hit.title,
+                                relPath: hit.rel_path,
+                                absPath: hit.abs_path,
+                                ext: hit.ext,
+                                sizeBytes: hit.size_bytes,
+                                mtimeIso: hitMeta.iso,
+                                projectId: hit.project_id,
+                                projectName: hit.project_name,
+                                verificationTier: hit.verification_tier,
+                                deliverableRole: hit.deliverable_role,
+                                roleBadge: hit.role_badge,
+                                reviewState: hit.review_state,
+                                adoptionState: hit.adoption_state,
+                                isCanonical: hit.is_canonical,
+                                humanSummary: hit.human_summary,
+                                snippet: hit.snippet,
+                                thumbUrl: resolvedThumb,
+                                slideNo: hit.slide_no,
+                                matchLocations: hit.match_locations,
+                                activeQuery: query,
+                              },
+                              e.currentTarget
+                            );
+                          }
+                        }}
+                        onMouseLeave={() => scheduleDismissUniversalPeek()}
                         onClick={(e) => {
                           if (
                             handleAltClickStructure(e, {
@@ -1317,6 +1376,7 @@ export function CommandSearch({
                                 hit.entity_kind === "project"
                                   ? hit.entity_id
                                   : hit.project_id,
+                              targetFileId: resolvedFileId,
                               fallbackTitle: hit.project_name || hit.title,
                             })
                           ) {
@@ -1333,28 +1393,199 @@ export function CommandSearch({
                         className={`group/stile relative rounded-[11px] border p-2.5 flex flex-col justify-between gap-2 cursor-pointer select-none transition-all ${
                           hit.is_primary_target || isActive
                             ? "border-[var(--atlas-accent)] ring-1 ring-[var(--atlas-accent)]/45 bg-[var(--atlas-accent-soft)]/25"
-                            : "border-[var(--atlas-border)] bg-[var(--atlas-surface)] hover:border-[var(--atlas-accent)] hover:shadow-md"
+                            : roleBadge.tone === "submitted_final"
+                              ? "border-emerald-500/50 bg-[var(--atlas-surface)] hover:border-emerald-500 hover:shadow-md"
+                              : "border-[var(--atlas-border)] bg-[var(--atlas-surface)] hover:border-[var(--atlas-accent)] hover:shadow-md"
                         }`}
                       >
-                        <div className="relative h-[128px] w-full rounded-[8px] bg-[var(--atlas-surface-subtle)]/70 dark:bg-[var(--atlas-surface-elevated)]/65 border border-[var(--atlas-border)]/75 flex flex-col items-center justify-center gap-2 p-2">
-                          <ModalityIcon hit={hit} />
-                          <span
-                            className="px-2 py-0.5 rounded-full text-[10px] font-medium"
-                            style={{
-                              backgroundColor: semanticBadge.softVar,
-                              color: semanticBadge.colorVar,
-                            }}
-                          >
-                            {agentInfo ? `${agentInfo.short} · ${semanticBadge.label}` : semanticBadge.label}
-                          </span>
-                        </div>
-                        <div className="space-y-1 min-w-0">
-                          <div className="text-xs font-semibold text-[var(--atlas-ink)] group-hover/stile:text-[var(--atlas-accent)] line-clamp-1">
-                            {cleanPreviewText(hit.title)}
+                        {isFileLikeHit ? (
+                          <div className="relative h-[120px] w-full rounded-[8px] bg-[var(--atlas-surface-subtle)]/70 [.dark_&]:bg-[var(--atlas-surface-elevated)]/65 border border-[var(--atlas-border)]/75 flex items-center justify-center p-1.5 overflow-hidden">
+                            <InlineFileThumb
+                              fileId={resolvedFileId}
+                              mediaId={resolvedMediaId}
+                              thumbUrl={resolvedThumb}
+                              name={hit.title}
+                              ext={
+                                hit.ext ||
+                                (hit.entity_kind === "slide" ? ".pptx" : undefined)
+                              }
+                              relPath={hit.rel_path}
+                              absPath={hit.abs_path}
+                              projectId={hit.project_id}
+                              page={matchedPage}
+                              clickableJump={false}
+                              widthPx={216}
+                              heightPx={108}
+                              fitNaturalHeight
+                              showExtBadge={false}
+                              fallbackIcon={
+                                <div className="flex flex-col items-center justify-center gap-1.5">
+                                  <FileTypeGlyph
+                                    name={hit.title}
+                                    ext={
+                                      hit.ext ||
+                                      (hit.entity_kind === "slide" ? ".pptx" : undefined)
+                                    }
+                                    relPath={hit.rel_path}
+                                    size={38}
+                                  />
+                                  {resolvedFmt && (
+                                    <span
+                                      style={{ color: resolvedFmt.accentColor }}
+                                      className="font-mono text-[9.5px] font-bold tracking-wider"
+                                    >
+                                      {resolvedFmt.shortTag}
+                                    </span>
+                                  )}
+                                </div>
+                              }
+                              className="!rounded-[6px] shadow-xs"
+                            />
+
+                            {resolvedFmt && (
+                              <span
+                                style={{
+                                  color: resolvedFmt.accentColor,
+                                  backgroundColor: "var(--atlas-surface)",
+                                }}
+                                className="pointer-events-none absolute left-1.5 top-1.5 px-1.5 py-0.2 rounded font-mono text-[8.5px] font-bold border border-[var(--atlas-border)]/80 opacity-92 shadow-2xs"
+                              >
+                                {resolvedFmt.shortTag}
+                              </span>
+                            )}
+
+                            {firstLoc && (
+                              <span className="pointer-events-none absolute left-1.5 bottom-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded font-mono text-[9px] font-semibold bg-amber-500 text-slate-950 shadow-xs">
+                                <MapPin className="w-2.5 h-2.5" />
+                                {firstLoc.label}
+                              </span>
+                            )}
+
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover/stile:opacity-100 transition-opacity"
+                            >
+                              {(hit.project_id || resolvedFileId) && (
+                                <StructureTriggerButton
+                                  projectId={hit.project_id}
+                                  targetFileId={resolvedFileId}
+                                  fallbackTitle={hit.project_name || hit.title}
+                                  iconOnly
+                                  className="!w-6 !h-6 !p-0 !bg-[var(--atlas-surface)]/95 shadow-xs"
+                                />
+                              )}
+                              {(hit.abs_path || resolvedFileId || resolvedMediaId) && (
+                                <CopyPathButton
+                                  absPath={hit.abs_path}
+                                  relPath={hit.rel_path}
+                                  fileId={resolvedFileId}
+                                  mediaId={resolvedMediaId}
+                                  fileName={hit.title}
+                                  projectId={hit.project_id}
+                                  iconOnly
+                                  className="!w-6 !h-6 !p-0 !bg-[var(--atlas-surface)]/95 shadow-xs"
+                                />
+                              )}
+                              {hit.abs_path && (
+                                <IconActionBtn
+                                  size="xs"
+                                  icon={<ExternalLink className="w-3 h-3" />}
+                                  label="打开原文件"
+                                  onClick={() => onOpenFile(hit.abs_path, "default_app")}
+                                  className="!w-6 !h-6 !p-0 !bg-[var(--atlas-surface)]/95 shadow-xs"
+                                />
+                              )}
+                            </div>
                           </div>
-                          <p className="text-[10.5px] text-[var(--atlas-ink-secondary)] line-clamp-2 leading-snug">
+                        ) : (
+                          <div className="relative h-[120px] w-full rounded-[8px] bg-[var(--atlas-surface-subtle)]/70 [.dark_&]:bg-[var(--atlas-surface-elevated)]/65 border border-[var(--atlas-border)]/75 flex flex-col items-center justify-center gap-2 p-2">
+                            <ModalityIcon hit={hit} />
+                            <span
+                              className="px-2 py-0.5 rounded-full text-[10px] font-medium"
+                              style={{
+                                backgroundColor: semanticBadge.softVar,
+                                color: semanticBadge.colorVar,
+                              }}
+                            >
+                              {agentInfo
+                                ? `${agentInfo.short} · ${semanticBadge.label}`
+                                : semanticBadge.label}
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-start gap-1.5 min-w-0">
+                            {roleBadge.tone === "submitted_final" && (
+                              <span
+                                className="mt-1 w-2 h-2 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                                title="正式提交定稿"
+                              />
+                            )}
+                            <div className="text-xs font-semibold text-[var(--atlas-ink)] group-hover/stile:text-[var(--atlas-accent)] line-clamp-1 break-all">
+                              {isFileLikeHit ? hit.title : cleanPreviewText(hit.title)}
+                            </div>
+                          </div>
+
+                          {hitMeta.entryTitle && (
+                            <div
+                              title={`所属条目：${hitMeta.entryTitle}`}
+                              className="flex items-center gap-1 text-[10px] text-[var(--atlas-ink-secondary)] min-w-0"
+                            >
+                              <Layers className="w-2.5 h-2.5 text-[var(--atlas-accent)]/80 shrink-0" />
+                              <span className="truncate">所属条目：{hitMeta.entryTitle}</span>
+                            </div>
+                          )}
+
+                          <p className="text-[10.5px] text-[var(--atlas-ink-secondary)] line-clamp-1 leading-snug">
                             {highlightTextWithQuery(humanSummary, query)}
                           </p>
+
+                          <div className="pt-0.5 flex flex-wrap items-center justify-between gap-1 text-[10px] tabular-nums">
+                            {hitMeta.dateLabel ? (
+                              <span
+                                title={
+                                  hitMeta.iso
+                                    ? `修改时间：${formatDateTime(hitMeta.iso)}`
+                                    : undefined
+                                }
+                                className={`inline-flex items-center gap-1 font-mono whitespace-nowrap ${
+                                  hitMeta.isRecent7d
+                                    ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                                    : "text-[var(--atlas-ink-muted)]"
+                                }`}
+                              >
+                                {hitMeta.isRecent7d && (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span>{hitMeta.dateLabel}</span>
+                              </span>
+                            ) : (
+                              <span className="text-[var(--atlas-ink-muted)] truncate">
+                                {hit.project_name || ""}
+                              </span>
+                            )}
+                            {hit.project_name && hitMeta.dateLabel && (
+                              <span className="text-[var(--atlas-accent)]/90 font-medium truncate max-w-[96px]">
+                                {hit.project_name}
+                              </span>
+                            )}
+                          </div>
+
+                          {hitMeta.collapsedTotal > 0 && (
+                            <div
+                              title={hitMeta.collapsedTooltip}
+                              className="inline-flex items-center gap-1 text-[10px] text-[var(--atlas-ink-muted)] tabular-nums"
+                            >
+                              <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                              <span className="truncate">
+                                已折叠 {hitMeta.collapsedTotal} 份同条目/副本
+                              </span>
+                            </div>
+                          )}
                         </div>
                       </div>
                     );
@@ -1398,6 +1629,7 @@ export function CommandSearch({
 
                     const agentInfo = hit.agent ? AGENT_META[hit.agent] : null;
                     const semanticBadge = getSemanticHitBadge(hit);
+                    const hitMeta = resolveHitTemporalAndEntry(hit, versionHits);
 
                     const humanSummary = formatHumanSummary({
                       humanSummary: hit.human_summary,
@@ -1437,7 +1669,7 @@ export function CommandSearch({
                                 absPath: hit.abs_path,
                                 ext: hit.ext,
                                 sizeBytes: hit.size_bytes,
-                                mtimeIso: hit.updated_at,
+                                mtimeIso: hitMeta.iso,
                                 projectId: hit.project_id,
                                 projectName: hit.project_name,
                                 verificationTier: hit.verification_tier,
@@ -1475,7 +1707,7 @@ export function CommandSearch({
                         }}
                         className={`group flex items-start gap-3 p-2.5 rounded-[var(--atlas-radius-md)] border cursor-pointer transition-all ${
                           hit.is_primary_target
-                            ? "border-amber-500/65 bg-amber-500/[0.045]"
+                            ? "border-amber-500/65 bg-amber-500/[0.045] [.dark_&]:bg-amber-400/[0.07]"
                             : isActive
                               ? "border-[var(--atlas-accent)]/60 bg-[var(--atlas-accent-soft)]/30"
                               : "border-[var(--atlas-border)] bg-[var(--atlas-surface)] hover:border-[var(--atlas-border-strong)]"
@@ -1549,11 +1781,6 @@ export function CommandSearch({
                                 {hit.project_name}
                               </span>
                             )}
-                            {versionHits.length > 0 && (
-                              <span className="px-1.5 py-0.2 rounded font-mono text-[10px] font-semibold bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] border border-[var(--atlas-accent)]/35 tabular-nums">
-                                共 {1 + versionHits.length} 版
-                              </span>
-                            )}
                             {hit.entity_kind === "project" && (
                               <span className="text-[10.5px] text-[var(--atlas-ink-muted)]">
                                 {semanticBadge.label}
@@ -1592,15 +1819,55 @@ export function CommandSearch({
                             </div>
                           )}
 
-                          <div className="mt-1 flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--atlas-ink-muted)]">
-                            {hit.rel_path && (
-                              <span className="font-mono truncate max-w-[420px]">
-                                {hit.rel_path}
+                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-[var(--atlas-ink-muted)]">
+                            {hitMeta.dateLabel && (
+                              <span
+                                title={
+                                  hitMeta.iso
+                                    ? `修改时间：${formatDateTime(hitMeta.iso)}`
+                                    : undefined
+                                }
+                                className={`inline-flex items-center gap-1 font-mono tabular-nums whitespace-nowrap ${
+                                  hitMeta.isRecent7d
+                                    ? "text-emerald-700 [.dark_&]:text-emerald-300 font-medium"
+                                    : "text-[var(--atlas-ink-muted)]"
+                                }`}
+                              >
+                                {hitMeta.isRecent7d && (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full bg-emerald-500 [.dark_&]:bg-emerald-400 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span>{hitMeta.dateLabel}</span>
                               </span>
                             )}
-                            <span className="tabular-nums">
-                              {formatRelativeTime(hit.updated_at)}
-                            </span>
+                            {hitMeta.entryTitle && (
+                              <span
+                                title={`所属条目：${hitMeta.entryTitle}`}
+                                className="inline-flex items-center gap-1 text-[var(--atlas-ink-secondary)] truncate max-w-[260px]"
+                              >
+                                <Layers className="w-3 h-3 text-[var(--atlas-accent)]/80 shrink-0" />
+                                <span className="truncate">所属条目：{hitMeta.entryTitle}</span>
+                              </span>
+                            )}
+                            {hitMeta.collapsedTotal > 0 && (
+                              <span
+                                title={hitMeta.collapsedTooltip}
+                                className="inline-flex items-center gap-1 text-[var(--atlas-ink-muted)] whitespace-nowrap tabular-nums"
+                              >
+                                <GitBranch className="w-3 h-3 shrink-0" />
+                                <span>已折叠 {hitMeta.collapsedTotal} 份同条目/副本</span>
+                              </span>
+                            )}
+                            {hit.rel_path && (
+                              <span
+                                title={hit.rel_path}
+                                className="font-mono truncate max-w-[300px]"
+                              >
+                                {compactDirLabel(hit.rel_path) || hit.rel_path}
+                              </span>
+                            )}
                           </div>
                         </div>
 

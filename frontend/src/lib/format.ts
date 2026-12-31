@@ -97,6 +97,135 @@ export function formatDateTime(iso: string | null | undefined): string {
   return `${y}-${m}-${day} ${hh}:${mm}`;
 }
 
+function parseIsoDateSafe(
+  iso: string | null | undefined
+): { date: Date; dateOnly: boolean } | null {
+  if (!iso) return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+  const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (ymdMatch) {
+    const y = Number(ymdMatch[1]);
+    const m = Number(ymdMatch[2]);
+    const day = Number(ymdMatch[3]);
+    const d = new Date(y, m - 1, day);
+    if (!Number.isNaN(d.getTime())) {
+      return { date: d, dateOnly: true };
+    }
+    return null;
+  }
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return null;
+  return { date: d, dateOnly: false };
+}
+
+export function isIsoRecentDays(
+  iso: string | null | undefined,
+  days = 7,
+  explicitFlag?: boolean | null,
+  daysAgo?: number | null
+): boolean {
+  if (days === 7 && typeof explicitFlag === "boolean") {
+    return explicitFlag;
+  }
+  if (typeof daysAgo === "number" && Number.isFinite(daysAgo)) {
+    return daysAgo <= days && daysAgo >= -1;
+  }
+  const parsed = parseIsoDateSafe(iso);
+  if (!parsed) return false;
+  const diffDays = (Date.now() - parsed.date.getTime()) / 86_400_000;
+  return diffDays <= days && diffDays >= -1;
+}
+
+export function formatDateWithRelative(
+  iso: string | null | undefined,
+  opts?: {
+    alwaysIncludeYear?: boolean;
+    dateYmd?: string | null;
+    daysAgo?: number | null;
+  }
+): string {
+  const parsed = parseIsoDateSafe(iso) ?? parseIsoDateSafe(opts?.dateYmd);
+  if (!parsed) {
+    if (typeof opts?.daysAgo === "number" && Number.isFinite(opts.daysAgo)) {
+      const dAgo = opts.daysAgo;
+      if (dAgo < 1) return "今天";
+      if (dAgo < 30) return `${Math.max(1, Math.round(dAgo))} 天前`;
+      if (dAgo < 365) return `${Math.max(1, Math.floor(dAgo / 30))} 个月前`;
+      return `${Math.max(1, Math.floor(dAgo / 365))} 年前`;
+    }
+    return "";
+  }
+
+  const { date, dateOnly } = parsed;
+  const now = new Date();
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const sameYear = y === now.getFullYear();
+  const datePart = opts?.alwaysIncludeYear || !sameYear ? `${y}-${m}-${day}` : `${m}-${day}`;
+
+  let rel: string;
+  if (dateOnly) {
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const targetStart = new Date(y, date.getMonth(), date.getDate()).getTime();
+    const calDays = Math.round((todayStart - targetStart) / 86_400_000);
+    if (calDays < 0) {
+      rel = `${Math.abs(calDays)} 天后`;
+    } else if (calDays === 0) {
+      rel = "今天";
+    } else if (calDays < 30) {
+      rel = `${calDays} 天前`;
+    } else if (calDays < 365) {
+      rel = `${Math.max(1, Math.floor(calDays / 30))} 个月前`;
+    } else {
+      rel = `${Math.max(1, Math.floor(calDays / 365))} 年前`;
+    }
+  } else {
+    const diffSec = Math.floor((now.getTime() - date.getTime()) / 1000);
+    if (diffSec < 0) {
+      const absSec = Math.abs(diffSec);
+      if (absSec < 3600) rel = "刚刚";
+      else if (absSec < 86400) rel = "今天";
+      else rel = `${Math.ceil(absSec / 86400)} 天后`;
+    } else if (diffSec < 60) {
+      rel = "刚刚";
+    } else if (diffSec < 3600) {
+      rel = `${Math.floor(diffSec / 60)} 分钟前`;
+    } else if (diffSec < 86400) {
+      rel = `${Math.floor(diffSec / 3600)} 小时前`;
+    } else {
+      const diffDay = Math.floor(diffSec / 86400);
+      if (diffDay < 30) rel = `${diffDay} 天前`;
+      else if (diffDay < 365) rel = `${Math.max(1, Math.floor(diffDay / 30))} 个月前`;
+      else rel = `${Math.max(1, Math.floor(diffDay / 365))} 年前`;
+    }
+  }
+
+  return `${datePart} · ${rel}`;
+}
+
+export function formatShortDateRange(
+  oldestIso: string | null | undefined,
+  latestIso: string | null | undefined
+): string {
+  const p1 = parseIsoDateSafe(oldestIso);
+  const p2 = parseIsoDateSafe(latestIso);
+  if (!p1 && !p2) return "";
+
+  const toYm = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+
+  if (p1 && !p2) return toYm(p1.date);
+  if (!p1 && p2) return toYm(p2.date);
+
+  const a = p1!.date.getTime() <= p2!.date.getTime() ? p1!.date : p2!.date;
+  const b = p1!.date.getTime() <= p2!.date.getTime() ? p2!.date : p1!.date;
+  const ymA = toYm(a);
+  const ymB = toYm(b);
+  return ymA === ymB ? ymA : `${ymA} ~ ${ymB}`;
+}
+
 export function dedupeVendorModel(
   vendor: string | null | undefined,
   model: string | null | undefined
@@ -980,24 +1109,32 @@ export function resolveDeliverableRoleBadge(opts: {
     };
   }
 
-  // 2. Pure AI Process Trash -> Muted Amber-Gray
+  // 2. Pure AI Process Trash / Explicitly Rejected Noise -> Muted Amber-Gray
+  //    (NEVER classify non-destructive `hidden_from_kr` or `withdrawn` files as trash!)
+  const isHiddenFromKr = opts.adoptionState === "hidden_from_kr";
+  const isExplicitRejectedNoise =
+    opts.adoptionState === "rejected_noise" ||
+    opts.adoptionState === "rejected" ||
+    (opts.reviewState === "rejected" &&
+      !isHiddenFromKr &&
+      opts.adoptionState !== "withdrawn");
   if (
-    exactBadge === "纯AI过程垃圾" ||
-    roleRaw.includes("ai_process_junk") ||
-    roleRaw.includes("trash") ||
-    roleRaw.includes("ai_junk") ||
-    roleRaw.includes("过程垃圾") ||
-    summaryRaw.includes("纯 ai 过程垃圾") ||
-    summaryRaw.includes("纯ai过程垃圾") ||
-    summaryRaw.includes("废稿") ||
-    opts.reviewState === "rejected" ||
-    opts.adoptionState === "rejected"
+    !isHiddenFromKr &&
+    (exactBadge === "纯AI过程垃圾" ||
+      roleRaw.includes("ai_process_junk") ||
+      roleRaw.includes("trash") ||
+      roleRaw.includes("ai_junk") ||
+      roleRaw.includes("过程垃圾") ||
+      summaryRaw.includes("纯 ai 过程垃圾") ||
+      summaryRaw.includes("纯ai过程垃圾") ||
+      summaryRaw.includes("废稿") ||
+      isExplicitRejectedNoise)
   ) {
     return {
       tone: "ai_trash",
       label: "纯AI过程垃圾",
       className:
-        "bg-amber-500/12 text-amber-800/85 dark:text-amber-300/85 border border-amber-500/28",
+        "bg-amber-500/12 text-amber-800/85 [.dark_&]:text-amber-300/85 border border-amber-500/28",
     };
   }
 
@@ -1468,7 +1605,13 @@ const MULTI_VERSION_DOC_EXTS = new Set<string>([
 ]);
 
 const STRUCTURAL_INDEX_TAIL_RE =
-  /(?:^|[\s_-])(?:chap|chapter|part|sec|section|fig|figure|scheme|table|tab|page|slide|step|stage|case|run|sample|specimen|site|fov|hw|homework|lec|lecture|week|lab|quiz|exam)$/i;
+  /(?:(?:^|[\s_-])(?:chap|chapter|part|sec|section|fig|figure|scheme|table|tab|page|slide|step|stage|case|run|sample|specimen|site|fov|hw|homework|lec|lecture|week|lab|quiz|exam)|(?:^|[\s_-])(?:第|图|表|章|节|点|样品|样本|试样|区域|批次))$/i;
+
+function isSufficientRevisionStem(stem: string): boolean {
+  const cjkCount = (stem.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  if (cjkCount >= 2) return true;
+  return stem.replace(/[\s_-]+/g, "").length >= 4;
+}
 
 const GENERIC_DIR_SCOPED_STEMS = new Set<string>([
   "readme",
@@ -1549,18 +1692,18 @@ function computeNormalizedVersionKeys(file: {
   }
 
   // Candidate trailing-number-stripped stem for document/office formats:
-  // strips ` 1`, `-1`, `_2`, or single trailing digit after letter/CJK (`manuscript2`),
-  // while never stripping 4-digit years (`2025`) or structural index stems (`Chapter 1`, `Figure 2`).
+  // strips ` 1`, `-1`, `_2`, or 1-2 trailing digits after letter/CJK (both CJK >= 2 chars & ASCII >= 4 chars),
+  // while never stripping 4-digit years (`2025`) or structural index stems (`Chapter 1`, `Figure 2`, `图1`, `样品2`).
   const strippedTrailingNum = (working || rawBase)
     .replace(
-      /(?:[\s_-]+(?!19\d{2}$|20\d{2}$)\d{1,2}|(?<=[a-zA-Z\u4e00-\u9fa5])\d{1})$/,
+      /(?:[\s_-]+(?!19\d{2}$|20\d{2}$)\d{1,2}|(?<=[a-zA-Z\u4e00-\u9fff])(?!19\d{2}$|20\d{2}$)\d{1,2})$/,
       ""
     )
     .replace(/[\s_-]+/g, " ")
     .trim();
 
   const candidateStem =
-    strippedTrailingNum.length >= 5 &&
+    isSufficientRevisionStem(strippedTrailingNum) &&
     !STRUCTURAL_INDEX_TAIL_RE.test(strippedTrailingNum)
       ? strippedTrailingNum.toLowerCase()
       : normExplicitStem;
@@ -1572,10 +1715,9 @@ function computeNormalizedVersionKeys(file: {
       ).toLowerCase()}::`
     : "";
 
-  const candidateDocKey =
-    candidateStem.length >= 3
-      ? `docfam:${candidateScope}${candidateStem}|${ext}`
-      : null;
+  const candidateDocKey = isSufficientRevisionStem(candidateStem)
+    ? `docfam:${candidateScope}${candidateStem}|${ext}`
+    : null;
 
   return { explicitKey, candidateDocKey };
 }

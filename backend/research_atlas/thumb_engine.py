@@ -29,6 +29,12 @@ from typing import Any
 
 from PIL import Image, ImageFile
 
+from .artifact_families import (
+    ROLE_BADGE_MAP,
+    classify_artifact_hygiene,
+    find_paired_plot_candidate,
+    infer_dataset_suite_info,
+)
 from . import config as _cfg
 from .config import THUMBS_DIR, detect_soffice_path, ensure_atlas_dirs, is_privacy_excluded
 
@@ -1289,108 +1295,17 @@ def find_paired_plot_file_row(
     rel_path: str,
     parent_dir: str,
 ) -> sqlite3.Row | None:
-    """Locate an existing sibling/child Python curve plot (`.png`, `.svg`, `.tif`, `.pdf`) using indexed `project_id` (<2 ms)."""
-    pdir = (parent_dir or "").replace("\\", "/").strip("/")
-    if not pdir:
-        return None
-    parent_up = pdir.rsplit("/", 1)[0] if "/" in pdir else ""
-    last_seg = pdir.rsplit("/", 1)[-1].lower()
-
-    dir_clauses = ["parent_dir = ?", "parent_dir GLOB ?"]
-    dir_params: list[Any] = [pdir, f"{pdir}/*"]
-    if parent_up and last_seg in ("data", "csv", "tables", "sources", "raw", "reports", "results"):
-        dir_clauses.append("parent_dir = ?")
-        dir_clauses.append("parent_dir GLOB ?")
-        dir_params.extend([parent_up, f"{parent_up}/*"])
-
-    proj_clause = "project_id = ? AND " if project_id else ""
-    proj_params = [project_id] if project_id else []
-
-    try:
-        cands = conn.execute(
-            f"""
-            SELECT id, name, rel_path, abs_path, ext, size_bytes, mtime_ns
-            FROM files
-            WHERE {proj_clause}is_excluded = 0
-              AND ext IN ('.png', '.svg', '.tif', '.tiff', '.jpg', '.jpeg', '.pdf', '.PNG', '.SVG', '.TIF', '.TIFF', '.PDF')
-              AND ({' OR '.join(dir_clauses)})
-            LIMIT 60;
-            """,
-            [*proj_params, *dir_params],
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return None
-
-    if not cands:
-        return None
-
-    stem = Path(name).stem.lower()
-    # Extract leading sample/condition prefix (e.g. `sample_01`, `run_12`, `spectrum_match_8`, `fig4_11`)
-    m_pref = re.match(r"^([a-z0-9]+(?:_[a-z0-9]+){1,2})", stem)
-    stem_pref = m_pref.group(1) if m_pref and len(m_pref.group(1)) >= 4 else stem
-
-    best_row: sqlite3.Row | None = None
-    best_score = -1.0
-    for r in cands:
-        if str(r["id"]) == file_id:
-            continue
-        r_rel = str(r["rel_path"] or "")
-        if is_privacy_excluded(r_rel)[0]:
-            continue
-        r_abs = Path(str(r["abs_path"] or ""))
-        if not r_abs.exists():
-            continue
-        r_name = str(r["name"] or "").lower()
-        r_stem = Path(r_name).stem.lower()
-        r_ext = str(r["ext"] or "").lower()
-        # Skip microscopy raw Electron Image / Site micrographs when looking for a curve plot unless stem matches
-        if any(skip in r_name for skip in ("electron image", "ipf", "band contrast")) and stem_pref not in r_stem:
-            continue
-
-        sc = 0.0
-        has_stem_match = False
-        if r_stem == stem:
-            sc += 50.0
-            has_stem_match = True
-        elif len(stem) >= 3 and (r_stem.startswith(stem + "_") or r_stem.startswith(stem + "-") or stem.startswith(r_stem + "_")):
-            sc += 36.0
-            has_stem_match = True
-        elif len(stem_pref) >= 4 and r_stem.startswith(stem_pref):
-            sc += 30.0
-            has_stem_match = True
-
-        r_pdir = r_rel.replace("\\", "/").rsplit("/", 1)[0] if "/" in r_rel.replace("\\", "/") else ""
-        r_leaf = r_pdir.rsplit("/", 1)[-1].lower() if r_pdir else ""
-        in_dedicated_campaign_results = bool(
-            r_pdir.startswith(pdir + "/")
-            and (r_leaf == "peak_average_results" or r_leaf.endswith("_results"))
-            and last_seg not in ("测温", "heat transfer", "diffusion", "sem", "xrd", "research")
-        )
-        # Astra P0-2: Never blindly pair an unrelated image in a broad directory without stem or dedicated campaign-result provenance
-        if not has_stem_match and not in_dedicated_campaign_results:
-            continue
-
-        if any(k in r_stem for k in ("overview", "peaks_plot", "peak_mean", "errorbar", "profile", "curve", "fit", "plot", "fig", "summary", "spectrum", "match")):
-            sc += 16.0
-        if r_ext == ".png":
-            sc += 6.0
-        elif r_ext == ".svg":
-            sc += 5.0
-        elif r_ext in (".tif", ".tiff"):
-            sc += 3.0
-        elif r_ext == ".pdf":
-            sc += 1.5
-
-        if r_pdir == pdir:
-            sc += 8.0
-        elif r_pdir.startswith(pdir + "/"):
-            sc += 6.0
-
-        if sc > best_score:
-            best_score = sc
-            best_row = r
-
-    return best_row if best_score >= 24.0 else None
+    """Locate an existing sibling/child curve plot (`.png`, `.svg`, `.tif`, `.pdf`) via unified `artifact_families` (<2 ms)."""
+    return find_paired_plot_candidate(
+        conn,
+        file_id=file_id,
+        project_id=project_id,
+        name=name,
+        rel_path=rel_path,
+        parent_dir=parent_dir,
+        privacy_check_fn=is_privacy_excluded,
+        check_disk_exists=True,
+    )
 
 
 def _parse_numeric_curve_from_file(
@@ -3624,63 +3539,6 @@ def _render_csv_curve_to_webp(
         xs, ys1, ys2, x_lbl, y1_lbl, y2_lbl, f"{spec_lbl} · {abs_path.stem}", target_w, dest_path
     )
 
-ROLE_BADGE_MAP: dict[str, str] = {
-    "submitted_final": "正式提交定稿",
-    "core_deliverable": "核心成果文档",
-    "curated_figure": "核心成果图表",
-    "workspace_guide": "工作目录说明",
-    "master_code": "核心成果文档",
-    "reference_literature": "有用参考",
-    "raw_experimental": "实验与表征原件",
-    "raw_simulation": "实验与表征原件",
-    "ai_useful_draft": "有用AI草稿",
-    "ai_process_junk": "纯AI过程垃圾",
-    "version_history": "历史迭代旧版",
-    "vendored_env": "开源库环境依赖",
-    "session_record": "历史会话结论",
-}
-
-_VENDORED_PATH_TOKENS: tuple[str, ...] = (
-    ".dist-info/",
-    ".egg-info/",
-    "/site-packages/",
-    "/node_modules/",
-    "/private/deps/",
-)
-_VENDORED_EXACT_NAMES: frozenset[str] = frozenset(
-    {
-        "installer",
-        "record",
-        "requested",
-        "wheel",
-        "metadata",
-        "top_level.txt",
-        "entry_points.txt",
-        "contributing.md",
-        "code_of_conduct.md",
-        "security.md",
-        "authors",
-        "authors.md",
-        "license",
-        "license.txt",
-        "license.md",
-        "member.txt",
-    }
-)
-_VENDORED_WEIGHT_EXTS: frozenset[str] = frozenset({".pth", ".onnx", ".safetensors", ".pt", ".ckpt", ".whl"})
-_AI_JUNK_MARKERS: tuple[str, ...] = (
-    "audit_tmp",
-    "/_tmp",
-    "_smoke",
-    "/smoke",
-    "docx_render_check",
-    "/qa_audit",
-    "/.codex-build/",
-    "/.tmp_pdfium/",
-    "log_only",
-    "round_only",
-    "candidate.pptx",
-)
 _BOILERPLATE_SUMMARY_PATTERNS: tuple[str, ...] = (
     "(已索引，点击展开文本预览)",
     "已索引，点击展开文本预览",
@@ -3701,75 +3559,8 @@ _RE_COL_RANGE_SPAM = re.compile(r"\b[A-Za-z0-9_]+\s*=\s*\[[-+0-9.eE]+,\s*[-+0-9.
 def infer_dataset_specimen_and_params(
     rel_path: str, name: str, ext_l: str = "", *, project_id: str | None = None
 ) -> tuple[str, str, str]:
-    """Infer `(suite_kind, specimen_label, params_label)` for tabular / curve / line-scan scientific data."""
-    norm = (rel_path or name or "").replace("\\", "/")
-    low = norm.lower()
-    name_l = (name or "").lower()
-    stem = Path(name or "data").stem
-
-    segs = [
-        s
-        for s in norm.split("/")[:-1]
-        if s and s.lower() not in ("research", "data", "output", "outputs", "csv", "reports", "tables")
-    ]
-    if any(k in low for k in ("timetable", "schedule", "syllabus", "课表", "选课", "排课", "成绩", "grading")):
-        specimen = f"{segs[-1]} 课程教务表格" if segs else "课程与时间安排表"
-    else:
-        specimen = f"{segs[-1]} 数据序列" if segs else f"{stem} 数据记录"
-
-    # Suite Kind & Measurement / Process Parameters (zero fabricated physical units)
-    if any(k in low for k in ("/heat transfer/", "测温", "红外", "thermography", "thermal_fit", "温升")):
-        suite_kind = "ir_thermography"
-        m_explicit_amp_ms = re.match(r"^(\d{2,4})\s*a[_-](\d+)[_-](\d+\s*ms)", name_l)
-        m_explicit_amp = re.search(r"(?:^|[_/\-\s])(\d{2,4})\s*a(?![a-z])", name_l)
-        m_seq_num = re.match(r"^(\d{1,4}(?:-\d+)?)$", stem)
-        m_fit = re.search(r"(\d{3})_(\d{3,4})_thermal_fit", low)
-        if m_fit:
-            params = f"#{m_fit.group(1)} 热响应与冷却拟合曲线"
-        elif m_explicit_amp_ms:
-            params = f"{m_explicit_amp_ms.group(1)} A · {m_explicit_amp_ms.group(3)} 脉冲红外测温温度-时间曲线"
-        elif m_explicit_amp:
-            params = f"{m_explicit_amp.group(1)} A 红外热像温度-时间曲线"
-        elif m_seq_num:
-            params = f"序列 #{m_seq_num.group(1)} 红外热像温度-时间曲线"
-        elif "peak" in name_l:
-            params = "红外测温峰值温度统计与稳态均值数据"
-        elif "line" in name_l:
-            params = "红外热像空间线分布温度剖面曲线"
-        elif ext_l in (".xlsx", ".xls"):
-            params = "多工况红外测温温升汇总表"
-        else:
-            params = f"红外热像非接触测温与热响应数据 ({stem})"
-    elif any(k in low for k in ("line data", "linescan", "线扫", "面扫", "_spectrum", "/eds", "/reports/site")):
-        suite_kind = "sem_linescan_eds"
-        m_site = re.search(r"(site\s*\d+|line\s*data\s*\d+)", low)
-        stag = f"{m_site.group(1).title()} · " if m_site else ""
-        if "面扫" in name or "区域成分" in name:
-            params = f"{stag}SEM-EDS 选区面扫元素定量成分数据"
-        elif "spectrum" in name_l:
-            params = f"{stag}SEM-EDS 能谱特征峰强度曲线"
-        else:
-            params = f"{stag}SEM-EDS 跨界面元素成分线扫描曲线"
-    elif any(k in low for k in ("ebsd", ".h5oina", "ipf")):
-        suite_kind = "ebsd_series"
-        params = f"EBSD 晶体取向与织构统计数据 ({stem})"
-    elif any(k in low for k in ("xrd", "gixrd", "gdoes")):
-        suite_kind = "xrd_gixrd"
-        params = f"XRD / GIXRD 衍射强度谱与物相匹配数据 ({stem})"
-    elif any(k in low for k in ("profile", "residual", "fsa", "twotimes", "dir_thickness", "/diffusion/")):
-        suite_kind = "diffusion_profile"
-        params = f"跨界面成分扩散剖面与误差拟合曲线 ({stem})"
-    elif any(k in low for k in ("comsol", "kmc", "fvm", "fem", "lammps", "/cases/")):
-        suite_kind = "sim_sweep"
-        params = f"数值仿真物理场剖面与动力学演化输出 ({stem})"
-    elif any(k in low for k in ("timetable", "schedule", "syllabus", "课表", "选课", "排课")):
-        suite_kind = "tabular_suite"
-        params = f"学期课程与时间安排表 ({stem})"
-    else:
-        suite_kind = "tabular_suite"
-        params = f"表格与数值记录 ({stem})"
-
-    return suite_kind, specimen, params
+    """Infer `(suite_kind, specimen_label, params_label)` via unified `artifact_families.infer_dataset_suite_info`."""
+    return infer_dataset_suite_info(rel_path, name, ext_l, project_id=project_id)
 
 
 def _row_val(obj: Any, key: str, default: Any = None) -> Any:
@@ -3795,6 +3586,7 @@ def infer_file_role_and_summary(row: Any) -> tuple[str, str, str]:
     review = str(_row_val(row, "review_state") or "").lower()
     vstate = str(_row_val(row, "version_state") or "").lower()
     is_canon = bool(int(_row_val(row, "is_canonical") or 0))
+    is_reg = bool(int(_row_val(row, "is_regenerable") or 0))
     size_b = int(_row_val(row, "size_bytes") or 0)
 
     meta_raw = _row_val(row, "metadata")
@@ -3821,28 +3613,39 @@ def infer_file_role_and_summary(row: Any) -> tuple[str, str, str]:
         if isinstance(k, str) and isinstance(v, str)
     }
 
-    role = str(meta_dict.get("deliverable_role") or "").strip()
-    if ext_l == ".pdf" and name_l.endswith("_one_page_report.pdf"):
+    hyg = classify_artifact_hygiene(
+        rel_path,
+        name,
+        ext_l,
+        archetype=archetype,
+        verification_tier=vtier,
+        origin=origin,
+        review_state=review,
+        adoption_state=adopt,
+        is_regenerable=is_reg,
+        size_bytes=size_b,
+        metadata=meta_dict,
+    )
+
+    # Explicit role override takes precedence; non-destructive `hidden_from_kr` never forces `ai_process_junk`
+    role = str(meta_dict.get("role_override") or meta_dict.get("deliverable_role") or "").strip()
+    if adopt == "rejected_noise" or (review == "rejected" and adopt not in ("hidden_from_kr", "withdrawn")):
+        role = "ai_process_junk"
+    elif hyg.is_vendored:
+        role = "vendored_env"
+    elif hyg.tier == "ai_process_junk" and role not in ("submitted_final",):
+        role = "ai_process_junk"
+    elif ext_l == ".pdf" and name_l.endswith("_one_page_report.pdf"):
         role = "core_deliverable"
+
     if role not in ROLE_BADGE_MAP:
-        if (
-            any(tok in rel_l for tok in _VENDORED_PATH_TOKENS)
-            or name_l in _VENDORED_EXACT_NAMES
-            or ext_l in _VENDORED_WEIGHT_EXTS
-            or (vtier == "regenerable" and origin == "external" and adopt == "withdrawn")
-        ):
+        if hyg.is_vendored:
             role = "vendored_env"
         elif adopt in ("submitted", "published") or name_l in sub_basenames:
             role = "submitted_final"
-        elif (
-            vstate in ("historical", "duplicate")
-            or vtier == "superseded"
-            or "sync-conflict" in name_l
-            or "- copy" in name_l
-            or "副本" in name_l
-        ):
+        elif vstate in ("historical", "duplicate") or vtier == "superseded" or hyg.is_copy_or_conflict:
             role = "version_history"
-        elif name_l == "1.docx" or any(jm in rel_l or jm in name_l for jm in _AI_JUNK_MARKERS):
+        elif hyg.tier == "ai_process_junk":
             role = "ai_process_junk"
         elif name_l in ("readme.md", "readme.txt", "agents.md", "runbook.md") or name_l.startswith("readme_"):
             role = "workspace_guide"
@@ -3893,7 +3696,7 @@ def infer_file_role_and_summary(row: Any) -> tuple[str, str, str]:
             role = "reference_literature"
         elif ext_l in (".py", ".m", ".mlx", ".cpp", ".ts", ".tsx", ".mjs") and is_canon:
             role = "master_code"
-        elif is_canon or review == "verified" or adopt == "adopted":
+        elif is_canon or review == "verified" or adopt in ("adopted", "hidden_from_kr"):
             role = "core_deliverable"
         else:
             role = "ai_useful_draft" if ext_l in (".md", ".txt", ".docx") else "core_deliverable"

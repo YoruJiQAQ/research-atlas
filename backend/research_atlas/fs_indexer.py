@@ -16,6 +16,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .artifact_families import (
+    BULK_DEDUP_MIN_BYTES,
+    DOC_LINEAGE_EXTS,
+    SMALL_DOC_DEDUP_EXTS,
+    SMALL_DOC_DEDUP_MIN_BYTES,
+    build_artifact_families,
+    compute_canonical_doc_family_keys,
+    extract_version_rank,
+    is_signal_file_for_rollup,
+    load_override_registry,
+    rank_duplicate_keeper,
+    select_family_canonical,
+)
 from . import config as _cfg
 from .config import (
     DEFAULT_CORPUS_WORKSPACE_ID,
@@ -848,112 +861,18 @@ def _fast_dir_footprint(root: Path, max_entries: int = 25_000) -> tuple[int, int
 
 
 # ---------------------------------------------------------------------------
-# Multi-Round Version Lineage Detection
+# Multi-Round Version Lineage, Cross-Format & Companion Family Detection
+# (Unified engine delegated to `artifact_families.py`)
 # ---------------------------------------------------------------------------
-
-_RE_VERSION_NUM = re.compile(r"(?:[_\-\s]+|^)v(\d+(?:\.\d+)*)", re.IGNORECASE)
-_RE_PAREN_NUM = re.compile(r"\((\d+)\)")
-_RE_DATE_YMD = re.compile(r"(202\d[-._]?\d{2}[-._]?\d{2})")
-_RE_DATE_MD = re.compile(r"(?:^|[\s_\-])(1[0-2]|0?[1-9])\.(\d{2})(?:\b|$)")
-_RE_COPY_WORDS = re.compile(
-    r"(?:\s*-\s*副本(?:\s*\([^)]*\))?|\s*-\s*copy(?:\s*\([^)]*\))?|\s*copy\b|\s*-\s*revised\b|\s*-\s*with lists\b|\s*-\s*updated title pages\b|\s*_\s*论文符号修订.*|\s*_\s*figures_renumbered_fixed|\s*marked\b|\s*final\b)",
-    re.IGNORECASE,
-)
-
-
-DOC_LINEAGE_EXTS: frozenset[str] = frozenset(
-    {".docx", ".doc", ".rtf", ".odt", ".pptx", ".ppt", ".pdf", ".xlsx", ".xls", ".ods", ".md", ".tex", ".py", ".zip"}
-)
-
-_RE_SYNC_CONFLICT_TAIL = re.compile(r"\.sync-conflict-\d{8}-\d{6}-[a-z0-9]+", re.IGNORECASE)
-_RE_AUTHOR_YEAR_PAPER = re.compile(r"^[a-z][a-z\s,.\-]{1,40}-\s*(?:19|20)\d{2}\s*-", re.IGNORECASE)
-_RE_EXPLICIT_REV_WORDS = re.compile(
-    r"(?:[\s_\-]+copy\b|\bcopy\s+of\s+|副本|[\s_\-]+(?:signed|draft|final|revised|updated|es|er)\b|"
-    r"(?:已签字|签字版|最终版|定稿|修改版|修订版|初稿|草稿))$",
-    re.IGNORECASE,
-)
-_RE_TRAILING_REV_DIGITS = re.compile(r"(?:[\s_\-]+(\d{1,2})|(?<=[a-zA-Z\u4e00-\u9fff])(\d{1}))$")
-_RE_STRUCTURAL_INDEX_TAIL = re.compile(
-    r"(?:\b(?:chap|chapter|part|sec|section|fig|figure|scheme|table|tab|page|slide|step|stage|case|run|"
-    r"sample|specimen|site|fov|line|linedata|map|hw|homework|lec|lecture|week|lab|quiz|exam|group|team|"
-    r"set|item|problem|question|no|num|id|ep|ar|task|round|phase|mode|model)|"
-    r"[第章节图表页步组题讲周])$",
-    re.IGNORECASE,
-)
 
 
 def _extract_version_rank(name: str) -> tuple[int, int, int, int, int, int]:
-    """Extract comparable numeric version rank from filename (signed/final > plain > numbered copy > OS copy)."""
-    low = name.lower()
-    stem = Path(name).stem.lower()
-    is_copy = 1 if ("副本" in low or " - copy" in low or "copy of " in low or "不对" in low or ".sync-conflict-" in low) else 0
-    is_signed_or_final = 1 if any(k in low for k in ("signed", "final", "approved", "定稿", "最终版", "正式")) else 0
-    major = minor = patch = 0
-    m = _RE_VERSION_NUM.search(low)
-    if m:
-        parts = [int(x) for x in m.group(1).split(".")[:3]]
-        major = parts[0] if len(parts) > 0 else 0
-        minor = parts[1] if len(parts) > 1 else 0
-        patch = parts[2] if len(parts) > 2 else 0
-    paren = 0
-    pm = list(_RE_PAREN_NUM.finditer(low))
-    if pm:
-        try:
-            paren = int(pm[-1].group(1))
-        except ValueError:
-            paren = 0
-    else:
-        tm = _RE_TRAILING_REV_DIGITS.search(stem)
-        if tm:
-            try:
-                paren = int(tm.group(1) or tm.group(2) or 0)
-            except ValueError:
-                paren = 0
-    return (1 - is_copy, is_signed_or_final, major, minor, patch, paren)
-
-
-def compute_canonical_doc_family_keys(name: str, ext: str) -> tuple[str, str] | None:
-    """Compute `(explicit_base, trailing_num_base)` for two-pass multi-version document family grouping (`R32` #4).
-
-    - `explicit_base`: normalized stem after stripping `.sync-conflict-*`, `(1)`, `v1.2`, `copy/副本/signed/final/draft`, and dates.
-    - `trailing_num_base`: `explicit_base` with a trailing 1-2 digit revision suffix (`-1`, ` 1`, `2`) stripped ONLY when
-      the remaining stem is >= 5 chars and does NOT end with a structural sequence word (`chap`, `fig`, `part`, `sample`, `hw`, `lec`, etc.).
-    """
-    low_ext = ext.lower()
-    if low_ext not in DOC_LINEAGE_EXTS:
-        return None
-    raw_stem = Path(name).stem
-    if _RE_AUTHOR_YEAR_PAPER.match(raw_stem):
-        return None
-
-    s = _RE_SYNC_CONFLICT_TAIL.sub("", raw_stem)
-    s = _RE_COPY_WORDS.sub(" ", s)
-    # Iteratively strip trailing status/copy qualifiers (`_signed`, `signed draft`, `_ES`, `(1)`)
-    for _ in range(3):
-        s_next = _RE_PAREN_NUM.sub(" ", s)
-        s_next = _RE_EXPLICIT_REV_WORDS.sub(" ", s_next).strip()
-        if s_next == s:
-            break
-        s = s_next
-    s = _RE_VERSION_NUM.sub(" ", s)
-    s = _RE_DATE_YMD.sub(" ", s)
-    s = _RE_DATE_MD.sub(" ", s)
-    explicit_base = re.sub(r"[\s_\-\.]+", " ", s).strip().lower()
-    if len(explicit_base) < 3:
-        return None
-
-    trailing_num_base = explicit_base
-    m_tr = _RE_TRAILING_REV_DIGITS.search(explicit_base)
-    if m_tr:
-        cand = explicit_base[: m_tr.start()].strip(" _-.")
-        if len(cand) >= 5 and not _RE_STRUCTURAL_INDEX_TAIL.search(cand):
-            trailing_num_base = cand
-
-    return explicit_base, trailing_num_base
+    """Extract comparable numeric version rank from filename (delegated to `artifact_families`)."""
+    return extract_version_rank(name)
 
 
 def _normalize_lineage_cluster(project_id: str | None, parent_dir: str, name: str, ext: str) -> str | None:
-    """Compute cross-directory named version chain key from optional profile rules; otherwise None (handled by two-pass sibling grouper)."""
+    """Compute cross-directory named version chain key from optional profile rules; otherwise None."""
     from .taxonomy import get_taxonomy_rules
 
     rules = get_taxonomy_rules().get("lineage_cluster_rules")
@@ -977,66 +896,37 @@ def _normalize_lineage_cluster(project_id: str | None, parent_dir: str, name: st
 
 
 def _detect_version_lineage(conn: sqlite3.Connection, workspace_id: str) -> tuple[int, int, int, list[str]]:
-    """Detect multi-round version chains via two-pass canonical document family grouping (`R32` #4), persist `artifact_lineage`, and backfill `files.version_group_id` across ALL files."""
+    """Detect unified version chains, cross-format export pairs, same-entity families, and human/agent overrides.
+
+    Delegates normalization, CJK/ASCII revision collapse, junk isolation, and `human > agent > auto` override
+    propagation to `artifact_families.py`, persists `artifact_lineage`, and backfills `files.version_group_id`.
+    """
     ensure_files_summary_columns(conn)
     now = utc_now_iso()
+    ov_reg = load_override_registry(conn, workspace_id=workspace_id)
+
     rows = conn.execute(
         """
         SELECT id, project_id, rel_path, parent_dir, name, ext, size_bytes, mtime_ns, mtime_iso,
-               verification_tier, verify_weight, is_canonical, version_group_id, metadata_json
+               content_hash, full_sha256, archetype, is_regenerable, origin, review_state,
+               adoption_state, verification_tier, verify_weight, is_canonical, version_group_id, metadata_json
         FROM files
         WHERE workspace_id = ? AND is_excluded = 0;
         """,
         (workspace_id,),
     ).fetchall()
 
-    clusters: dict[str, list[sqlite3.Row]] = defaultdict(list)
-    assigned_fids: set[str] = set()
+    fam = build_artifact_families(
+        rows,
+        overrides=ov_reg,
+        named_cluster_fn=_normalize_lineage_cluster,
+    )
 
-    # Pass 0: Named cross-folder research chains (e.g. Thesis V1..V3, Seminar presentation(1..5))
-    unassigned_rows: list[sqlite3.Row] = []
-    for r in rows:
-        ext_low = str(r["ext"]).lower()
-        named_ckey = _normalize_lineage_cluster(
-            r["project_id"], str(r["parent_dir"]), str(r["name"]), ext_low
-        )
-        if named_ckey:
-            clusters[named_ckey].append(r)
-            assigned_fids.add(str(r["id"]))
-        else:
-            unassigned_rows.append(r)
-
-    # Pass 1 & Pass 2: General two-pass sibling family detector per `(parent_dir_low, ext_low)`
-    by_dir_ext: dict[tuple[str, str], list[tuple[sqlite3.Row, str, str]]] = defaultdict(list)
-    for r in unassigned_rows:
-        ext_low = str(r["ext"]).lower()
-        low_dir = str(r["parent_dir"] or "").lower()
-        padded_dir = f"/{low_dir}/"
-        if any(k in padded_dir for k in ("/figures/v2", "/histories/", "/docx_render_check/", "/qa_render/", "/xrd workshop/", "/b_pearson")):
-            continue
-        keys = compute_canonical_doc_family_keys(str(r["name"]), ext_low)
-        if keys is not None:
-            by_dir_ext[(low_dir, ext_low)].append((r, keys[0], keys[1]))
-
-    for (low_dir, ext_low), entries in by_dir_ext.items():
-        if len(entries) < 2:
-            continue
-        # Group by trailing_num_base first: valid whenever >=2 siblings share `trailing_num_base`
-        by_trail: dict[str, list[sqlite3.Row]] = defaultdict(list)
-        for r, _exp_b, tr_b in entries:
-            by_trail[tr_b].append(r)
-        for tr_b, grp in by_trail.items():
-            if len(grp) >= 2:
-                ckey = f"{low_dir}::{tr_b}::{ext_low}"
-                clusters[ckey].extend(grp)
-                for gr in grp:
-                    assigned_fids.add(str(gr["id"]))
-
-    # Prune old supersedes lineage rows for this workspace before rebuilding cleanly
+    # Prune old family/version lineage rows for this workspace before rebuilding cleanly (keep `duplicate_of`)
     conn.execute(
         """
         DELETE FROM artifact_lineage
-        WHERE relation = 'supersedes'
+        WHERE relation IN ('supersedes', 'format_companion', 'entity_companion', 'curated_family')
           AND newer_file_id IN (SELECT id FROM files WHERE workspace_id = ?);
         """,
         (workspace_id,),
@@ -1047,27 +937,24 @@ def _detect_version_lineage(conn: sqlite3.Connection, workspace_id: str) -> tupl
     superseded_bytes = 0
     sample_paths: list[str] = []
     vgrp_map: dict[str, str] = {}
+    fam_kind_map: dict[str, str] = {}
 
-    for ckey, members in clusters.items():
+    # 1. Same-format multi-round version chains (`supersedes`)
+    for ckey, members in fam.version_clusters.items():
         if len(members) < 2:
             continue
         cluster_count += 1
         vgrp_id = make_stable_id("vgrp", workspace_id, ckey)
         for mr in members:
-            vgrp_map[str(mr["id"])] = vgrp_id
+            mfid = str(mr["id"])
+            vgrp_map[mfid] = vgrp_id
+            fam_kind_map[mfid] = "version_chain"
 
-        def _winner_key(row: sqlite3.Row) -> tuple[Any, ...]:
-            rel_low = str(row["rel_path"]).lower()
-            is_hv = 1 if row["verification_tier"] == "human_verified" else 0
-            not_history = 0 if ("/histories/" in rel_low or "/seminar/参考/writing/" in rel_low or "/archive/" in rel_low) else 1
-            ver_rank = _extract_version_rank(str(row["name"]))
-            return (is_hv, not_history, ver_rank, int(row["mtime_ns"]), int(row["size_bytes"]))
-
-        ordered = sorted(members, key=_winner_key, reverse=True)
+        ordered = select_family_canonical(members, overrides=ov_reg, prefer_format_priority=False)
         canonical = ordered[0]
         canonical_id = str(canonical["id"])
 
-        if canonical["verification_tier"] in ("human_verified", "canonical"):
+        if canonical["verification_tier"] in ("human_verified", "canonical") or ov_reg.is_human_or_agent_pinned(canonical_id):
             conn.execute(
                 "UPDATE files SET is_canonical = 1, version_state = 'current' WHERE id = ?;",
                 (canonical_id,),
@@ -1084,7 +971,7 @@ def _detect_version_lineage(conn: sqlite3.Connection, workspace_id: str) -> tupl
             older_id = str(older["id"])
             if older_id == canonical_id:
                 continue
-            superseded_bytes += int(older["size_bytes"])
+            superseded_bytes += int(older["size_bytes"] or 0)
             reason = f"Superseded by latest canonical version '{canonical['name']}' in cluster {ckey}"
             conn.execute(
                 """
@@ -1104,7 +991,7 @@ def _detect_version_lineage(conn: sqlite3.Connection, workspace_id: str) -> tupl
                 ),
             )
             lineage_links += 1
-            if older["verification_tier"] != "human_verified":
+            if older["verification_tier"] != "human_verified" and not ov_reg.is_human_or_agent_pinned(older_id):
                 conn.execute(
                     """
                     UPDATE files
@@ -1126,23 +1013,141 @@ def _detect_version_lineage(conn: sqlite3.Connection, workspace_id: str) -> tupl
                     (older_id,),
                 )
 
-    # Backfill `files.version_group_id` + `metadata_json.version_group_id` across all changed rows in workspace
+    # 2. Same-directory cross-format companion pairs (`.docx`+`.pdf`, `.pptx`+`.pdf`, `.md`+`.html`)
+    # NOTE: Never mark editable source documents as `superseded` or `is_canonical = 0`!
+    for ckey, members in fam.cross_format_clusters.items():
+        if len(members) < 2:
+            continue
+        cluster_count += 1
+        vgrp_id = make_stable_id("vgrp", workspace_id, ckey)
+        ordered = select_family_canonical(members, overrides=ov_reg, prefer_format_priority=True)
+        primary = ordered[0]
+        primary_id = str(primary["id"])
+        for mr in ordered:
+            mfid = str(mr["id"])
+            vgrp_map[mfid] = vgrp_id
+            fam_kind_map[mfid] = "cross_format"
+        for comp in ordered[1:]:
+            comp_id = str(comp["id"])
+            if comp_id == primary_id:
+                continue
+            reason = f"Cross-format companion of '{primary['name']}' in family {ckey}"
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO artifact_lineage (
+                    cluster_key, older_file_id, newer_file_id, relation,
+                    confidence, reason, valid_from, invalid_at, created_at
+                ) VALUES (?, ?, ?, 'format_companion', 0.95, ?, ?, NULL, ?);
+                """,
+                (
+                    vgrp_id,
+                    comp_id,
+                    primary_id,
+                    reason,
+                    str(comp["mtime_iso"]),
+                    now,
+                ),
+            )
+            lineage_links += 1
+
+    # 3. Same-directory same-entity companion families (e.g. equipment manual suites)
+    for ckey, members in fam.entity_clusters.items():
+        if len(members) < 2:
+            continue
+        cluster_count += 1
+        efam_id = make_stable_id("efam", workspace_id, ckey)
+        ordered = select_family_canonical(members, overrides=ov_reg, prefer_format_priority=True)
+        primary = ordered[0]
+        primary_id = str(primary["id"])
+        for mr in ordered:
+            mfid = str(mr["id"])
+            vgrp_map.setdefault(mfid, efam_id)
+            fam_kind_map.setdefault(mfid, "entity_companion")
+        for comp in ordered[1:]:
+            comp_id = str(comp["id"])
+            if comp_id == primary_id:
+                continue
+            reason = f"Same-entity companion of '{primary['name']}' in family {ckey}"
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO artifact_lineage (
+                    cluster_key, older_file_id, newer_file_id, relation,
+                    confidence, reason, valid_from, invalid_at, created_at
+                ) VALUES (?, ?, ?, 'entity_companion', 0.88, ?, ?, NULL, ?);
+                """,
+                (
+                    efam_id,
+                    comp_id,
+                    primary_id,
+                    reason,
+                    str(comp["mtime_iso"]),
+                    now,
+                ),
+            )
+            lineage_links += 1
+
+    # 4. Persistent Human/Agent curated family merges (`human > agent > auto`)
+    for fam_id, members in fam.forced_clusters.items():
+        if len(members) < 2:
+            continue
+        cluster_count += 1
+        vgrp_id = make_stable_id("cfam", workspace_id, fam_id)
+        forced_rep = ov_reg.family_representative.get(fam_id)
+        ordered = select_family_canonical(
+            members, overrides=ov_reg, prefer_format_priority=True, forced_rep_id=forced_rep
+        )
+        primary = ordered[0]
+        primary_id = str(primary["id"])
+        for mr in ordered:
+            mfid = str(mr["id"])
+            vgrp_map[mfid] = vgrp_id
+            fam_kind_map[mfid] = "curated_override"
+        for comp in ordered[1:]:
+            comp_id = str(comp["id"])
+            if comp_id == primary_id:
+                continue
+            reason = f"Curated family merge with '{primary['name']}' ({fam_id})"
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO artifact_lineage (
+                    cluster_key, older_file_id, newer_file_id, relation,
+                    confidence, reason, valid_from, invalid_at, created_at
+                ) VALUES (?, ?, ?, 'curated_family', 1.0, ?, ?, NULL, ?);
+                """,
+                (
+                    vgrp_id,
+                    comp_id,
+                    primary_id,
+                    reason,
+                    str(comp["mtime_iso"]),
+                    now,
+                ),
+            )
+            lineage_links += 1
+
+    # Backfill `files.version_group_id` + `metadata_json` across all changed rows in workspace
     vgrp_updates: list[tuple[str, str, str]] = []
     for r in rows:
         fid_r = str(r["id"])
         target_vg = vgrp_map.get(fid_r, "")
+        target_fk = fam_kind_map.get(fid_r, "")
         cur_vg = str(r["version_group_id"] or "")
-        if target_vg != cur_vg:
+        raw_meta = str(r["metadata_json"] or "{}")
+        needs_meta_fk = bool(target_fk and f'"artifact_family_kind": "{target_fk}"' not in raw_meta)
+        if target_vg != cur_vg or needs_meta_fk:
             try:
-                meta_d = json.loads(str(r["metadata_json"] or "{}"))
+                meta_d = json.loads(raw_meta)
                 if not isinstance(meta_d, dict):
                     meta_d = {}
             except Exception:
                 meta_d = {}
             if target_vg:
                 meta_d["version_group_id"] = target_vg
+                if target_fk:
+                    meta_d["artifact_family_kind"] = target_fk
             else:
                 meta_d.pop("version_group_id", None)
+                meta_d.pop("artifact_family_kind", None)
             vgrp_updates.append((target_vg, json.dumps(meta_d, ensure_ascii=False), fid_r))
     if vgrp_updates:
         conn.executemany(
@@ -1158,22 +1163,31 @@ def _detect_version_lineage(conn: sqlite3.Connection, workspace_id: str) -> tupl
 # ---------------------------------------------------------------------------
 
 def _detect_duplicates(conn: sqlite3.Connection, workspace_id: str) -> dict[str, Any]:
-    """Detect exact full-SHA-256 verified duplicates AND separate unverified suspected duplicates."""
+    """Detect exact full-SHA-256 verified duplicates (`>=512 B` for non-regenerable docs/tables/code, `>=100 KiB` bulk)."""
     now = utc_now_iso()
+    ov_reg = load_override_registry(conn, workspace_id=workspace_id)
     rows = conn.execute(
         """
-        SELECT id, rel_path, abs_path, size_bytes, mtime_ns, mtime_iso,
+        SELECT id, rel_path, abs_path, name, ext, size_bytes, mtime_ns, mtime_iso,
                fast_fingerprint, fingerprint_algorithm, full_sha256,
-               verification_tier, is_canonical
+               verification_tier, is_canonical, is_regenerable
         FROM files
-        WHERE workspace_id = ? AND is_excluded = 0 AND size_bytes >= 102400;
+        WHERE workspace_id = ? AND is_excluded = 0 AND size_bytes >= ?;
         """,
-        (workspace_id,),
+        (workspace_id, SMALL_DOC_DEDUP_MIN_BYTES),
     ).fetchall()
 
+    # Pre-group by exact size_bytes (filtering `<100 KiB` strictly to non-regenerable docs/tables/code so I/O stays tiny!)
     by_size: dict[int, list[sqlite3.Row]] = defaultdict(list)
     for r in rows:
-        by_size[int(r["size_bytes"])].append(r)
+        sz = int(r["size_bytes"] or 0)
+        if sz < BULK_DEDUP_MIN_BYTES:
+            if int(r["is_regenerable"] or 0) == 1:
+                continue
+            ext_l = str(r["ext"] or "").lower()
+            if ext_l not in SMALL_DOC_DEDUP_EXTS:
+                continue
+        by_size[sz].append(r)
 
     # Stage 1: Compute/reuse fast_fingerprint (true raw SHA-256 for <=4 MiB, sampled for >4 MiB)
     fp_updates: list[tuple[str | None, str | None, str | None, str | None, str | None, str]] = []
@@ -1291,29 +1305,26 @@ def _detect_duplicates(conn: sqlite3.Connection, workspace_id: str) -> dict[str,
             continue
         dup_groups += 1
         extra = len(members) - 1
-        size_b = int(members[0]["size_bytes"])
+        size_b = int(members[0]["size_bytes"] or 0)
         wasted = extra * size_b
         extra_files += extra
         wasted_bytes += wasted
 
-        def _canon_rank(r: sqlite3.Row) -> tuple[Any, ...]:
-            rel_low = str(r["rel_path"]).lower()
-            bad_copy = 1 if ("modified" in rel_low or "seminar/参考/writing" in rel_low or "多脉冲" in rel_low or "xrd project" in rel_low) else 0
-            hv = 1 if r["verification_tier"] == "human_verified" else 0
-            return (1 - bad_copy, hv, int(r["is_canonical"]), -len(rel_low), -int(r["mtime_ns"]))
-
-        ordered = sorted(members, key=_canon_rank, reverse=True)
+        ordered = sorted(members, key=lambda r: rank_duplicate_keeper(r, overrides=ov_reg), reverse=True)
         keeper = ordered[0]
         if wasted >= 10 * 1024 * 1024:
             top_samples.append((wasted, f"{keeper['rel_path']} ({len(ordered)}x, {wasted / (1024**2):.1f} MiB verified)"))
 
         for dup in ordered[1:]:
-            dup_file_ids.append(str(dup["id"]))
-            if size_b >= 1024 * 1024 and len(lineage_inserts) < 2500:
+            dup_fid = str(dup["id"])
+            if not ov_reg.is_human_or_agent_pinned(dup_fid):
+                dup_file_ids.append(dup_fid)
+            dup_ext = str(dup["ext"] or "").lower()
+            if (size_b >= 1024 * 1024 or dup_ext in SMALL_DOC_DEDUP_EXTS) and len(lineage_inserts) < 3500:
                 lineage_inserts.append(
                     (
                         f"dup::{h[:12]}",
-                        str(dup["id"]),
+                        dup_fid,
                         str(keeper["id"]),
                         f"SHA-256 verified exact duplicate ({size_b:,} bytes) of {keeper['rel_path']}",
                         str(dup["mtime_iso"]),
@@ -1419,24 +1430,9 @@ def _upsert_hygiene_finding(
 # ---------------------------------------------------------------------------
 
 def _rollup_project_stats(conn: sqlite3.Connection, workspace_id: str) -> None:
-    """Compute file counts, sizes, 7/30/90d velocities, 30d sparklines, and canonical file IDs per project."""
+    """Compute file counts, sizes, signal-only velocities/sparklines/last_activity_at, and canonical file IDs per project."""
     now_dt = datetime.now(timezone.utc)
-    # Anchor 30-day sparkline window to max(now, max file mtime) so fresh files always fall inside bucket 29
-    max_ns_row = conn.execute(
-        "SELECT MAX(mtime_ns) AS m FROM files WHERE workspace_id = ? AND is_excluded = 0;",
-        (workspace_id,),
-    ).fetchone()
-    max_ns = int(max_ns_row["m"] or 0) if max_ns_row else 0
-    if max_ns > 0:
-        max_dt = datetime.fromtimestamp(max_ns / 1e9, tz=timezone.utc)
-        ref_dt = max(now_dt, max_dt) if (max_dt - now_dt).days <= 2 else now_dt
-    else:
-        ref_dt = now_dt
-
-    t7 = int((ref_dt - timedelta(days=7)).timestamp() * 1e9)
-    t30 = int((ref_dt - timedelta(days=30)).timestamp() * 1e9)
-    t90 = int((ref_dt - timedelta(days=90)).timestamp() * 1e9)
-    day0_ts = (ref_dt - timedelta(days=29)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    ov_reg = load_override_registry(conn, workspace_id=workspace_id)
 
     projects = conn.execute(
         "SELECT id, parent_id, name, short_label, summary, domain, verify_tier, open_loops_json, tags_json FROM projects WHERE workspace_id = ?;",
@@ -1447,6 +1443,42 @@ def _rollup_project_stats(conn: sqlite3.Connection, workspace_id: str) -> None:
     for p in projects:
         if p["parent_id"]:
             children_map[str(p["parent_id"])].append(str(p["id"]))
+
+    file_rows = conn.execute(
+        """
+        SELECT id, project_id, rel_path, name, ext, size_bytes, mtime_ns, mtime_iso, modality, archetype,
+               verification_tier, verify_weight, is_canonical, is_regenerable,
+               origin, review_state, version_state, adoption_state
+        FROM files
+        WHERE workspace_id = ? AND is_excluded = 0 AND project_id IS NOT NULL;
+        """,
+        (workspace_id,),
+    ).fetchall()
+
+    # Anchor 30-day sparkline window to max(now, max signal file mtime) so junk spikes never shift the window
+    max_sig_ns = 0
+    max_any_ns = 0
+    signal_flags: list[bool] = []
+    for r in file_rows:
+        mns = int(r["mtime_ns"] or 0)
+        if mns > max_any_ns:
+            max_any_ns = mns
+        is_sig = is_signal_file_for_rollup(r, overrides=ov_reg)
+        signal_flags.append(is_sig)
+        if is_sig and mns > max_sig_ns:
+            max_sig_ns = mns
+
+    anchor_ns = max_sig_ns or max_any_ns
+    if anchor_ns > 0:
+        max_dt = datetime.fromtimestamp(anchor_ns / 1e9, tz=timezone.utc)
+        ref_dt = max(now_dt, max_dt) if (max_dt - now_dt).days <= 2 else now_dt
+    else:
+        ref_dt = now_dt
+
+    t7 = int((ref_dt - timedelta(days=7)).timestamp() * 1e9)
+    t30 = int((ref_dt - timedelta(days=30)).timestamp() * 1e9)
+    t90 = int((ref_dt - timedelta(days=90)).timestamp() * 1e9)
+    day0_ts = (ref_dt - timedelta(days=29)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
     stats: dict[str, dict[str, Any]] = {
         pid: {
@@ -1461,29 +1493,22 @@ def _rollup_project_stats(conn: sqlite3.Connection, workspace_id: str) -> None:
             "sparkline": [0] * 30,
             "last_activity_ns": 0,
             "last_activity_iso": None,
-            "canon_candidates": [],  # (verify_weight, mtime_ns, file_id)
+            "fallback_activity_ns": 0,
+            "fallback_activity_iso": None,
+            "canon_candidates": [],  # (is_pinned_or_sub, verify_weight, mtime_ns, file_id)
         }
         for pid in proj_ids
     }
 
-    file_rows = conn.execute(
-        """
-        SELECT id, project_id, size_bytes, mtime_ns, mtime_iso, modality, archetype,
-               verification_tier, verify_weight, is_canonical, adoption_state
-        FROM files
-        WHERE workspace_id = ? AND is_excluded = 0 AND project_id IS NOT NULL;
-        """,
-        (workspace_id,),
-    ).fetchall()
-
-    for r in file_rows:
+    for r, is_sig in zip(file_rows, signal_flags):
         pid = str(r["project_id"])
         st = stats.get(pid)
         if st is None:
             continue
-        sz = int(r["size_bytes"])
-        mns = int(r["mtime_ns"])
-        mod = str(r["modality"])
+        sz = int(r["size_bytes"] or 0)
+        mns = int(r["mtime_ns"] or 0)
+        mod = str(r["modality"] or "")
+        fid = str(r["id"])
 
         st["file_count"] += 1
         st["active_size_bytes"] += sz
@@ -1494,23 +1519,29 @@ def _rollup_project_stats(conn: sqlite3.Connection, workspace_id: str) -> None:
         elif mod == "slide":
             st["slide_count"] += 1
 
-        if mns >= t7:
-            st["velocity_7d"] += 1
-        if mns >= t30:
-            st["velocity_30d"] += 1
-            day_idx = int((mns / 1e9 - day0_ts) // 86400)
-            if 0 <= day_idx < 30:
-                st["sparkline"][day_idx] += 1
-        if mns >= t90:
-            st["velocity_90d"] += 1
+        if mns > st["fallback_activity_ns"]:
+            st["fallback_activity_ns"] = mns
+            st["fallback_activity_iso"] = str(r["mtime_iso"])
 
-        if mns > st["last_activity_ns"]:
-            st["last_activity_ns"] = mns
-            st["last_activity_iso"] = str(r["mtime_iso"])
+        # Strictly exclude regenerable/AI-junk/vendored/duplicates/rejected files from recency & sparkline velocity!
+        if is_sig:
+            if mns >= t7:
+                st["velocity_7d"] += 1
+            if mns >= t30:
+                st["velocity_30d"] += 1
+                day_idx = int((mns / 1e9 - day0_ts) // 86400)
+                if 0 <= day_idx < 30:
+                    st["sparkline"][day_idx] += 1
+            if mns >= t90:
+                st["velocity_90d"] += 1
 
-        if int(r["is_canonical"]) == 1 and float(r["verify_weight"]) >= 0.75:
-            is_sub = 1 if str(r["adoption_state"] or "") == "submitted" else 0
-            st["canon_candidates"].append((is_sub, float(r["verify_weight"]), mns, str(r["id"])))
+            if mns > st["last_activity_ns"]:
+                st["last_activity_ns"] = mns
+                st["last_activity_iso"] = str(r["mtime_iso"])
+
+            if (int(r["is_canonical"] or 0) == 1 and float(r["verify_weight"] or 0.0) >= 0.75) or ov_reg.is_human_or_agent_pinned(fid):
+                is_sub = 2 if ov_reg.is_human_or_agent_pinned(fid) else (1 if str(r["adoption_state"] or "") in ("submitted", "published") else 0)
+                st["canon_candidates"].append((is_sub, float(r["verify_weight"] or 0.0), mns, fid))
 
     # Roll up child project metrics into umbrella parent projects
     for parent_id, child_ids in children_map.items():
@@ -1534,6 +1565,9 @@ def _rollup_project_stats(conn: sqlite3.Connection, workspace_id: str) -> None:
             if cst["last_activity_ns"] > pst["last_activity_ns"]:
                 pst["last_activity_ns"] = cst["last_activity_ns"]
                 pst["last_activity_iso"] = cst["last_activity_iso"]
+            if cst["fallback_activity_ns"] > pst["fallback_activity_ns"]:
+                pst["fallback_activity_ns"] = cst["fallback_activity_ns"]
+                pst["fallback_activity_iso"] = cst["fallback_activity_iso"]
             child_sorted = sorted(cst["canon_candidates"], key=lambda x: (x[0], x[1], x[2]), reverse=True)
             pst["canon_candidates"].extend(child_sorted[:5])
 
@@ -1541,6 +1575,7 @@ def _rollup_project_stats(conn: sqlite3.Connection, workspace_id: str) -> None:
     for p in projects:
         pid = str(p["id"])
         st = stats[pid]
+        eff_last_iso = st["last_activity_iso"] or st["fallback_activity_iso"]
         st["canon_candidates"].sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
         seen_ids: set[str] = set()
         top_canon: list[str] = []
@@ -1578,7 +1613,7 @@ def _rollup_project_stats(conn: sqlite3.Connection, workspace_id: str) -> None:
                 st["velocity_30d"],
                 st["velocity_90d"],
                 json.dumps(st["sparkline"]),
-                st["last_activity_iso"],
+                eff_last_iso,
                 json.dumps(top_canon),
                 now_iso,
                 pid,
@@ -1617,7 +1652,7 @@ def _rollup_project_stats(conn: sqlite3.Connection, workspace_id: str) -> None:
             verify_weight=float(p["verify_tier"]),
             is_canonical=1,
             is_excluded=0,
-            updated_at=st["last_activity_iso"] or now_iso,
+            updated_at=eff_last_iso or now_iso,
             content_hash=make_stable_id(pid, str(p["summary"]), body_text),
         )
 

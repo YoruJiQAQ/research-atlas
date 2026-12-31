@@ -857,6 +857,10 @@ export interface DataSuiteFileItem {
   ext?: string | null;
   size_bytes?: number | null;
   mtime_iso?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
   human_summary?: string | null;
   thumb_url?: string | null;
   script_preview_lines?: string[];
@@ -893,7 +897,238 @@ export interface DataSuiteRecord {
   total_bytes?: number | null;
   contains_target?: boolean;
   project_id?: string | null;
+  mtime_iso?: string | null;
+  latest_mtime_iso?: string | null;
+  oldest_mtime_iso?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
   causal_edges?: CausalEdgeRecord[];
+}
+
+export interface StructureRecentActivityItem {
+  id: string;
+  kind: "file" | "session";
+  title: string;
+  rel_path?: string | null;
+  abs_path?: string | null;
+  branch_key?: string | null;
+  branch_label?: string | null;
+  subfolder_label?: string | null;
+  mtime_iso?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
+  ext?: string | null;
+  modality?: string | null;
+  summary?: string | null;
+  thumb_url?: string | null;
+  file_id?: string | null;
+  session_id?: string | null;
+  project_id?: string | null;
+  project_label?: string | null;
+}
+
+export interface StructureRecentActivity {
+  window_days: number;
+  recent_file_count: number;
+  recent_session_count: number;
+  latest_items: StructureRecentActivityItem[];
+}
+
+export type ProjectEntryKind =
+  | "workstream"
+  | "deliverable"
+  | "manual"
+  | "dataset"
+  | "session_group"
+  | string;
+
+export type ProjectEntryOrigin = "auto" | "agent" | "human" | string;
+
+export interface ProjectEntryFileItem {
+  file_id: string;
+  id?: string;
+  name: string;
+  rel_path?: string | null;
+  abs_path?: string | null;
+  subfolder_label?: string | null;
+  ext?: string | null;
+  size_bytes?: number | null;
+  mtime_iso?: string | null;
+  updated_at?: string | null;
+  last_modified_at?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
+  human_summary?: string | null;
+  summary?: string | null;
+  thumb_url?: string | null;
+  preview_kind?: string | null;
+  media_id?: string | null;
+  deliverable_role?: string | null;
+  role_badge?: string | null;
+  verification_tier?: string | null;
+  relation_tag?: string | null;
+}
+
+export interface ProjectEntrySessionItem {
+  session_id?: string;
+  conversation_id?: string;
+  id?: string;
+  anchor_id?: string | null;
+  title: string;
+  summary?: string | null;
+  agent?: AgentKind | string | null;
+  step_index?: number | null;
+  rollout_ordinal?: number | null;
+  source_coord?: SourceCoordinate | null;
+  mtime_iso?: string | null;
+  last_modified_at?: string | null;
+  updated_at?: string | null;
+  created_at?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+}
+
+export interface ProjectEntryRecord {
+  id: string;
+  project_id: string;
+  entry_key: string;
+  title: string;
+  summary?: string | null;
+  kind: ProjectEntryKind;
+  origin: ProjectEntryOrigin;
+  is_pinned: boolean;
+  is_verified: boolean;
+  is_archived: boolean;
+  representative_file_id?: string | null;
+  representative_thumb_url?: string | null;
+  representative_ext?: string | null;
+  representative_name?: string | null;
+  subfolder_label?: string | null;
+  human_note?: string | null;
+  latest_mtime_iso?: string | null;
+  oldest_mtime_iso?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
+  recent_count_7d?: number;
+  sort_order?: number;
+  primary_count?: number;
+  versions_count?: number;
+  process_count?: number;
+  session_count?: number;
+  primary_files: ProjectEntryFileItem[];
+  versions_and_duplicates?: ProjectEntryFileItem[];
+  process_artifacts?: ProjectEntryFileItem[];
+  related_sessions?: ProjectEntrySessionItem[];
+  source_project_id?: string | null;
+  source_project_label?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export type ActivityTimelineBucketKey =
+  | "today"
+  | "yesterday"
+  | "this_week"
+  | "this_month"
+  | "earlier"
+  | string;
+
+export interface ActivityTimelineItem {
+  id: string;
+  kind: "file" | "session" | "entry" | string;
+  bucket?: ActivityTimelineBucketKey;
+  title: string;
+  entry_id?: string | null;
+  entry_title?: string | null;
+  rel_path?: string | null;
+  abs_path?: string | null;
+  subfolder_label?: string | null;
+  branch_label?: string | null;
+  ext?: string | null;
+  summary?: string | null;
+  delta_label?: string | null;
+  thumb_url?: string | null;
+  file_id?: string | null;
+  session_id?: string | null;
+  project_id?: string | null;
+  project_label?: string | null;
+  mtime_iso?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
+}
+
+export interface ActivityTimelineBucket {
+  bucket: ActivityTimelineBucketKey;
+  label?: string;
+  label_zh?: string;
+  count?: number;
+  items: ActivityTimelineItem[];
+}
+
+export interface ProjectEntriesResponse {
+  ok?: boolean;
+  project_id: string;
+  project_name?: string | null;
+  last_activity_at?: string | null;
+  total_entries?: number;
+  entries: ProjectEntryRecord[];
+  activity_timeline?: Array<ActivityTimelineBucket | ActivityTimelineItem>;
+  recent_activity?: StructureRecentActivity | null;
+}
+
+export interface ProjectEntryUpsertRequest {
+  entry_key?: string | null;
+  title: string;
+  summary?: string | null;
+  human_note?: string | null;
+  kind?: ProjectEntryKind;
+  file_ids?: string[];
+  session_ids?: string[];
+  is_pinned?: boolean;
+  is_verified?: boolean;
+  origin?: "human" | "agent" | "auto";
+}
+
+export interface ProjectEntryPatchRequest {
+  title?: string | null;
+  summary?: string | null;
+  human_note?: string | null;
+  kind?: ProjectEntryKind;
+  is_pinned?: boolean;
+  is_verified?: boolean;
+  is_archived?: boolean;
+  add_file_ids?: string[];
+  remove_file_ids?: string[];
+  origin?: "human" | "agent";
+}
+
+export interface ProjectEntryMergeRequest {
+  source_entry_ids: string[];
+  target_entry_id: string;
+  title?: string | null;
+  summary?: string | null;
+  origin?: "human" | "agent";
+}
+
+export interface ProjectEntryAgentPromptResponse {
+  ok?: boolean;
+  project_id: string;
+  prompt?: string;
+  prompt_zh?: string;
+  prompt_en?: string;
+  entry_count?: number;
+  recent_count?: number;
 }
 
 export interface FolderTreeResponse {
@@ -1140,7 +1375,18 @@ export interface ProjectFilesResponse {
 
 export interface FileDecisionRequest {
   review_state?: string | null;
-  adoption_state?: string | null;
+  adoption_state?:
+    | "adopted"
+    | "submitted"
+    | "published"
+    | "proposed"
+    | "candidate"
+    | "withdrawn"
+    | "hidden_from_kr"
+    | "rejected_noise"
+    | "reset"
+    | string
+    | null;
   note?: string | null;
   reset?: boolean;
 }

@@ -24,6 +24,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -972,6 +973,438 @@ async function testMcpWithPapersEnabled(dbPath) {
   });
 }
 
+async function testEntriesBridge(ctlPath, dbPath, hookEnv) {
+  // 1. Help output exposes entries-* and space-separated aliases
+  const helpRes = spawnSync("node", ["--no-warnings", ctlPath, "help"], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  assert.equal(helpRes.status, 0, `atlas-ctl help failed: ${helpRes.stderr}`);
+  const helpJson = JSON.parse(helpRes.stdout);
+  const cmdHelp = (helpJson.commands || []).join("\n");
+  for (const token of ["entries-list", "entries-upsert", "entries-update", "entries-merge"]) {
+    assert.ok(cmdHelp.includes(token), `atlas-ctl help missing ${token}`);
+  }
+
+  // 2. Argument validation checks
+  const runCtl = (args, envOverride = {}) =>
+    new Promise((resolve, reject) => {
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.RESEARCH_ATLAS_DB;
+      delete cleanEnv.RESEARCH_ATLAS_HOME;
+      delete cleanEnv.RESEARCH_ATLAS_API_URL;
+      const child = spawn("node", ["--no-warnings", ctlPath, ...args], {
+        env: { ...cleanEnv, ...envOverride },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error(`atlas-ctl timeout for args: ${args.join(" ")}`));
+      }, 15000);
+      child.stdout.on("data", (d) => {
+        stdout += d.toString("utf8");
+      });
+      child.stderr.on("data", (d) => {
+        stderr += d.toString("utf8");
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on("close", (status) => {
+        clearTimeout(timer);
+        resolve({ status, stdout, stderr });
+      });
+    });
+
+  const missingProj = await runCtl(["entries-list"]);
+  assert.equal(missingProj.status, 1);
+  assert.equal(JSON.parse(missingProj.stdout).ok, false);
+
+  const missingTitle = await runCtl(["entries-upsert", "alpha-solver"]);
+  assert.equal(missingTitle.status, 1);
+  assert.equal(JSON.parse(missingTitle.stdout).ok, false);
+
+  const missingSources = await runCtl(["entries-merge", "alpha-solver", "--target", "ent-1"]);
+  assert.equal(missingSources.status, 1);
+  assert.equal(JSON.parse(missingSources.stdout).ok, false);
+
+  const badOrigin = await runCtl(["entries-list", "alpha-solver", "--origin", "invalid"]);
+  assert.equal(badOrigin.status, 1);
+  assert.equal(JSON.parse(badOrigin.stdout).ok, false);
+
+  // 3. HTTP API dispatch contract verification via ephemeral local mock server
+  const recorded = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const parsedBody = rawBody ? JSON.parse(rawBody) : null;
+      recorded.push({ method: req.method, url: req.url, body: parsedBody });
+
+      if (req.method === "GET" && req.url === "/api/projects/missing-proj/entries") {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "Project not found: missing-proj" }));
+        return;
+      }
+      if (req.method === "GET" && req.url.startsWith("/api/projects/alpha-solver/entries/agent-prompt")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, project_id: "alpha-solver", prompt: "Curate project entries." }));
+        return;
+      }
+      if (req.method === "GET" && req.url.startsWith("/api/projects/alpha-solver/entries")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            project_id: "alpha-solver",
+            last_activity_at: "2026-01-15T10:00:00Z",
+            entries: [{ id: "ent-1", title: "Thermal Solver Benchmark", origin: "auto" }],
+            activity_timeline: [],
+          })
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/projects/alpha-solver/entries/merge") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, merged_into: parsedBody.target_entry_id, body: parsedBody }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/projects/alpha-solver/entries/ent-1/reset") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, reset_entry_id: "ent-1" }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/projects/alpha-solver/entries") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, entry: { id: "ent-new", ...parsedBody } }));
+        return;
+      }
+      if (req.method === "PATCH" && req.url === "/api/projects/alpha-solver/entries/ent-1") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, entry: { id: "ent-1", ...parsedBody } }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ detail: "Not Found" }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let liveCliVerified = false;
+  try {
+    const addr = server.address();
+    const apiEnv = { RESEARCH_ATLAS_API_URL: `http://127.0.0.1:${addr.port}` };
+
+    const rList1 = await runCtl(["entries-list", "alpha-solver"], apiEnv);
+    assert.equal(rList1.status, 0, `entries-list failed: ${rList1.stdout} ${rList1.stderr}`);
+    assert.equal(JSON.parse(rList1.stdout).project_id, "alpha-solver");
+
+    const rList2 = await runCtl(["entries", "list", "alpha-solver", "--include-archived"], apiEnv);
+    assert.equal(rList2.status, 0, `entries list alias failed: ${rList2.stdout} ${rList2.stderr}`);
+    assert.equal(recorded.at(-1).method, "GET");
+    assert.equal(recorded.at(-1).url, "/api/projects/alpha-solver/entries?include_archived=true");
+
+    const rUpsert = await runCtl(
+      [
+        "entries-upsert",
+        "alpha-solver",
+        "--title",
+        "Solver Verification Notes",
+        "--entry-key",
+        "solver-verification",
+        "--summary",
+        "Mesh convergence and benchmark results.",
+        "--kind",
+        "deliverable",
+        "--file-ids",
+        "file-arch-notes,file-sem-01",
+        "--pin",
+        "--verify",
+      ],
+      apiEnv
+    );
+    assert.equal(rUpsert.status, 0, `entries-upsert failed: ${rUpsert.stdout} ${rUpsert.stderr}`);
+    assert.equal(recorded.at(-1).method, "POST");
+    assert.equal(recorded.at(-1).url, "/api/projects/alpha-solver/entries");
+    assert.deepEqual(recorded.at(-1).body, {
+      title: "Solver Verification Notes",
+      origin: "agent",
+      entry_key: "solver-verification",
+      summary: "Mesh convergence and benchmark results.",
+      kind: "deliverable",
+      file_ids: ["file-arch-notes", "file-sem-01"],
+      is_pinned: true,
+      is_verified: true,
+    });
+
+    const rUpsertAlias = await runCtl(
+      ["entries", "upsert", "alpha-solver", "--title", "Alias Entry", "--origin", "agent"],
+      apiEnv
+    );
+    assert.equal(rUpsertAlias.status, 0, `entries upsert alias failed: ${rUpsertAlias.stdout} ${rUpsertAlias.stderr}`);
+    assert.equal(recorded.at(-1).body.title, "Alias Entry");
+
+    const rUpdate = await runCtl(
+      [
+        "entries-update",
+        "alpha-solver",
+        "ent-1",
+        "--summary",
+        "Refined benchmark summary.",
+        "--unpin",
+        "--verify",
+        "--unarchive",
+        "--add-file-ids",
+        "file-arch-notes",
+        "--remove-file-ids",
+        "file-sem-01",
+      ],
+      apiEnv
+    );
+    assert.equal(rUpdate.status, 0, `entries-update failed: ${rUpdate.stdout} ${rUpdate.stderr}`);
+    assert.equal(recorded.at(-1).method, "PATCH");
+    assert.equal(recorded.at(-1).url, "/api/projects/alpha-solver/entries/ent-1");
+    assert.deepEqual(recorded.at(-1).body, {
+      origin: "agent",
+      summary: "Refined benchmark summary.",
+      is_pinned: false,
+      is_verified: true,
+      is_archived: false,
+      add_file_ids: ["file-arch-notes"],
+      remove_file_ids: ["file-sem-01"],
+    });
+
+    const rMerge = await runCtl(
+      [
+        "entries",
+        "merge",
+        "alpha-solver",
+        "--target",
+        "ent-1",
+        "--sources",
+        "ent-2,ent-3",
+        "--title",
+        "Merged Solver Track",
+        "--summary",
+        "Combined benchmark workstream.",
+      ],
+      apiEnv
+    );
+    assert.equal(rMerge.status, 0, `entries merge failed: ${rMerge.stdout} ${rMerge.stderr}`);
+    assert.equal(recorded.at(-1).method, "POST");
+    assert.equal(recorded.at(-1).url, "/api/projects/alpha-solver/entries/merge");
+    assert.deepEqual(recorded.at(-1).body, {
+      source_entry_ids: ["ent-2", "ent-3"],
+      target_entry_id: "ent-1",
+      origin: "agent",
+      title: "Merged Solver Track",
+      summary: "Combined benchmark workstream.",
+    });
+
+    const rUpdateAlias = await runCtl(
+      [
+        "entries",
+        "update",
+        "alpha-solver",
+        "ent-1",
+        "--human-note",
+        "Pinned during benchmark review.",
+        "--archive",
+      ],
+      apiEnv
+    );
+    assert.equal(rUpdateAlias.status, 0, `entries update alias failed: ${rUpdateAlias.stdout} ${rUpdateAlias.stderr}`);
+    assert.equal(recorded.at(-1).method, "PATCH");
+    assert.deepEqual(recorded.at(-1).body, {
+      origin: "agent",
+      human_note: "Pinned during benchmark review.",
+      is_archived: true,
+    });
+
+    const rMergeHyphen = await runCtl(
+      ["entries-merge", "alpha-solver", "--target", "ent-1", "--sources", "ent-4"],
+      apiEnv
+    );
+    assert.equal(rMergeHyphen.status, 0, `entries-merge failed: ${rMergeHyphen.stdout} ${rMergeHyphen.stderr}`);
+    assert.equal(recorded.at(-1).method, "POST");
+    assert.equal(recorded.at(-1).url, "/api/projects/alpha-solver/entries/merge");
+    assert.deepEqual(recorded.at(-1).body, {
+      source_entry_ids: ["ent-4"],
+      target_entry_id: "ent-1",
+      origin: "agent",
+    });
+
+    const rReset = await runCtl(["entries-reset", "alpha-solver", "ent-1"], apiEnv);
+    assert.equal(rReset.status, 0, `entries-reset failed: ${rReset.stdout} ${rReset.stderr}`);
+    assert.equal(recorded.at(-1).method, "POST");
+    assert.equal(recorded.at(-1).url, "/api/projects/alpha-solver/entries/ent-1/reset");
+
+    const rPrompt = await runCtl(["entries-prompt", "alpha-solver"], apiEnv);
+    assert.equal(rPrompt.status, 0, `entries-prompt failed: ${rPrompt.stdout} ${rPrompt.stderr}`);
+    assert.equal(recorded.at(-1).method, "GET");
+    assert.equal(recorded.at(-1).url, "/api/projects/alpha-solver/entries/agent-prompt");
+
+    const rNotFound = await runCtl(["entries-list", "missing-proj"], apiEnv);
+    assert.equal(rNotFound.status, 1, "404 Project not found must return non-zero exit code");
+    assert.equal(JSON.parse(rNotFound.stdout).ok, false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // 3b. Verify explicit --db override bypasses HTTP and invokes isolated Python CLI cleanly
+  const fallbackRes = await runCtl(["entries-list", "alpha-solver", "--db", dbPath], {
+    RESEARCH_ATLAS_HOME: path.dirname(dbPath),
+    RESEARCH_ATLAS_DB: dbPath,
+  });
+  const fallbackJson = JSON.parse(fallbackRes.stdout);
+  assert.equal(typeof fallbackJson, "object", "Fallback output must be valid JSON");
+
+  // 4. Live Python CLI fallback check (runs full round-trip once backend `cli.py entries` is present)
+  const pyCheck = spawnSync(PY_EXE, ["-m", "research_atlas.cli", "entries", "--help"], {
+    cwd: path.join(REPO_ROOT, "backend"),
+    env: { ...process.env, PYTHONUTF8: "1" },
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 15000,
+  });
+  if (pyCheck.status === 0) {
+    const cliList = spawnSync("node", ["--no-warnings", ctlPath, "entries-list", "alpha-solver", "--db", dbPath], {
+      encoding: "utf8",
+      env: { ...process.env, ...hookEnv },
+      windowsHide: true,
+      timeout: 20000,
+    });
+    assert.equal(cliList.status, 0, `Live Python CLI entries-list failed: ${cliList.stdout} ${cliList.stderr}`);
+    const cliListJson = JSON.parse(cliList.stdout);
+    assert.equal(cliListJson.project_id, "alpha-solver");
+    assert.ok(Array.isArray(cliListJson.entries), "entries-list must return entries array");
+
+    const cliUpsert1 = spawnSync(
+      "node",
+      [
+        "--no-warnings",
+        ctlPath,
+        "entries-upsert",
+        "alpha-solver",
+        "--entry-key",
+        "agent-bench-a",
+        "--title",
+        "Agent Curated Benchmark A",
+        "--summary",
+        "Primary benchmark suite.",
+        "--human-note",
+        "Curated via atlas-ctl",
+        "--file-ids",
+        "file-arch-notes",
+        "--pin",
+        "--verify",
+        "--origin",
+        "agent",
+        "--db",
+        dbPath,
+      ],
+      { encoding: "utf8", env: { ...process.env, ...hookEnv }, windowsHide: true, timeout: 20000 }
+    );
+    assert.equal(cliUpsert1.status, 0, `Live CLI entries-upsert A failed: ${cliUpsert1.stdout} ${cliUpsert1.stderr}`);
+    const up1 = JSON.parse(cliUpsert1.stdout);
+    const id1 = up1.entry?.id || up1.id;
+    assert.ok(id1, `Missing entry id from entries-upsert: ${cliUpsert1.stdout}`);
+
+    const cliUpdate1 = spawnSync(
+      "node",
+      [
+        "--no-warnings",
+        ctlPath,
+        "entries-update",
+        "alpha-solver",
+        String(id1),
+        "--summary",
+        "Updated primary benchmark suite.",
+        "--human-note",
+        "Updated via entries-update fallback",
+        "--origin",
+        "agent",
+        "--db",
+        dbPath,
+      ],
+      { encoding: "utf8", env: { ...process.env, ...hookEnv }, windowsHide: true, timeout: 20000 }
+    );
+    assert.equal(cliUpdate1.status, 0, `Live CLI entries-update failed: ${cliUpdate1.stdout} ${cliUpdate1.stderr}`);
+    assert.equal(JSON.parse(cliUpdate1.stdout).ok, true);
+
+    const cliUpsert2 = spawnSync(
+      "node",
+      [
+        "--no-warnings",
+        ctlPath,
+        "entries",
+        "upsert",
+        "alpha-solver",
+        "--entry-key",
+        "agent-bench-b",
+        "--title",
+        "Agent Curated Benchmark B",
+        "--file-ids",
+        "file-sem-01",
+        "--origin",
+        "agent",
+        "--db",
+        dbPath,
+      ],
+      { encoding: "utf8", env: { ...process.env, ...hookEnv }, windowsHide: true, timeout: 20000 }
+    );
+    assert.equal(cliUpsert2.status, 0, `Live CLI entries upsert B failed: ${cliUpsert2.stdout} ${cliUpsert2.stderr}`);
+    const up2 = JSON.parse(cliUpsert2.stdout);
+    const id2 = up2.entry?.id || up2.id;
+    assert.ok(id2, `Missing entry id from entries upsert B: ${cliUpsert2.stdout}`);
+
+    const cliMerge = spawnSync(
+      "node",
+      [
+        "--no-warnings",
+        ctlPath,
+        "entries-merge",
+        "alpha-solver",
+        "--target",
+        String(id1),
+        "--sources",
+        String(id2),
+        "--title",
+        "Agent Curated Combined Benchmark",
+        "--origin",
+        "agent",
+        "--db",
+        dbPath,
+      ],
+      { encoding: "utf8", env: { ...process.env, ...hookEnv }, windowsHide: true, timeout: 20000 }
+    );
+    assert.equal(cliMerge.status, 0, `Live CLI entries-merge failed: ${cliMerge.stdout} ${cliMerge.stderr}`);
+
+    const cliPrompt = spawnSync(
+      "node",
+      ["--no-warnings", ctlPath, "entries-prompt", "alpha-solver", "--db", dbPath],
+      { encoding: "utf8", env: { ...process.env, ...hookEnv }, windowsHide: true, timeout: 20000 }
+    );
+    assert.equal(cliPrompt.status, 0, `Live CLI entries-prompt failed: ${cliPrompt.stdout} ${cliPrompt.stderr}`);
+    assert.ok(JSON.parse(cliPrompt.stdout).prompt_zh || JSON.parse(cliPrompt.stdout).prompt_en);
+
+    const cliReset = spawnSync(
+      "node",
+      ["--no-warnings", ctlPath, "entries-reset", "alpha-solver", String(id1), "--db", dbPath],
+      { encoding: "utf8", env: { ...process.env, ...hookEnv }, windowsHide: true, timeout: 20000 }
+    );
+    assert.equal(cliReset.status, 0, `Live CLI entries-reset failed: ${cliReset.stdout} ${cliReset.stderr}`);
+    assert.equal(JSON.parse(cliReset.stdout).ok, true);
+    liveCliVerified = true;
+  }
+
+  return { http_requests_verified: recorded.length, live_cli_roundtrip_verified: liveCliVerified };
+}
+
 async function main() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "research-atlas-test-"));
   const tmpWorkspace = path.join(tmpRoot, "sample-workspace");
@@ -1029,6 +1462,9 @@ async function main() {
     ]) {
       assert.ok(txt.includes("Agent Initialization Protocol"), `${label} missing Agent Initialization Protocol`);
       assert.ok(txt.includes("taxonomy_profile.json"), `${label} missing taxonomy_profile.json instructions`);
+      assert.ok(txt.includes("Human-AI Project Entry Curation"), `${label} missing Human-AI Project Entry Curation`);
+      assert.ok(txt.includes("human > agent > auto"), `${label} missing 3-tier authority rule`);
+      assert.ok(txt.includes("entries-list") && txt.includes("entries-upsert") && txt.includes("entries-merge"), `${label} missing entries-* commands`);
       assert.equal(txt.includes("atlas_exchange_dispatch"), false, `${label} still references retired atlas_exchange_dispatch`);
       assert.equal(txt.includes("handoff_ready"), false, `${label} still references retired handoff_ready`);
       assert.equal(txt.includes("paper_catalog("), false, `Lean core ${label} must not bake paper_catalog protocol`);
@@ -1264,6 +1700,9 @@ async function main() {
     assert.equal(ctlCtx.status, 0);
     assert.equal(JSON.parse(ctlCtx.stdout).project.id, "alpha-solver");
 
+    // 6b. Human-AI Project Entries bridge tests (help, validation, HTTP contract, Python CLI fallback)
+    const entriesBridgeStats = await testEntriesBridge(ctlPath, dbPath, hookEnv);
+
     // 7a. MCP Server LEAN DEFAULT mode (no settings.json -> 15 core tools, 0 paper_* tools!)
     const mcpLeanStats = await testMcpLeanDefault(dbPath, alphaDir, genDir);
 
@@ -1398,7 +1837,9 @@ async function main() {
             "post_trim_dedup_and_revision_reinjection",
             "codex_lifecycle_hook_adapter",
             "agent_initialization_protocol_docs",
+            "project_entries_agent_bridge",
           ],
+          entries_bridge: entriesBridgeStats,
           installer: installerStats,
           hook_latencies_ms: {
             sessionStart_research: s1.ms,

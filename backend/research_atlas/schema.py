@@ -764,6 +764,34 @@ MIGRATION_TABLE_DDLS: tuple[str, ...] = (
         released_at TEXT
     );
     """,
+    # First-class Human-AI Collaborative Project Semantic Entries (human > agent > auto)
+    """
+    CREATE TABLE IF NOT EXISTS project_entries (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        entry_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'deliverable' CHECK(kind IN ('workstream','deliverable','manual','dataset','session_group')),
+        origin TEXT NOT NULL DEFAULT 'auto' CHECK(origin IN ('auto','agent','human')),
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        is_verified INTEGER NOT NULL DEFAULT 0,
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        representative_file_id TEXT,
+        member_file_ids_json TEXT NOT NULL DEFAULT '[]',
+        member_session_ids_json TEXT NOT NULL DEFAULT '[]',
+        excluded_file_ids_json TEXT NOT NULL DEFAULT '[]',
+        absorbed_keys_json TEXT NOT NULL DEFAULT '[]',
+        match_rules_json TEXT NOT NULL DEFAULT '{}',
+        human_note TEXT NOT NULL DEFAULT '',
+        latest_mtime_iso TEXT,
+        oldest_mtime_iso TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(project_id, entry_key)
+    );
+    """,
 )
 
 MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -783,6 +811,7 @@ MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("review_state", "TEXT"),
         ("version_state", "TEXT"),
         ("adoption_state", "TEXT"),
+        ("deliverable_role", "TEXT"),
     ),
     "ppt_slides": (
         ("source_revision", "TEXT"),
@@ -828,6 +857,10 @@ MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("cwd", "TEXT DEFAULT ''"),
         ("model", "TEXT DEFAULT ''"),
     ),
+    "project_entries": (
+        ("absorbed_keys_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("match_rules_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ),
 }
 
 MIGRATION_INDEXES: tuple[str, ...] = (
@@ -855,6 +888,7 @@ MIGRATION_INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_compute_leases_active ON compute_leases(pool, status, resource_key);",
     "CREATE INDEX IF NOT EXISTS idx_compute_leases_job ON compute_leases(job_id, status);",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_compute_leases_exclusive ON compute_leases(pool, resource_key) WHERE status = 'active' AND pool IN ('desktop_cpu', 'desktop_gpu', 'hpc_cluster');",
+    "CREATE INDEX IF NOT EXISTS idx_project_entries_proj ON project_entries(project_id, is_archived, is_pinned DESC, latest_mtime_iso DESC);",
 )
 
 
@@ -1291,6 +1325,7 @@ def check_dual_fts_health(conn: sqlite3.Connection) -> dict[str, Any]:
         "attention_events",
         "research_claims",
         "web_apps",
+        "project_entries",
     ):
         if tbl in tables:
             counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl};").fetchone()["c"])

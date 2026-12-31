@@ -1,4 +1,6 @@
 import type {
+  ActivityTimelineBucket,
+  ActivityTimelineItem,
   AgentKind,
   CausalEdgeRecord,
   CoordinateSpace,
@@ -14,15 +16,30 @@ import type {
   MediaOccurrence,
   PptSlideRecord,
   PreviewQuality,
+  ProjectEntryFileItem,
+  ProjectEntryRecord,
+  ProjectEntrySessionItem,
   ProvenanceTier,
   RegistrationState,
   SearchMatchLocation,
   SearchModality,
   SlideDeckSummary,
   SourceCoordinate,
+  StructureRecentActivity,
+  StructureRecentActivityItem,
   TranscriptTurnRecord,
   VerificationTier,
 } from "./atlas";
+
+export type {
+  ActivityTimelineBucket,
+  ActivityTimelineItem,
+  ProjectEntryFileItem,
+  ProjectEntryRecord,
+  ProjectEntrySessionItem,
+  StructureRecentActivity,
+  StructureRecentActivityItem,
+};
 
 export type GraphClueKind = "doc" | "slide" | "media" | "anchor";
 
@@ -382,6 +399,7 @@ export interface FilePeekResponse {
   name: string;
   rel_path?: string | null;
   abs_path?: string | null;
+  subfolder_label?: string | null;
   ext?: string | null;
   size_bytes?: number | null;
   mtime_iso?: string | null;
@@ -465,9 +483,16 @@ export interface StructureCardItem {
   name: string;
   rel_path?: string | null;
   abs_path?: string | null;
+  subfolder_label?: string | null;
   ext?: string | null;
   size_bytes?: number | null;
   mtime_iso?: string | null;
+  updated_at?: string | null;
+  last_modified_at?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
   human_summary?: string | null;
   one_line_abstract?: string | null;
   thumb_url?: string | null;
@@ -503,7 +528,13 @@ export interface StructureCardStack {
   count: number;
   total_bytes?: number | null;
   contains_target?: boolean;
+  folded_is_versions?: boolean;
+  latest_mtime_iso?: string | null;
+  oldest_mtime_iso?: string | null;
+  recent_count_7d?: number;
+  recent_count_30d?: number;
   top_cards: StructureCardItem[];
+  folded_items?: StructureCardItem[];
 }
 
 export interface StructureBranch {
@@ -516,7 +547,14 @@ export interface StructureBranch {
   dir_hint?: string | null;
   total_count?: number;
   contains_target?: boolean;
+  latest_mtime_iso?: string | null;
+  oldest_mtime_iso?: string | null;
+  recent_count_7d?: number;
+  recent_count_30d?: number;
+  folded_is_versions?: boolean;
+  primary_items?: StructureCardItem[];
   face_up_cards: StructureCardItem[];
+  folded_items?: StructureCardItem[];
   data_suites?: DataSuiteRecord[];
   card_stacks: StructureCardStack[];
 }
@@ -577,6 +615,14 @@ export interface StructureKeySessionItem {
   rollout_ordinal?: number | null;
   source_coord?: SourceCoordinate | null;
   is_user_correction?: boolean | number | null;
+  mtime_iso?: string | null;
+  last_modified_at?: string | null;
+  updated_at?: string | null;
+  created_at?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
 }
 
 export interface StructureKeyResultItem {
@@ -587,9 +633,16 @@ export interface StructureKeyResultItem {
   name: string;
   rel_path?: string | null;
   abs_path?: string | null;
+  subfolder_label?: string | null;
   ext?: string | null;
   size_bytes?: number | null;
   mtime_iso?: string | null;
+  updated_at?: string | null;
+  last_modified_at?: string | null;
+  date_ymd?: string | null;
+  days_ago?: number | null;
+  is_recent_7d?: boolean;
+  is_recent_30d?: boolean;
   human_summary?: string | null;
   thumb_url: string;
   preview_kind?: string | null;
@@ -616,6 +669,10 @@ export interface ProjectStructureResponse {
   target_file_id?: string | null;
   face_up_total?: number;
   folded_total?: number;
+  last_activity_at?: string | null;
+  recent_activity?: StructureRecentActivity | null;
+  entries?: ProjectEntryRecord[];
+  activity_timeline?: Array<ActivityTimelineBucket | ActivityTimelineItem>;
   branches: StructureBranch[];
   key_results?: StructureKeyResultItem[];
   key_results_mode?: "confirmed_only" | "evidence_candidates";
