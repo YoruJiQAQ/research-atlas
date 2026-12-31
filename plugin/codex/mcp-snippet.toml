@@ -1,0 +1,11 @@
+# Research Atlas — Read-Only Local SQLite WAL MCP Server for OpenAI Codex
+# Append cleanly to ~/.codex/config.toml (or run `node plugin/install.mjs --apply` to configure automatically).
+# NEVER modify or remove Codex's existing `notify` hook line.
+
+[mcp_servers.research_atlas]
+command = "node"
+args = ["--no-warnings", '<USER_HOME>/.gemini/config/plugins/research-atlas/server/index.mjs']
+startup_timeout_sec = 30
+
+[mcp_servers.research_atlas.env]
+RESEARCH_ATLAS_API_URL = "http://127.0.0.1:8765"

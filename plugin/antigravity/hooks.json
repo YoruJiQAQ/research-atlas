@@ -1,0 +1,11 @@
+{
+  "research-atlas-context": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node --no-warnings hooks/atlas-hook.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

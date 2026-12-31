@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Frontend / Plugin
+node_modules/
+frontend/node_modules/
+frontend/dist/
+plugin/*/node_modules/
+plugin/**/node_modules/
+*.tsbuildinfo
+npm-debug.log*
+
+# Local runtime databases, profiles, settings & secrets (never commit)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+!.env.example
+!.env.template
+*secret*
+*profile.json
+taxonomy_profile.json
+compute_profile.json
+settings.json
+
+# Caches, logs, generated maps & temporary artifacts
+thumbs/
+papers/
+guides/
+hook-state/
+dirty.ndjson
+daemon.json
+atlas-map.json
+AGENTS-core.md
+logs/
+*.log
+*.tmp
+*.bak
+tmp/
+.cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

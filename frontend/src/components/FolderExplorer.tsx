@@ -1,0 +1,2112 @@
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { motion } from "motion/react";
+import { hierarchy, treemap, type HierarchyRectangularNode } from "d3-hierarchy";
+import {
+  AlertTriangle,
+  BarChart3,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  ExternalLink,
+  Folder,
+  FolderOpen,
+  GitBranch,
+  HardDrive,
+  Hexagon,
+  Loader2,
+} from "lucide-react";
+import {
+  IconActionBtn,
+  LanternSlideIcon,
+  OrigamiNoteIcon,
+  TactileButton,
+  UsageHelpPopover,
+} from "./TactileUI";
+import { atlasApi } from "../lib/api";
+import { resolveFileFormat } from "../lib/fileFormats";
+import {
+  ARCHETYPE_LABELS,
+  copyToClipboard,
+  dispatchCopyPathToast,
+  formatBytes,
+  formatHumanSummary,
+  formatNumber,
+  formatRelativeTime,
+  groupMultiVersionFileRecords,
+  isConflictFileRecord,
+  resolveDeliverableRoleBadge,
+  type FileVersionGroup,
+} from "../lib/format";
+import {
+  pushAtlasHistorySnapshot,
+  registerUiStateProvider,
+} from "../lib/navHistory";
+import type {
+  DataSuiteRecord,
+  FileRecord,
+  FolderFootprintResponse,
+  FolderTreeNode,
+  FootprintNode,
+  OpenActionKind,
+  ProjectSummary,
+  WorkspaceGroupsConfig,
+  WorkspaceRecord,
+} from "../types/atlas";
+import type {
+  FolderJumpTarget,
+  FolderSignalFilter,
+  ListGridViewMode,
+} from "../types/ui";
+import { EmptyGeometry, GeometricSkeleton } from "./Glyphs";
+import {
+  CopyPathButton,
+  dismissUniversalPeekImmediate,
+  InlineFileThumb,
+  scheduleDismissUniversalPeek,
+  triggerUniversalPeek,
+} from "./UniversalFilePeek";
+import {
+  handleAltClickStructure,
+  StructureTriggerButton,
+} from "./ProjectStructurePopover";
+import {
+  DatasetSuiteCard,
+  partitionFilesIntoSuitesAndSingles,
+} from "./DatasetSuiteCard";
+import {
+  FileGridTile,
+  FolderGridTile,
+  UniversalViewModeToggle,
+  usePersistedViewMode,
+} from "./FileIconGrid";
+
+interface FolderExplorerProps {
+  workspaces: WorkspaceRecord[];
+  allProjects: ProjectSummary[];
+  workspaceGroups?: WorkspaceGroupsConfig;
+  activeGroupId?: string;
+  reclaimableBytes?: number;
+  jumpTarget?: FolderJumpTarget | null;
+  onOpenOnboarding?: () => void;
+  onOpenProject: (projectId: string) => void;
+  onOpenAction: (kind: OpenActionKind, payload: { path?: string }) => void;
+  onOpenSlides: (fileId: string, initialSlideNo?: number, title?: string) => void;
+}
+
+type CollapsedFileGroup = FileVersionGroup<FileRecord>;
+
+const SIGNAL_FILTERS: Array<{ id: FolderSignalFilter; label: string }> = [
+  { id: "core", label: "主要文件" },
+  { id: "all", label: "全部" },
+  { id: "clutter", label: "草稿与重复" },
+];
+
+const isConflictFile = isConflictFileRecord;
+
+function matchesSignalFilter(
+  file: FileRecord,
+  filter: FolderSignalFilter,
+  isDup: boolean
+): boolean {
+  if (filter === "all") return true;
+  const conflict = isConflictFile(file);
+  const isClutter =
+    conflict ||
+    isDup ||
+    file.verification_tier === "ai_draft" ||
+    file.verification_tier === "regenerable" ||
+    file.verification_tier === "superseded" ||
+    file.archetype === "ai_dump" ||
+    file.archetype === "sim_output" ||
+    file.archetype === "binary_lib" ||
+    file.is_regenerable;
+
+  if (filter === "clutter") return isClutter;
+  if (
+    file.verification_tier === "human_verified" ||
+    file.verification_tier === "canonical" ||
+    file.is_canonical
+  ) {
+    return true;
+  }
+  return !isClutter;
+}
+
+type FolderDiagRole = "core" | "simulation" | "mixed_clutter" | "reference";
+
+const ROLE_STYLES: Record<
+  FolderDiagRole,
+  { label: string; fill: string; swatch: string; stroke: string }
+> = {
+  core: {
+    label: "核心实验与写作",
+    fill: "rgba(13, 148, 136, 0.22)",
+    swatch: "#0D9488",
+    stroke: "rgba(13, 148, 136, 0.48)",
+  },
+  simulation: {
+    label: "计算模拟与建模",
+    fill: "rgba(59, 130, 246, 0.21)",
+    swatch: "#3B82F6",
+    stroke: "rgba(59, 130, 246, 0.46)",
+  },
+  mixed_clutter: {
+    label: "高重复/影像混合",
+    fill: "rgba(217, 119, 6, 0.22)",
+    swatch: "#D97706",
+    stroke: "rgba(217, 119, 6, 0.48)",
+  },
+  reference: {
+    label: "软件/课程/文献",
+    fill: "rgba(100, 116, 139, 0.20)",
+    swatch: "#64748B",
+    stroke: "rgba(100, 116, 139, 0.42)",
+  },
+};
+
+function classifyFolderRole(name: string, relPath: string): FolderDiagRole {
+  const s = `${name} ${relPath}`.toLowerCase();
+  if (/writing|thesis|paper|manuscript|docs|report|research|src|app/.test(s)) {
+    if (/sim|model|code|script/.test(s)) return "simulation";
+    return "core";
+  }
+  if (/simulation|model|code|script|analysis|compute/.test(s)) {
+    return "simulation";
+  }
+  if (/archive|backup|conflict|dup|旧/.test(s)) {
+    return "mixed_clutter";
+  }
+  return "reference";
+}
+
+function FootprintTreemap({
+  footprint,
+  onSelectPath,
+}: {
+  footprint: FolderFootprintResponse;
+  onSelectPath: (relPath: string) => void;
+}) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(860);
+  const [hovered, setHovered] = useState<{
+    name: string;
+    rel_path: string;
+    size_bytes: number;
+    file_count: number;
+    role: FolderDiagRole;
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setWidth(Math.max(320, Math.floor(entry.contentRect.width)));
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const height = 216;
+
+  const rects = useMemo(() => {
+    const rootNode = footprint.tree;
+    const children = rootNode.children ?? [];
+    if (children.length === 0) {
+      return [] as Array<HierarchyRectangularNode<FootprintNode> & { role: FolderDiagRole }>;
+    }
+
+    const normalizedRoot: FootprintNode = {
+      ...rootNode,
+      children: children.map((c) => {
+        if (!c.children || c.children.length === 0) {
+          return { ...c, children: undefined };
+        }
+        const childSum = c.children.reduce((acc, gc) => acc + Math.max(0, gc.size_bytes), 0);
+        const remainder = Math.max(0, c.size_bytes - childSum);
+        const leaves: FootprintNode[] = c.children.map((gc) => ({ ...gc, children: undefined }));
+        if (remainder > 1024 * 64) {
+          leaves.push({
+            name: `${c.name} (本层文件)`,
+            rel_path: c.rel_path,
+            size_bytes: remainder,
+            file_count: Math.max(
+              1,
+              c.file_count - c.children.reduce((a, b) => a + b.file_count, 0)
+            ),
+            project_id: c.project_id,
+          });
+        }
+        return { ...c, children: leaves };
+      }),
+    };
+
+    const h = hierarchy<FootprintNode>(normalizedRoot)
+      .sum((d) => (!d.children || d.children.length === 0 ? Math.max(1, d.size_bytes) : 0))
+      .sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
+
+    const layout = treemap<FootprintNode>()
+      .size([width, height])
+      .paddingOuter(4)
+      .paddingTop(16)
+      .paddingInner(3)
+      .round(true);
+
+    const laid = layout(h);
+    return laid.leaves().map((leaf) => {
+      const ancestor = leaf.ancestors().find((a) => a.depth === 1) ?? leaf;
+      const role = classifyFolderRole(
+        ancestor.data.name || leaf.data.name,
+        leaf.data.rel_path || ancestor.data.rel_path
+      );
+      return Object.assign(leaf, { role });
+    });
+  }, [footprint, width]);
+
+  const totalBytes = Math.max(1, footprint.total_bytes);
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--atlas-ink-secondary)]">
+        {(
+          Object.entries(ROLE_STYLES) as Array<[FolderDiagRole, (typeof ROLE_STYLES)[FolderDiagRole]]>
+        ).map(([key, style]) => (
+          <span key={key} className="inline-flex items-center gap-1.5">
+            <span
+              className="w-2.5 h-2.5 rounded-[3px] shrink-0"
+              style={{ backgroundColor: style.swatch }}
+            />
+            <span>{style.label}</span>
+          </span>
+        ))}
+      </div>
+
+      <div ref={wrapRef} className="relative w-full">
+        <svg
+          width={width}
+          height={height}
+          className="rounded-[var(--atlas-radius-sm)] border border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)]/60 block"
+        >
+          {rects.map((node) => {
+            const w = Math.max(0, node.x1 - node.x0);
+            const h = Math.max(0, node.y1 - node.y0);
+            if (w < 3 || h < 3) return null;
+            const roleStyle = ROLE_STYLES[node.role];
+            const showLabel = w > 64 && h > 28;
+            const showSize = w > 72 && h > 44;
+            const cx = (node.x0 + node.x1) / 2;
+            const cy = (node.y0 + node.y1) / 2;
+            return (
+              <g
+                key={`${node.data.rel_path}-${node.x0}-${node.y0}`}
+                onClick={() => onSelectPath(node.data.rel_path)}
+                onMouseEnter={() =>
+                  setHovered({
+                    name: node.data.name,
+                    rel_path: node.data.rel_path,
+                    size_bytes: node.data.size_bytes,
+                    file_count: node.data.file_count,
+                    role: node.role,
+                    anchorX: cx,
+                    anchorY: cy,
+                  })
+                }
+                onMouseLeave={() => setHovered(null)}
+                className="cursor-pointer"
+              >
+                <rect
+                  x={node.x0}
+                  y={node.y0}
+                  width={w}
+                  height={h}
+                  rx={4}
+                  fill={roleStyle.fill}
+                  stroke={roleStyle.stroke}
+                  strokeWidth={1}
+                  className="transition-opacity hover:opacity-80"
+                />
+                {showLabel && (
+                  <text
+                    x={node.x0 + 6}
+                    y={node.y0 + 15}
+                    className="text-[10.5px] font-medium fill-[var(--atlas-ink)] pointer-events-none"
+                  >
+                    {node.data.name.length > Math.floor(w / 7.5)
+                      ? `${node.data.name.slice(0, Math.max(4, Math.floor(w / 7.5) - 1))}…`
+                      : node.data.name}
+                  </text>
+                )}
+                {showSize && (
+                  <text
+                    x={node.x0 + 6}
+                    y={node.y0 + 29}
+                    className="text-[9.5px] font-mono fill-[var(--atlas-ink-secondary)] pointer-events-none"
+                  >
+                    {formatBytes(node.data.size_bytes)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+
+        {hovered && (
+          <div
+            style={{
+              left: `${Math.max(10, Math.min(width - 230, hovered.anchorX - 105))}px`,
+              top: `${
+                hovered.anchorY > height * 0.55
+                  ? Math.max(8, hovered.anchorY - 72)
+                  : Math.min(height - 70, hovered.anchorY + 12)
+              }px`,
+            }}
+            className="pointer-events-none absolute w-[220px] px-3 py-1.5 rounded-[var(--atlas-radius-sm)] border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface)]/96 backdrop-blur-md text-[11px] shadow-lg tabular-nums z-10"
+          >
+            <div className="flex items-center gap-1.5">
+              <span
+                className="w-2 h-2 rounded-xs shrink-0"
+                style={{ backgroundColor: ROLE_STYLES[hovered.role].swatch }}
+              />
+              <span className="font-semibold text-[var(--atlas-ink)] truncate">
+                {hovered.name}
+              </span>
+            </div>
+            <div className="font-mono text-[10px] text-[var(--atlas-ink-muted)] truncate">
+              {hovered.rel_path || "/"}
+            </div>
+            <div className="mt-0.5 text-[var(--atlas-ink-secondary)]">
+              {formatBytes(hovered.size_bytes)} (
+              {((hovered.size_bytes / totalBytes) * 100).toFixed(1)}%) ·{" "}
+              {formatNumber(hovered.file_count)} 文件
+            </div>
+          </div>
+        )}
+      </div>
+
+      {footprint.by_archetype.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+          <span className="text-[var(--atlas-ink-muted)] mr-1">类型空间分布:</span>
+          {footprint.by_archetype.slice(0, 8).map((stat) => (
+            <span
+              key={stat.archetype}
+              className="px-2 py-0.5 rounded-full bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-[var(--atlas-ink-secondary)]"
+            >
+              {ARCHETYPE_LABELS[stat.archetype] ?? stat.archetype}{" "}
+              <strong className="font-mono text-[var(--atlas-ink)]">
+                {formatBytes(stat.size_bytes)}
+              </strong>{" "}
+              <span className="text-[var(--atlas-ink-muted)]">
+                ({formatNumber(stat.file_count)})
+              </span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * Memoized 60/120 FPS Zero-Tree-Rerender File Row (<MemoFolderFileRow />)
+ * --------------------------------------------------------------------------- */
+interface MemoFolderFileRowProps {
+  group: CollapsedFileGroup;
+  rowIndex: number;
+  isSelected: boolean;
+  isHighlighted: boolean;
+  jumpPulseActive: boolean;
+  clusterOpen: boolean;
+  draftExpanded: boolean;
+  linkedProj: ProjectSummary | null;
+  onSelectIndex: (idx: number) => void;
+  onToggleCluster: (groupKey: string) => void;
+  onToggleDraft: (fileId: string) => void;
+  onOpenProject: (projectId: string) => void;
+  onOpenAction: (kind: OpenActionKind, payload: { path?: string }) => void;
+  onOpenSlides: (fileId: string, initialSlideNo?: number, title?: string) => void;
+  registerRowEl: (fileId: string, el: HTMLDivElement | null) => void;
+}
+
+const MemoFolderFileRow = memo(function MemoFolderFileRow({
+  group,
+  rowIndex,
+  isSelected,
+  isHighlighted,
+  jumpPulseActive,
+  clusterOpen,
+  draftExpanded,
+  linkedProj,
+  onSelectIndex,
+  onToggleCluster,
+  onToggleDraft,
+  onOpenProject,
+  onOpenAction,
+  onOpenSlides,
+  registerRowEl,
+}: MemoFolderFileRowProps) {
+  const [zVerIdx, setZVerIdx] = useState(0);
+  const zVerIdxRef = useRef(0);
+  const rowWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const allVersions = useMemo(
+    () => [
+      { file: group.canonical, tag: "最新采纳" },
+      ...group.history,
+    ],
+    [group.canonical, group.history]
+  );
+  const safeZIdx = Math.max(0, Math.min(allVersions.length - 1, zVerIdx));
+  zVerIdxRef.current = safeZIdx;
+  const activeEntry = allVersions[safeZIdx] ?? allVersions[0];
+  const file = activeEntry.file;
+
+  const conflict = isConflictFile(file);
+
+  // Alt + Wheel Z-Axis Version Time-Travel on multi-version file clusters!
+  useEffect(() => {
+    const el = rowWrapRef.current;
+    if (!el || allVersions.length <= 1) return;
+    const onWheel = (e: WheelEvent) => {
+      const overZ = Boolean(
+        (e.target as HTMLElement | null)?.closest("[data-ver-z-scrubber='true']")
+      );
+      if (!e.altKey && !overZ) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const next = Math.max(
+        0,
+        Math.min(allVersions.length - 1, zVerIdxRef.current + (e.deltaY > 0 ? 1 : -1))
+      );
+      zVerIdxRef.current = next;
+      setZVerIdx(next);
+      const nf = allVersions[next]?.file;
+      if (nf && rowWrapRef.current) {
+        triggerUniversalPeek(
+          {
+            fileId: nf.id,
+            name: nf.name,
+            relPath: nf.rel_path,
+            absPath: nf.abs_path,
+            ext: nf.ext,
+            sizeBytes: nf.size_bytes,
+            mtimeIso: nf.mtime_iso,
+            projectId: nf.project_id,
+            projectName: linkedProj?.name ?? null,
+            verificationTier: nf.verification_tier,
+            humanSummary: nf.human_summary,
+            oneLineAbstract: nf.one_line_abstract,
+            thumbUrl: nf.thumb_url,
+          },
+          rowWrapRef.current,
+          { immediate: true }
+        );
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [allVersions, linkedProj?.name]);
+
+  const humanSummary = useMemo(
+    () =>
+      formatHumanSummary({
+        humanSummary: file.human_summary,
+        oneLineAbstract: file.one_line_abstract,
+        name: file.name,
+        ext: file.ext,
+        relPath: file.rel_path,
+        verificationTier: file.verification_tier,
+        archetype: file.archetype,
+        deliverableRole: file.deliverable_role,
+      }),
+    [
+      file.human_summary,
+      file.one_line_abstract,
+      file.name,
+      file.ext,
+      file.rel_path,
+      file.verification_tier,
+      file.archetype,
+      file.deliverable_role,
+    ]
+  );
+
+  const roleBadge = useMemo(
+    () =>
+      resolveDeliverableRoleBadge({
+        deliverableRole: file.deliverable_role,
+        roleBadge: file.role_badge,
+        verificationTier: file.verification_tier,
+        archetype: file.archetype,
+        reviewState: file.review_state,
+        adoptionState: file.adoption_state,
+        isCanonical: file.is_canonical,
+        name: file.name,
+        relPath: file.rel_path,
+        humanSummary,
+      }),
+    [
+      file.deliverable_role,
+      file.role_badge,
+      file.verification_tier,
+      file.archetype,
+      file.review_state,
+      file.adoption_state,
+      file.is_canonical,
+      file.name,
+      file.rel_path,
+      humanSummary,
+    ]
+  );
+
+  const isAiDraft =
+    file.verification_tier === "ai_draft" || file.archetype === "ai_dump";
+  const resolvedFmt = useMemo(
+    () => resolveFileFormat(file.name, file.ext, file.rel_path),
+    [file.name, file.ext, file.rel_path]
+  );
+
+  const handleMouseEnter = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      triggerUniversalPeek(
+        {
+          fileId: file.id,
+          name: file.name,
+          relPath: file.rel_path,
+          absPath: file.abs_path,
+          ext: file.ext,
+          sizeBytes: file.size_bytes,
+          mtimeIso: file.mtime_iso,
+          projectId: file.project_id,
+          projectName: linkedProj?.name ?? null,
+          verificationTier: file.verification_tier,
+          archetype: file.archetype,
+          deliverableRole: file.deliverable_role,
+          roleBadge: file.role_badge,
+          reviewState: file.review_state,
+          adoptionState: file.adoption_state,
+          isCanonical: file.is_canonical,
+          humanSummary: file.human_summary,
+          oneLineAbstract: file.one_line_abstract,
+          extractedTextPreview: file.extracted_text_preview,
+          thumbUrl: file.thumb_url,
+          pageCount: file.page_count,
+        },
+        e.currentTarget
+      );
+    },
+    [file, linkedProj?.name]
+  );
+
+  return (
+    <div
+      ref={(el) => {
+        rowWrapRef.current = el;
+        registerRowEl(group.canonical.id, el);
+      }}
+      onClick={(e) => {
+        if (
+          handleAltClickStructure(e, {
+            projectId: file.project_id,
+            targetFileId: file.id,
+            fallbackTitle: linkedProj?.name || file.name,
+          })
+        ) {
+          return;
+        }
+        onSelectIndex(rowIndex);
+      }}
+      onDoubleClick={() => {
+        if (file.ext.toLowerCase() === ".pptx") {
+          onOpenSlides(file.id, 1, file.name);
+        } else {
+          onOpenAction("default_app", { path: file.abs_path });
+        }
+      }}
+      className={
+        isHighlighted && jumpPulseActive
+          ? "bg-amber-500/16 ring-2 ring-inset ring-amber-400 transition-all duration-300"
+          : isSelected || isHighlighted
+            ? "bg-[var(--atlas-accent-soft)]/35 ring-1 ring-inset ring-[var(--atlas-accent)]/60"
+            : "bg-[var(--atlas-surface)]"
+      }
+    >
+      <div
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={() => scheduleDismissUniversalPeek()}
+        className={`px-4 py-2.5 flex items-start justify-between gap-3 hover:bg-[var(--atlas-surface-elevated)]/55 transition-colors cursor-pointer ${
+          group.history.length > 0 ? "my-1.5 mx-2.5 rounded-[10px] border border-[var(--atlas-border-strong)]/70 shadow-2xs relative isolate bg-[var(--atlas-surface)]" : ""
+        }`}
+      >
+        {group.history.length >= 2 && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 translate-x-[5px] translate-y-[5px] rounded-[10px] border border-[var(--atlas-border-strong)]/55 bg-[var(--atlas-surface-subtle)] -z-20"
+          />
+        )}
+        {group.history.length >= 1 && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 translate-x-[2.5px] translate-y-[2.5px] rounded-[10px] border border-[var(--atlas-border-strong)]/75 bg-[var(--atlas-surface-elevated)] -z-10"
+          />
+        )}
+        <div className="flex items-start gap-3 min-w-0 flex-1">
+          <div className="relative isolate shrink-0">
+            {group.history.length >= 1 && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 translate-x-[3px] translate-y-[3px] rounded-[6px] border border-[var(--atlas-border-strong)]/75 bg-[var(--atlas-surface-elevated)] -z-10"
+              />
+            )}
+            <InlineFileThumb
+              fileId={file.id}
+              thumbUrl={file.thumb_url}
+              name={file.name}
+              ext={file.ext}
+              relPath={file.rel_path}
+              absPath={file.abs_path}
+              inFolderExplorer
+              widthPx={56}
+              heightPx={40}
+            />
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {roleBadge.tone === "submitted_final" && (
+                <span
+                  className="w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.75)] shrink-0"
+                  title="正式提交定稿"
+                />
+              )}
+              <span
+                className={`text-xs font-semibold break-all ${
+                  roleBadge.tone === "ai_trash" || roleBadge.tone === "env_dep"
+                    ? "text-[var(--atlas-ink-muted)]"
+                    : "text-[var(--atlas-ink)]"
+                }`}
+              >
+                {file.name}
+              </span>
+              {roleBadge.tone === "submitted_final" && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] ${roleBadge.className}`}
+                >
+                  {roleBadge.label}
+                </span>
+              )}
+              {conflict && (
+                <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-[var(--atlas-danger-soft)] text-[var(--atlas-danger)]">
+                  冲突副本
+                </span>
+              )}
+              {linkedProj && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenProject(linkedProj.id);
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--atlas-accent)] hover:underline"
+                >
+                  <Hexagon className="w-2.5 h-2.5" />
+                  {linkedProj.short_label || linkedProj.name}
+                </button>
+              )}
+            </div>
+
+            {/* Prominent Vernacular Chinese Human Summary ("人话一句话总结") right under filename */}
+            <button
+              type="button"
+              onClick={(e) => {
+                if (!file.extracted_text_preview) return;
+                e.stopPropagation();
+                onToggleDraft(file.id);
+              }}
+              className="mt-1 text-left text-xs text-[var(--atlas-ink-secondary)] hover:text-[var(--atlas-ink)] flex items-start gap-1.5 leading-snug"
+            >
+              {isAiDraft && (
+                <span className="mt-0.5 shrink-0">
+                  <OrigamiNoteIcon size={13} />
+                </span>
+              )}
+              <span className="line-clamp-2">{humanSummary}</span>
+            </button>
+
+            {draftExpanded && file.extracted_text_preview && (
+              <pre className="mt-2 p-2.5 rounded bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-[10.5px] font-mono whitespace-pre-wrap text-[var(--atlas-ink-secondary)] max-h-40 overflow-y-auto">
+                {file.extracted_text_preview}
+              </pre>
+            )}
+
+            <div className="mt-1 flex flex-wrap items-center gap-3 text-[10.5px] tabular-nums text-[var(--atlas-ink-muted)]">
+              <span>{formatBytes(file.size_bytes)}</span>
+              <span>{formatRelativeTime(file.mtime_iso)}</span>
+              {file.page_count && resolvedFmt.isPaginated && (
+                <span>{file.page_count} 页</span>
+              )}
+              {group.history.length > 0 && (
+                <div className="inline-flex items-center gap-1.5">
+                  <span
+                    data-ver-z-scrubber="true"
+                    onClick={(e) => e.stopPropagation()}
+                    title="滚轮或 Alt+滚轮沿 Z 轴回溯历史版本（无需展开长列表）"
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-[var(--atlas-accent-soft)]/70 border border-[var(--atlas-accent)]/35 font-mono text-[10px] text-[var(--atlas-accent)] select-none"
+                  >
+                    <button
+                      type="button"
+                      disabled={safeZIdx <= 0}
+                      onClick={() => setZVerIdx((p) => Math.max(0, p - 1))}
+                      className="disabled:opacity-30"
+                    >
+                      <ChevronLeft className="w-2.5 h-2.5" />
+                    </button>
+                    <span>
+                      {safeZIdx + 1}/{allVersions.length} ·{" "}
+                      {safeZIdx === 0
+                        ? `共 ${allVersions.length} 版`
+                        : activeEntry.tag}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeZIdx >= allVersions.length - 1}
+                      onClick={() =>
+                        setZVerIdx((p) => Math.min(allVersions.length - 1, p + 1))
+                      }
+                      className="disabled:opacity-30"
+                    >
+                      <ChevronRight className="w-2.5 h-2.5" />
+                    </button>
+                  </span>
+
+                  <IconActionBtn
+                    size="xs"
+                    active={clusterOpen}
+                    icon={<GitBranch className="w-3 h-3" />}
+                    label={clusterOpen ? "收拢历史版本" : "展开历史版本"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleCluster(group.key);
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Vector-Icon Row Actions (Label on Hover Only) */}
+        <div className="flex items-center gap-1 shrink-0">
+          <StructureTriggerButton
+            projectId={file.project_id}
+            targetFileId={file.id}
+            fallbackTitle={linkedProj?.name || file.name}
+          />
+          <CopyPathButton
+            absPath={file.abs_path}
+            fileId={file.id}
+            showAtlasFolder={false}
+            label="复制路径"
+          />
+
+          {file.ext.toLowerCase() === ".pptx" && (
+            <IconActionBtn
+              tone="orbit"
+              icon={<LanternSlideIcon size={15} />}
+              label="逐页浏览 PPT"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenSlides(file.id, 1, file.name);
+              }}
+            />
+          )}
+          <IconActionBtn
+            icon={<ExternalLink className="w-3.5 h-3.5" />}
+            label="打开原文件"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenAction("default_app", { path: file.abs_path });
+            }}
+          />
+          <IconActionBtn
+            icon={<Code2 className="w-3.5 h-3.5" />}
+            label="VS Code 打开"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenAction("vscode", { path: file.abs_path });
+            }}
+          />
+        </div>
+      </div>
+
+      {/* Expanded Collapsed Version History Lineage */}
+      {clusterOpen && group.history.length > 0 && (
+        <div className="pl-10 pr-4 py-2 bg-[var(--atlas-surface-elevated)]/55 border-t border-dashed border-[var(--atlas-border)] space-y-1.5">
+          {group.history.map(({ file: oldFile, tag }) => {
+            return (
+              <div
+                key={oldFile.id}
+                onMouseEnter={(e) =>
+                  triggerUniversalPeek(
+                    {
+                      fileId: oldFile.id,
+                      name: oldFile.name,
+                      relPath: oldFile.rel_path,
+                      absPath: oldFile.abs_path,
+                      ext: oldFile.ext,
+                      sizeBytes: oldFile.size_bytes,
+                      mtimeIso: oldFile.mtime_iso,
+                      projectId: oldFile.project_id,
+                      projectName: linkedProj?.name ?? null,
+                      verificationTier: oldFile.verification_tier,
+                      humanSummary: oldFile.human_summary,
+                      oneLineAbstract: oldFile.one_line_abstract,
+                      extractedTextPreview: oldFile.extracted_text_preview,
+                      pageCount: oldFile.page_count,
+                      thumbUrl: oldFile.thumb_url,
+                    },
+                    e.currentTarget
+                  )
+                }
+                onMouseLeave={() => scheduleDismissUniversalPeek()}
+                className="flex items-center justify-between gap-2 text-xs py-1"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <InlineFileThumb
+                    fileId={oldFile.id}
+                    thumbUrl={oldFile.thumb_url}
+                    name={oldFile.name}
+                    ext={oldFile.ext}
+                    relPath={oldFile.rel_path}
+                    absPath={oldFile.abs_path}
+                    inFolderExplorer
+                    widthPx={44}
+                    heightPx={30}
+                  />
+                  <span className="text-[var(--atlas-ink-secondary)] truncate">
+                    {oldFile.name}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--atlas-surface)] border border-[var(--atlas-border)] text-[var(--atlas-ink-muted)] shrink-0">
+                    {tag === "冲突副本" && (
+                      <AlertTriangle className="inline w-2.5 h-2.5 text-[var(--atlas-danger)] mr-0.5" />
+                    )}
+                    {tag}
+                  </span>
+                  <span className="text-[10px] tabular-nums text-[var(--atlas-ink-muted)] shrink-0">
+                    {formatBytes(oldFile.size_bytes)} · {formatRelativeTime(oldFile.mtime_iso)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <CopyPathButton
+                    absPath={oldFile.abs_path}
+                    fileId={oldFile.id}
+                    showAtlasFolder={false}
+                    iconOnly
+                    className="!w-6 !h-6"
+                  />
+                  <IconActionBtn
+                    size="xs"
+                    icon={<ExternalLink className="w-3 h-3" />}
+                    label="打开此历史版本"
+                    onClick={() => onOpenAction("default_app", { path: oldFile.abs_path })}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
+
+export function FolderExplorer({
+  workspaces,
+  allProjects,
+  workspaceGroups,
+  activeGroupId = "all",
+  reclaimableBytes,
+  jumpTarget,
+  onOpenOnboarding,
+  onOpenProject,
+  onOpenAction,
+  onOpenSlides,
+}: FolderExplorerProps) {
+  const [groupFilterId, setGroupFilterId] = useState<string>(activeGroupId);
+
+  useEffect(() => {
+    setGroupFilterId(activeGroupId);
+  }, [activeGroupId]);
+
+  const allCorpusWorkspaces = useMemo(() => {
+    const corp = workspaces.filter(
+      (w) => w.kind === "corpus" || w.kind === "external_corpus"
+    );
+    return corp.length > 0 ? corp : workspaces;
+  }, [workspaces]);
+
+  const corpusWorkspaces = useMemo(() => {
+    if (
+      !groupFilterId ||
+      groupFilterId === "all" ||
+      workspaceGroups?.mode !== "grouped"
+    ) {
+      return allCorpusWorkspaces;
+    }
+    const grp = workspaceGroups.groups.find((g) => g.id === groupFilterId);
+    const normPaths = new Set(
+      (grp?.paths ?? []).map((p) =>
+        p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+      )
+    );
+    const filtered = allCorpusWorkspaces.filter((w) => {
+      if (w.group_id && w.group_id === groupFilterId) return true;
+      const normRoot = (w.root_path || "")
+        .trim()
+        .replace(/\\/g, "/")
+        .replace(/\/+$/, "")
+        .toLowerCase();
+      return normPaths.has(normRoot);
+    });
+    return filtered.length > 0 ? filtered : allCorpusWorkspaces;
+  }, [allCorpusWorkspaces, groupFilterId, workspaceGroups]);
+
+  const [workspaceId, setWorkspaceId] = useState<string>(
+    () => corpusWorkspaces[0]?.id ?? ""
+  );
+  const [currentPath, setCurrentPath] = useState<string>("");
+  const [rootPath, setRootPath] = useState<string>(
+    () => corpusWorkspaces[0]?.root_path ?? ""
+  );
+  const [signalFilter, setSignalFilter] = useState<FolderSignalFilter>("all");
+  const [folderViewMode, setFolderViewMode] = usePersistedViewMode(
+    "atlas_view_mode_folder",
+    "list"
+  );
+  const [showTreemap, setShowTreemap] = useState(false);
+  const [treeNodes, setTreeNodes] = useState<FolderTreeNode[]>([]);
+  const [childrenCache, setChildrenCache] = useState<Record<string, FolderTreeNode[]>>({});
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [files, setFiles] = useState<FileRecord[]>([]);
+  const [folderBackendSuites, setFolderBackendSuites] = useState<DataSuiteRecord[]>([]);
+  const [totalFiles, setTotalFiles] = useState<number>(0);
+  const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
+  const [highlightedFileId, setHighlightedFileId] = useState<string | null>(null);
+  const [jumpPulseActive, setJumpPulseActive] = useState(false);
+  const jumpPulseTimerRef = useRef<number | null>(null);
+  const [selectedRowIdx, setSelectedRowIdx] = useState<number>(-1);
+  const [footprint, setFootprint] = useState<FolderFootprintResponse | null>(null);
+  const [loadingTree, setLoadingTree] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [expandedClusters, setExpandedClusters] = useState<Record<string, boolean>>({});
+  const [expandedDraftIds, setExpandedDraftIds] = useState<Record<string, boolean>>({});
+  const pendingJumpNonceRef = useRef<number | null>(null);
+  const folderReqSeqRef = useRef<number>(0);
+  const currentPathRef = useRef<string>(currentPath);
+  currentPathRef.current = currentPath;
+  const jumpTargetRef = useRef(jumpTarget);
+  jumpTargetRef.current = jumpTarget;
+  const rowElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const registerRowEl = useCallback((fileId: string, el: HTMLDivElement | null) => {
+    if (el) rowElsRef.current.set(fileId, el);
+    else rowElsRef.current.delete(fileId);
+  }, []);
+
+  const handleToggleCluster = useCallback((groupKey: string) => {
+    setExpandedClusters((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  }, []);
+
+  const handleToggleDraft = useCallback((fileId: string) => {
+    setExpandedDraftIds((prev) => ({ ...prev, [fileId]: !prev[fileId] }));
+  }, []);
+
+  useEffect(() => {
+    if (corpusWorkspaces.length === 0) return;
+    if (!corpusWorkspaces.some((w) => w.id === workspaceId)) {
+      setWorkspaceId(corpusWorkspaces[0].id);
+      setCurrentPath("");
+    }
+  }, [corpusWorkspaces, workspaceId]);
+
+  const projectMap = useMemo(
+    () => new Map(allProjects.map((p) => [p.id, p])),
+    [allProjects]
+  );
+
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === workspaceId) ?? null,
+    [workspaces, workspaceId]
+  );
+
+  const loadRootAndFootprint = useCallback(
+    async (wsId: string, skipRootFileList = false) => {
+      const reqSeq = !skipRootFileList ? ++folderReqSeqRef.current : folderReqSeqRef.current;
+      if (!skipRootFileList) {
+        setLoadingTree(true);
+        setError(null);
+      }
+      try {
+        const [treeRes, fpRes] = await Promise.all([
+          atlasApi.getFolderTree({ workspace_id: wsId, path: "", depth: 2 }),
+          atlasApi.getFolderFootprint({ workspace_id: wsId, max_depth: 3 }).catch(() => null),
+        ]);
+        const effectiveRootNodes: FolderTreeNode[] =
+          treeRes.nodes.length > 0
+            ? treeRes.nodes
+            : (fpRes?.tree?.children ?? []).map((ch) => ({
+                rel_path: ch.rel_path,
+                name: ch.name,
+                file_count: ch.file_count ?? 0,
+                size_bytes: ch.size_bytes ?? 0,
+                last_modified_at: null,
+                project_id: ch.project_id ?? null,
+                dominant_ext: "",
+                has_children: Boolean(ch.children && ch.children.length > 0),
+                clutter_flags: [],
+              }));
+        setRootPath(treeRes.root_path);
+        setTreeNodes(effectiveRootNodes);
+        const cache: Record<string, FolderTreeNode[]> = { "": effectiveRootNodes };
+        const collect = (list: FolderTreeNode[]) => {
+          for (const n of list) {
+            if (n.children) {
+              cache[n.rel_path] = n.children;
+              collect(n.children);
+            }
+          }
+        };
+        collect(effectiveRootNodes);
+        // Merge without clobbering deeper folder nodes already fetched by selectFolder(jumpTarget)!
+        setChildrenCache((prev) => ({ ...cache, ...prev, "": effectiveRootNodes }));
+        setFootprint(fpRes);
+
+        if (
+          !skipRootFileList &&
+          folderReqSeqRef.current === reqSeq &&
+          currentPathRef.current === ""
+        ) {
+          setFiles(treeRes.files);
+          setFolderBackendSuites(treeRes.data_suites ?? []);
+          setTotalFiles(treeRes.total_files ?? treeRes.files.length);
+          setSelectedRowIdx(-1);
+        }
+      } catch (err) {
+        if (!skipRootFileList && folderReqSeqRef.current === reqSeq) {
+          setError(err instanceof Error ? err.message : "加载物理目录树失败");
+        }
+      } finally {
+        if (!skipRootFileList && folderReqSeqRef.current === reqSeq) {
+          setLoadingTree(false);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!workspaceId) {
+      setTreeNodes([]);
+      setFiles([]);
+      setFootprint(null);
+      return;
+    }
+    const activeJump = jumpTargetRef.current;
+    const normJumpPath = (activeJump?.relPath || "")
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "");
+    const hasActiveSubfolderJump = Boolean(
+      activeJump &&
+        (!activeJump.workspaceId || activeJump.workspaceId === workspaceId) &&
+        normJumpPath !== ""
+    );
+    if (!hasActiveSubfolderJump) {
+      currentPathRef.current = "";
+      setCurrentPath("");
+      setExpandedDirs({});
+    }
+    void loadRootAndFootprint(workspaceId, hasActiveSubfolderJump);
+  }, [workspaceId, loadRootAndFootprint]);
+
+  const selectFolder = useCallback(
+    async (
+      relPath: string,
+      overrideWorkspaceId?: string,
+      opts?: { recordHistory?: boolean }
+    ) => {
+      dismissUniversalPeekImmediate();
+      const ws = overrideWorkspaceId || workspaceId;
+      const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      if (opts?.recordHistory && (normalized !== currentPathRef.current || ws !== workspaceId)) {
+        pushAtlasHistorySnapshot(undefined, { crossView: false });
+      }
+      const reqSeq = ++folderReqSeqRef.current;
+      currentPathRef.current = normalized;
+      setCurrentPath(normalized);
+      setSelectedRowIdx(-1);
+      setLoadingTree(true);
+      setError(null);
+      try {
+        const res = await atlasApi.getFolderTree({
+          workspace_id: ws,
+          path: normalized,
+          depth: 2,
+          files_offset: 0,
+          files_limit: 300,
+        });
+        if (folderReqSeqRef.current !== reqSeq) return;
+        setRootPath(res.root_path);
+        if (normalized === "") {
+          setTreeNodes(res.nodes);
+        }
+        setFiles(res.files);
+        setFolderBackendSuites(res.data_suites ?? []);
+        setTotalFiles(res.total_files ?? res.files.length);
+        setChildrenCache((prev) => {
+          const next = { ...prev, [normalized]: res.nodes };
+          for (const n of res.nodes) {
+            if (n.children) next[n.rel_path] = n.children;
+          }
+          return next;
+        });
+        if (normalized) {
+          const parts = normalized.split(/[\\/]/).filter(Boolean);
+          const toExpand: Record<string, boolean> = {};
+          let acc = "";
+          for (const part of parts) {
+            acc = acc ? `${acc}/${part}` : part;
+            toExpand[acc] = true;
+          }
+          setExpandedDirs((prev) => ({ ...prev, ...toExpand }));
+        }
+      } catch (err) {
+        if (folderReqSeqRef.current === reqSeq) {
+          setError(err instanceof Error ? err.message : "读取目录失败");
+        }
+      } finally {
+        if (folderReqSeqRef.current === reqSeq) {
+          setLoadingTree(false);
+        }
+      }
+    },
+    [workspaceId]
+  );
+
+  const loadMoreFolderFiles = useCallback(async () => {
+    if (loadingMoreFiles || files.length >= totalFiles) return;
+    setLoadingMoreFiles(true);
+    try {
+      const res = await atlasApi.getFolderTree({
+        workspace_id: workspaceId,
+        path: currentPath,
+        depth: 1,
+        files_offset: files.length,
+        files_limit: 300,
+      });
+      setTotalFiles(
+        res.total_files ?? Math.max(totalFiles, files.length + res.files.length)
+      );
+      setFiles((prev) => {
+        const seen = new Set(prev.map((f) => f.id));
+        const extra = res.files.filter((f) => !seen.has(f.id));
+        return [...prev, ...extra];
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载更多文件失败");
+    } finally {
+      setLoadingMoreFiles(false);
+    }
+  }, [loadingMoreFiles, files.length, totalFiles, workspaceId, currentPath]);
+
+  useEffect(() => {
+    if (!jumpTarget || jumpTarget.nonce === pendingJumpNonceRef.current) return;
+    pendingJumpNonceRef.current = jumpTarget.nonce;
+    const targetWs = jumpTarget.workspaceId || workspaceId;
+    if (targetWs !== workspaceId) {
+      setWorkspaceId(targetWs);
+    }
+    if (jumpTarget.highlightFileId || jumpTarget.highlightFileName) {
+      setSignalFilter("all");
+      setJumpPulseActive(true);
+      if (jumpPulseTimerRef.current !== null) {
+        window.clearTimeout(jumpPulseTimerRef.current);
+      }
+      jumpPulseTimerRef.current = window.setTimeout(() => {
+        jumpPulseTimerRef.current = null;
+        setJumpPulseActive(false);
+      }, 2500);
+    }
+    setHighlightedFileId(jumpTarget.highlightFileId ?? null);
+    void selectFolder(jumpTarget.relPath || "", targetWs);
+  }, [jumpTarget, workspaceId, selectFolder]);
+
+  // Register FolderExplorer slice with Full-Fidelity UI State History
+  const folderSliceRef = useRef({
+    workspaceId,
+    currentPath,
+    signalFilter,
+    folderViewMode,
+    showTreemap,
+    expandedDirs,
+    highlightedFileId,
+  });
+  folderSliceRef.current = {
+    workspaceId,
+    currentPath,
+    signalFilter,
+    folderViewMode,
+    showTreemap,
+    expandedDirs,
+    highlightedFileId,
+  };
+
+  useEffect(() => {
+    return registerUiStateProvider("folderExplorer", {
+      capture: () => ({ ...folderSliceRef.current }),
+      restore: (saved: Partial<typeof folderSliceRef.current>) => {
+        if (!saved) return;
+        setSignalFilter(saved.signalFilter ?? "all");
+        if (saved.folderViewMode === "list" || saved.folderViewMode === "grid") {
+          setFolderViewMode(saved.folderViewMode as ListGridViewMode);
+        }
+        setShowTreemap(Boolean(saved.showTreemap));
+        setExpandedDirs(saved.expandedDirs ?? {});
+        setHighlightedFileId(saved.highlightedFileId ?? null);
+        if (saved.workspaceId && saved.workspaceId !== folderSliceRef.current.workspaceId) {
+          setWorkspaceId(saved.workspaceId);
+        }
+        if (
+          saved.currentPath !== folderSliceRef.current.currentPath ||
+          saved.workspaceId !== folderSliceRef.current.workspaceId
+        ) {
+          void selectFolder(saved.currentPath || "", saved.workspaceId);
+        }
+      },
+      describeLocation: () => {
+        const p = folderSliceRef.current.currentPath;
+        if (!p) return "文件夹：根目录";
+        const parts = p.split("/").filter(Boolean);
+        return `文件夹：${parts.slice(-2).join("/")}`;
+      },
+    });
+  }, [selectFolder, setFolderViewMode]);
+
+  useEffect(() => {
+    return () => {
+      if (jumpPulseTimerRef.current !== null) {
+        window.clearTimeout(jumpPulseTimerRef.current);
+      }
+    };
+  }, []);
+
+  const toggleExpandDir = async (node: FolderTreeNode) => {
+    const nextOpen = !expandedDirs[node.rel_path];
+    setExpandedDirs((prev) => ({ ...prev, [node.rel_path]: nextOpen }));
+    if (nextOpen && !childrenCache[node.rel_path] && node.has_children) {
+      try {
+        const res = await atlasApi.getFolderTree({
+          workspace_id: workspaceId,
+          path: node.rel_path,
+          depth: 2,
+        });
+        setChildrenCache((prev) => ({ ...prev, [node.rel_path]: res.nodes }));
+      } catch {
+        // Silent
+      }
+    }
+  };
+
+  const { folderSuites, groupedFiles, rawFilteredCount, collapsedHistoryCount } = useMemo(() => {
+    const hashCounts = new Map<string, number>();
+    for (const f of files) {
+      if (f.content_hash) {
+        hashCounts.set(f.content_hash, (hashCounts.get(f.content_hash) ?? 0) + 1);
+      }
+    }
+
+    const filtered = files.filter((f) => {
+      const isDup = Boolean(f.content_hash && (hashCounts.get(f.content_hash) ?? 0) > 1);
+      return matchesSignalFilter(f, signalFilter, isDup);
+    });
+
+    const { suites: resolvedSuites, singleFiles } = partitionFilesIntoSuitesAndSingles(
+      filtered,
+      signalFilter === "clutter" ? null : folderBackendSuites
+    );
+
+    const groups = groupMultiVersionFileRecords(singleFiles);
+    const collapsedCount = groups.reduce((acc, g) => acc + g.history.length, 0);
+
+    return {
+      folderSuites: resolvedSuites,
+      groupedFiles: groups,
+      rawFilteredCount: filtered.length,
+      collapsedHistoryCount: collapsedCount,
+    };
+  }, [files, signalFilter, folderBackendSuites]);
+
+  // R10: Smoothly scroll jumped/highlighted file row to center viewport once directory rows render
+  useEffect(() => {
+    if (loadingTree) return;
+    let targetEl: HTMLDivElement | null = null;
+    if (highlightedFileId) {
+      targetEl = rowElsRef.current.get(highlightedFileId) ?? null;
+      if (!targetEl) {
+        const parentGroup = groupedFiles.find((g) =>
+          g.history.some((h) => h.file.id === highlightedFileId)
+        );
+        if (parentGroup) {
+          targetEl = rowElsRef.current.get(parentGroup.canonical.id) ?? null;
+        }
+      }
+    }
+    if (!targetEl && jumpTarget?.highlightFileName) {
+      const lowerName = jumpTarget.highlightFileName.toLowerCase();
+      const matchedGroup = groupedFiles.find(
+        (g) =>
+          g.canonical.name.toLowerCase() === lowerName ||
+          g.history.some((h) => h.file.name.toLowerCase() === lowerName)
+      );
+      if (matchedGroup) {
+        targetEl = rowElsRef.current.get(matchedGroup.canonical.id) ?? null;
+      }
+    }
+    if (targetEl) {
+      const el = targetEl;
+      window.requestAnimationFrame(() => {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
+  }, [loadingTree, highlightedFileId, jumpTarget?.highlightFileName, groupedFiles]);
+
+  // Keyboard ↑ / ↓ skimming with instant live Peek + Ctrl+C to copy selected file's path + Enter to open!
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      // Do not hijack when a modal/drawer/structure dialog is open
+      if (document.querySelector("[aria-label='课题深度抽屉'], [role='dialog']")) {
+        return;
+      }
+      if (groupedFiles.length === 0) return;
+
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const nextIdx =
+          e.key === "ArrowDown"
+            ? Math.min(groupedFiles.length - 1, selectedRowIdx + 1)
+            : Math.max(0, selectedRowIdx <= 0 ? 0 : selectedRowIdx - 1);
+        setSelectedRowIdx(nextIdx);
+        const f = groupedFiles[nextIdx]?.canonical;
+        if (f) {
+          const rowEl = rowElsRef.current.get(f.id) ?? null;
+          rowEl?.scrollIntoView({ block: "nearest" });
+          const proj = f.project_id ? projectMap.get(f.project_id) : null;
+          if (rowEl) {
+            triggerUniversalPeek(
+              {
+                fileId: f.id,
+                name: f.name,
+                relPath: f.rel_path,
+                absPath: f.abs_path,
+                ext: f.ext,
+                sizeBytes: f.size_bytes,
+                mtimeIso: f.mtime_iso,
+                projectId: f.project_id,
+                projectName: proj?.name ?? null,
+                verificationTier: f.verification_tier,
+                archetype: f.archetype,
+                deliverableRole: f.deliverable_role,
+                roleBadge: f.role_badge,
+                reviewState: f.review_state,
+                adoptionState: f.adoption_state,
+                isCanonical: f.is_canonical,
+                humanSummary: f.human_summary,
+                oneLineAbstract: f.one_line_abstract,
+                extractedTextPreview: f.extracted_text_preview,
+                thumbUrl: f.thumb_url,
+                pageCount: f.page_count,
+              },
+              rowEl,
+              { immediate: true }
+            );
+          }
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        const textSelection = window.getSelection()?.toString() ?? "";
+        if (textSelection.trim().length > 0) return;
+        const selFile =
+          selectedRowIdx >= 0 ? groupedFiles[selectedRowIdx]?.canonical : null;
+        if (selFile?.abs_path) {
+          e.preventDefault();
+          void copyToClipboard(selFile.abs_path).then((ok) => {
+            if (ok) dispatchCopyPathToast(selFile.abs_path);
+          });
+        }
+      } else if (e.key === "Enter" && selectedRowIdx >= 0) {
+        const selFile = groupedFiles[selectedRowIdx]?.canonical;
+        if (selFile) {
+          e.preventDefault();
+          if (selFile.ext.toLowerCase() === ".pptx") {
+            onOpenSlides(selFile.id, 1, selFile.name);
+          } else {
+            onOpenAction("default_app", { path: selFile.abs_path });
+          }
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [groupedFiles, selectedRowIdx, projectMap, onOpenSlides, onOpenAction]);
+
+  const breadcrumbs = useMemo(() => {
+    if (!currentPath) return [];
+    const segs = currentPath.split(/[\\/]/).filter(Boolean);
+    const out: Array<{ label: string; relPath: string }> = [];
+    let acc = "";
+    for (const seg of segs) {
+      acc = acc ? `${acc}/${seg}` : seg;
+      out.push({ label: seg, relPath: acc });
+    }
+    return out;
+  }, [currentPath]);
+
+  const currentAbsDir = useMemo(() => {
+    if (!currentPath) return rootPath;
+    const cleanRoot = rootPath.replace(/[\\/]+$/, "");
+    return `${cleanRoot}\\${currentPath.replace(/\//g, "\\")}`;
+  }, [rootPath, currentPath]);
+
+  const currentSubfolders = useMemo(
+    () => childrenCache[currentPath] ?? (currentPath === "" ? treeNodes : []),
+    [childrenCache, currentPath, treeNodes]
+  );
+
+  const renderTreeNodes = (nodes: FolderTreeNode[], depth = 0): React.ReactNode => {
+    return nodes.map((node) => {
+      const isSelected = currentPath === node.rel_path;
+      const isExpanded = Boolean(expandedDirs[node.rel_path]);
+      const subNodes = childrenCache[node.rel_path] ?? node.children ?? [];
+      const linkedProject = node.project_id ? projectMap.get(node.project_id) : null;
+      const hasClutter = node.clutter_flags && node.clutter_flags.length > 0;
+
+      return (
+        <div key={node.rel_path}>
+          <div
+            style={{ paddingLeft: `${depth * 14 + 8}px` }}
+            className={`group flex items-center gap-1.5 pr-2 py-1.5 rounded-[var(--atlas-radius-sm)] text-xs cursor-pointer transition-colors min-w-0 overflow-hidden ${
+              isSelected
+                ? "bg-[var(--atlas-accent-soft)] text-[var(--atlas-ink)] font-medium"
+                : "text-[var(--atlas-ink-secondary)] hover:bg-[var(--atlas-surface-elevated)] hover:text-[var(--atlas-ink)]"
+            }`}
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void toggleExpandDir(node);
+              }}
+              className="p-0.5 text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)] shrink-0"
+              aria-label="展开或收起子目录"
+            >
+              {node.has_children ? (
+                isExpanded ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )
+              ) : (
+                <span className="inline-block w-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                if (
+                  linkedProject &&
+                  handleAltClickStructure(e, {
+                    projectId: linkedProject.id,
+                    fallbackTitle: linkedProject.name,
+                  })
+                ) {
+                  return;
+                }
+                void selectFolder(node.rel_path, undefined, { recordHistory: true });
+              }}
+              title={node.rel_path || node.name}
+              className="flex items-center gap-1.5 min-w-0 flex-1 text-left overflow-hidden"
+            >
+              {isSelected ? (
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--atlas-accent)] shrink-0" />
+              ) : (
+                <Folder className="w-3.5 h-3.5 text-[var(--atlas-ink-muted)] shrink-0" />
+              )}
+              <span className="truncate flex-1 min-w-0">{node.name}</span>
+              {hasClutter && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full bg-[var(--atlas-orbit)] shrink-0"
+                  title={`包含重复或同步冲突文件: ${node.clutter_flags.join(", ")}`}
+                />
+              )}
+            </button>
+
+            {linkedProject && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (
+                    handleAltClickStructure(e, {
+                      projectId: linkedProject.id,
+                      fallbackTitle: linkedProject.name,
+                    })
+                  ) {
+                    return;
+                  }
+                  onOpenProject(linkedProject.id);
+                }}
+                className="hidden xl:inline-flex items-center px-1.5 py-0.5 rounded text-[9.5px] bg-[var(--atlas-surface)] border border-[var(--atlas-border)] text-[var(--atlas-accent)] hover:border-[var(--atlas-accent)] shrink-0 max-w-[104px] truncate"
+                title={`跳转逻辑课题: ${linkedProject.name}`}
+              >
+                <span className="truncate">
+                  {linkedProject.short_label || linkedProject.name}
+                </span>
+              </button>
+            )}
+
+            <span className="text-[10px] font-mono tabular-nums text-[var(--atlas-ink-muted)] shrink-0 whitespace-nowrap">
+              {formatBytes(node.size_bytes)}
+            </span>
+          </div>
+
+          {isExpanded && subNodes.length > 0 && (
+            <div>{renderTreeNodes(subNodes, depth + 1)}</div>
+          )}
+        </div>
+      );
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Top Toolbar */}
+      <div className="atlas-elevated-panel flex flex-wrap items-center justify-between gap-3 rounded-[var(--atlas-radius-md)] px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-1.5 text-xs text-[var(--atlas-ink-muted)]">
+            <HardDrive className="w-4 h-4 text-[var(--atlas-accent)]" />
+            <span className="font-medium text-[var(--atlas-ink)]">物理工作区</span>
+          </div>
+          <select
+            value={workspaceId}
+            onChange={(e) => {
+              pushAtlasHistorySnapshot(undefined, { crossView: false });
+              setWorkspaceId(e.target.value);
+            }}
+            aria-label="选择物理工作区"
+            className="text-xs rounded-[var(--atlas-radius-sm)] px-2.5 py-1.5 border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink)] focus:outline-none focus:border-[var(--atlas-accent)]"
+          >
+            {corpusWorkspaces.length === 0 ? (
+              <option value="">暂无已添加的工作区</option>
+            ) : (
+              corpusWorkspaces.map((ws) => (
+                <option key={ws.id} value={ws.id}>
+                  {ws.label} ({formatNumber(ws.file_count)} 文件 · {formatBytes(ws.total_bytes)})
+                </option>
+              ))
+            )}
+          </select>
+          {workspaceGroups?.mode === "grouped" && workspaceGroups.groups.length > 0 && (
+            <div className="inline-flex flex-wrap items-center gap-0.5 rounded-full p-0.5 bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-[11px]">
+              <button
+                type="button"
+                onClick={() => setGroupFilterId("all")}
+                className={`px-2 py-0.5 rounded-full transition-colors ${
+                  groupFilterId === "all"
+                    ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-medium shadow-2xs"
+                    : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
+                }`}
+              >
+                全部分组
+              </button>
+              {workspaceGroups.groups.map((grp) => (
+                <button
+                  key={grp.id}
+                  type="button"
+                  onClick={() => setGroupFilterId(grp.id)}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full transition-colors ${
+                    groupFilterId === grp.id
+                      ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-medium shadow-2xs"
+                      : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
+                  }`}
+                >
+                  {grp.color && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: grp.color }}
+                    />
+                  )}
+                  <span>{grp.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1.5 rounded-full p-1 bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)]">
+            {SIGNAL_FILTERS.map((f) => {
+              const active = signalFilter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setSignalFilter(f.id)}
+                  className={`relative px-2.5 py-1 rounded-full text-xs whitespace-nowrap transition-colors ${
+                    active
+                      ? "text-[var(--atlas-ink)] font-medium"
+                      : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="folder-signal-pill"
+                      transition={{ type: "spring", stiffness: 380, damping: 30 }}
+                      className="absolute inset-0 rounded-full bg-[var(--atlas-surface)] border border-[var(--atlas-border-strong)]"
+                    />
+                  )}
+                  <span className="relative z-10">{f.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <UsageHelpPopover
+            items={[
+              "↑ / ↓ 键快速浏览文件并联动大图预览",
+              "Ctrl + C 复制选中文件的完整路径",
+              "Enter 或双击文件行直接用默认程序打开",
+              "Alt + 点击任意文件查看在项目中的位置",
+              "左侧目录树圆点标记含冲突或重复副本的路径",
+            ]}
+          />
+        </div>
+      </div>
+
+      {/* Collapsible Disk Footprint Bar */}
+      {footprint && (
+        <section className="atlas-elevated-panel rounded-[var(--atlas-radius-md)] overflow-hidden">
+          <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 bg-[var(--atlas-surface-elevated)]/45">
+            <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+              <BarChart3 className="w-3.5 h-3.5 text-[var(--atlas-accent)] shrink-0" />
+              <span className="font-semibold text-[var(--atlas-ink)]">磁盘空间透视</span>
+              <span className="text-[var(--atlas-ink-muted)]">·</span>
+              <span className="text-[var(--atlas-ink-secondary)]">
+                <strong className="font-mono text-[var(--atlas-ink)]">
+                  {formatBytes(footprint.total_bytes)}
+                </strong>{" "}
+                活跃 ({formatNumber(footprint.total_files)} 文件)
+              </span>
+              {reclaimableBytes !== undefined && reclaimableBytes > 0 && (
+                <>
+                  <span className="text-[var(--atlas-ink-muted)]">/</span>
+                  <span className="font-mono text-[var(--atlas-orbit)] font-medium">
+                    {formatBytes(reclaimableBytes)} 可清理空间
+                  </span>
+                </>
+              )}
+            </div>
+
+            <IconActionBtn
+              active={showTreemap}
+              aria-expanded={showTreemap}
+              icon={
+                showTreemap ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <BarChart3 className="w-3.5 h-3.5" />
+                )
+              }
+              label={showTreemap ? "收起空间树图" : "展开空间树图"}
+              onClick={() => setShowTreemap((v) => !v)}
+            />
+          </div>
+
+          {showTreemap && (
+            <div className="p-4 border-t border-[var(--atlas-border)] space-y-2">
+              <FootprintTreemap
+                footprint={footprint}
+                onSelectPath={(p) =>
+                  void selectFolder(p, undefined, { recordHistory: true })
+                }
+              />
+            </div>
+          )}
+        </section>
+      )}
+
+      {error && (
+        <div className="rounded-[var(--atlas-radius-md)] border border-[var(--atlas-danger)]/40 bg-[var(--atlas-danger-soft)] px-4 py-3 text-xs text-[var(--atlas-danger)]">
+          {error}
+        </div>
+      )}
+
+      {/* Split Pane: Directory Tree (Left) + Next-Gen Visual File Inspector (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <aside className="atlas-elevated-panel lg:col-span-4 rounded-[var(--atlas-radius-md)] overflow-hidden">
+          <div className="px-3.5 py-2.5 border-b border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)]/60 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                void selectFolder("", undefined, { recordHistory: true })
+              }
+              className="text-xs font-semibold text-[var(--atlas-ink)] hover:text-[var(--atlas-accent)] truncate"
+              title={rootPath}
+            >
+              {activeWorkspace?.label || "当前工作区"}
+            </button>
+          </div>
+
+          <div
+            data-atlas-scroll-id="folder-tree-sidebar"
+            className="atlas-thin-scroll p-2 max-h-[640px] overflow-y-auto space-y-0.5"
+          >
+            {loadingTree && treeNodes.length === 0 ? (
+              <GeometricSkeleton rows={4} />
+            ) : treeNodes.length === 0 ? (
+              <div className="py-8 text-center space-y-2.5 text-xs text-[var(--atlas-ink-muted)]">
+                <div>{corpusWorkspaces.length === 0 ? "尚未添加本地工作区目录" : "暂无子目录数据"}</div>
+                {corpusWorkspaces.length === 0 && onOpenOnboarding && (
+                  <button
+                    type="button"
+                    onClick={onOpenOnboarding}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-[var(--atlas-radius-sm)] text-xs font-medium bg-[var(--atlas-accent)] text-white hover:opacity-90"
+                  >
+                    打开目录初始化向导
+                  </button>
+                )}
+              </div>
+            ) : (
+              renderTreeNodes(treeNodes)
+            )}
+          </div>
+        </aside>
+
+        <section className="atlas-elevated-panel lg:col-span-8 rounded-[var(--atlas-radius-md)] overflow-hidden">
+          {/* Breadcrumb + One-Click Copy Current Directory Path + Explorer/VSCode */}
+          <div className="px-4 py-2.5 border-b border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)]/60 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1 text-xs min-w-0">
+              <button
+                type="button"
+                onClick={() =>
+                  void selectFolder("", undefined, { recordHistory: true })
+                }
+                className={`px-1.5 py-0.5 rounded hover:bg-[var(--atlas-surface)] ${
+                  currentPath === ""
+                    ? "font-semibold text-[var(--atlas-ink)]"
+                    : "text-[var(--atlas-ink-secondary)]"
+                }`}
+              >
+                根目录
+              </button>
+              {breadcrumbs.map((bc) => (
+                <span key={bc.relPath} className="inline-flex items-center gap-1">
+                  <ChevronRight className="w-3 h-3 text-[var(--atlas-ink-muted)]" />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void selectFolder(bc.relPath, undefined, { recordHistory: true })
+                    }
+                    className={`px-1.5 py-0.5 rounded hover:bg-[var(--atlas-surface)] truncate max-w-[180px] ${
+                      currentPath === bc.relPath
+                        ? "font-semibold text-[var(--atlas-accent)]"
+                        : "text-[var(--atlas-ink-secondary)]"
+                    }`}
+                  >
+                    {bc.label}
+                  </button>
+                </span>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 shrink-0">
+              <CopyPathButton
+                absPath={currentAbsDir}
+                showAtlasFolder={false}
+                label="复制当前目录路径"
+                explorerKind="explorer_dir"
+              />
+              <IconActionBtn
+                icon={<Code2 className="w-3.5 h-3.5" />}
+                label="在 VS Code 打开当前目录"
+                onClick={() => onOpenAction("vscode", { path: currentAbsDir })}
+              />
+            </div>
+          </div>
+
+          {/* Count Summary + List / Icon Grid Toggle */}
+          <div className="px-4 py-2 border-b border-[var(--atlas-border)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--atlas-ink-muted)]">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span>
+                当前目录 {formatNumber(rawFilteredCount)} 项文件
+                {currentSubfolders.length > 0 && (
+                  <span> · {formatNumber(currentSubfolders.length)} 个子文件夹</span>
+                )}
+                {totalFiles > files.length && (
+                  <span className="ml-1 font-mono text-[var(--atlas-orbit)]">
+                    （已加载 {formatNumber(files.length)} / {formatNumber(totalFiles)}）
+                  </span>
+                )}
+              </span>
+              {loadingTree && files.length > 0 && (
+                <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--atlas-accent)]">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>正在加载目录…</span>
+                </span>
+              )}
+              {collapsedHistoryCount > 0 && !loadingTree && (
+                <span className="px-2 py-0.5 rounded-full bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] font-medium">
+                  已折叠 {collapsedHistoryCount} 个旧版本/重复副本
+                </span>
+              )}
+            </div>
+
+            <UniversalViewModeToggle
+              value={folderViewMode}
+              onChange={setFolderViewMode}
+            />
+          </div>
+
+          {/* Memoized File Rows or Folder + File Icon Grid */}
+          <div
+            aria-busy={loadingTree}
+            className={`${
+              folderViewMode === "list" ? "divide-y divide-[var(--atlas-border)]" : ""
+            } min-h-[560px] transition-opacity duration-150 ${
+              loadingTree && files.length > 0 ? "opacity-45 pointer-events-none" : "opacity-100"
+            }`}
+          >
+            {loadingTree && files.length === 0 && currentSubfolders.length === 0 ? (
+              <div className="p-4">
+                <GeometricSkeleton rows={5} />
+              </div>
+            ) : folderSuites.length === 0 &&
+              groupedFiles.length === 0 &&
+              currentSubfolders.length === 0 ? (
+              <div className="p-6">
+                <EmptyGeometry
+                  title="该目录在当前过滤条件下无文件"
+                  subtitle={
+                    signalFilter === "core"
+                      ? "可切换至“全部”查看子目录中的原始数据、草稿或依赖文件。"
+                      : "可从左侧目录树进入下级子目录。"
+                  }
+                />
+              </div>
+            ) : folderViewMode === "grid" ||
+              (folderSuites.length === 0 &&
+                groupedFiles.length === 0 &&
+                currentSubfolders.length > 0) ? (
+              <div className="p-3.5 space-y-3">
+                {folderSuites.length > 0 && (
+                  <div className="space-y-2">
+                    {folderSuites.map((suite) => (
+                      <DatasetSuiteCard
+                        key={suite.suite_id}
+                        suite={suite}
+                        inFolderExplorer
+                        projectName={
+                          suite.project_id
+                            ? projectMap.get(suite.project_id)?.name ?? null
+                            : null
+                        }
+                        onOpenAction={onOpenAction}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
+                  {currentSubfolders.map((sub) => (
+                    <FolderGridTile
+                      key={`dir-${sub.rel_path}`}
+                      node={sub}
+                      rootPath={rootPath}
+                      onOpenFolder={(p) =>
+                        void selectFolder(p, undefined, { recordHistory: true })
+                      }
+                      onOpenAction={onOpenAction}
+                    />
+                  ))}
+
+                  {groupedFiles.map((group, idx) => {
+                    const file = group.canonical;
+                    const linkedProj = file.project_id
+                      ? projectMap.get(file.project_id) ?? null
+                      : null;
+                    const isHighlighted =
+                      (highlightedFileId !== null && file.id === highlightedFileId) ||
+                      Boolean(
+                        jumpTarget?.highlightFileName &&
+                          file.name.toLowerCase() ===
+                            jumpTarget.highlightFileName.toLowerCase()
+                      );
+
+                    return (
+                      <FileGridTile
+                        key={group.key}
+                        fileId={file.id}
+                        name={file.name}
+                        ext={file.ext}
+                        relPath={file.rel_path}
+                        absPath={file.abs_path}
+                        workspaceId={file.workspace_id}
+                        projectId={file.project_id}
+                        projectName={
+                          linkedProj
+                            ? linkedProj.short_label || linkedProj.name
+                            : null
+                        }
+                        sizeBytes={file.size_bytes}
+                        mtimeIso={file.mtime_iso}
+                        pageCount={file.page_count}
+                        thumbUrl={file.thumb_url}
+                        verificationTier={file.verification_tier}
+                        archetype={file.archetype}
+                        deliverableRole={file.deliverable_role}
+                        roleBadge={file.role_badge}
+                        reviewState={file.review_state}
+                        adoptionState={file.adoption_state}
+                        isCanonical={file.is_canonical}
+                        humanSummary={file.human_summary}
+                        oneLineAbstract={file.one_line_abstract}
+                        extractedTextPreview={file.extracted_text_preview}
+                        historyCount={group.history.length}
+                        versions={
+                          group.history.length > 0
+                            ? [
+                                { ...group.canonical, tag: "最新采纳" },
+                                ...group.history.map((h) => ({
+                                  ...h.file,
+                                  tag: h.tag,
+                                })),
+                              ]
+                            : undefined
+                        }
+                        hasConflict={group.isConflictGroup}
+                        isSelected={idx === selectedRowIdx}
+                        isHighlighted={isHighlighted}
+                        jumpPulseActive={jumpPulseActive}
+                        inFolderExplorer
+                        onSelect={() => setSelectedRowIdx(idx)}
+                        onOpenSlides={onOpenSlides}
+                        onOpenAction={onOpenAction}
+                        registerEl={registerRowEl}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <>
+                {folderSuites.length > 0 && (
+                  <div className="p-3 space-y-2 bg-[var(--atlas-surface-elevated)]/25">
+                    {folderSuites.map((suite) => (
+                      <DatasetSuiteCard
+                        key={suite.suite_id}
+                        suite={suite}
+                        inFolderExplorer
+                        projectName={
+                          suite.project_id
+                            ? projectMap.get(suite.project_id)?.name ?? null
+                            : null
+                        }
+                        onOpenAction={onOpenAction}
+                      />
+                    ))}
+                  </div>
+                )}
+                {groupedFiles.map((group, idx) => {
+                const file = group.canonical;
+                const linkedProj = file.project_id ? projectMap.get(file.project_id) ?? null : null;
+                const isHighlighted =
+                  (highlightedFileId !== null && file.id === highlightedFileId) ||
+                  Boolean(
+                    jumpTarget?.highlightFileName &&
+                      file.name.toLowerCase() ===
+                        jumpTarget.highlightFileName.toLowerCase()
+                  );
+
+                return (
+                  <MemoFolderFileRow
+                    key={group.key}
+                    group={group}
+                    rowIndex={idx}
+                    isSelected={idx === selectedRowIdx}
+                    isHighlighted={isHighlighted}
+                    jumpPulseActive={jumpPulseActive}
+                    clusterOpen={Boolean(expandedClusters[group.key])}
+                    draftExpanded={Boolean(expandedDraftIds[file.id])}
+                    linkedProj={linkedProj}
+                    onSelectIndex={setSelectedRowIdx}
+                    onToggleCluster={handleToggleCluster}
+                    onToggleDraft={handleToggleDraft}
+                    onOpenProject={onOpenProject}
+                    onOpenAction={onOpenAction}
+                    onOpenSlides={onOpenSlides}
+                    registerRowEl={registerRowEl}
+                  />
+                );
+              })}
+              </>
+            )}
+
+            {totalFiles > files.length && (
+              <div className="px-4 py-3 bg-[var(--atlas-surface-elevated)]/55 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-[var(--atlas-ink-secondary)] tabular-nums">
+                  已显示{" "}
+                  <strong className="font-mono text-[var(--atlas-ink)]">
+                    {formatNumber(files.length)}
+                  </strong>{" "}
+                  /{" "}
+                  <strong className="font-mono text-[var(--atlas-ink)]">
+                    {formatNumber(totalFiles)}
+                  </strong>{" "}
+                  个文件
+                </span>
+                <TactileButton
+                  variant="teal-lock"
+                  size="xs"
+                  disabled={loadingMoreFiles}
+                  onClick={() => void loadMoreFolderFiles()}
+                >
+                  {loadingMoreFiles
+                    ? "正在加载…"
+                    : `加载更多（剩余 ${formatNumber(totalFiles - files.length)} 项）`}
+                </TactileButton>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

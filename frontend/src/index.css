@@ -1,0 +1,255 @@
+@import "tailwindcss";
+
+/*
+ * Research Atlas Architectural Theme Tokens
+ * Inspired by calm editorial light / precision dark geometric research workspaces.
+ * Toggle dark mode by setting `data-theme="dark"` (or class `.dark`) on <html>.
+ */
+
+:root {
+  --atlas-bg: #fafafa;
+  --atlas-surface: #ffffff;
+  --atlas-surface-elevated: #f4f5f7;
+  --atlas-surface-subtle: #eff1f5;
+  --atlas-border: rgba(15, 23, 42, 0.1);
+  --atlas-border-strong: rgba(15, 23, 42, 0.18);
+  --atlas-grid-line: rgba(15, 23, 42, 0.05);
+
+  --atlas-ink: #0f172a;
+  --atlas-ink-secondary: #334155;
+  --atlas-ink-muted: #64748b;
+
+  --atlas-accent: #0ea5a4;
+  --atlas-accent-soft: rgba(14, 165, 164, 0.12);
+  --atlas-verified: #10b981;
+  --atlas-verified-soft: rgba(16, 185, 129, 0.12);
+  --atlas-orbit: #f59e0b;
+  --atlas-orbit-soft: rgba(245, 158, 11, 0.14);
+  --atlas-danger: #ef4444;
+  --atlas-danger-soft: rgba(239, 68, 68, 0.12);
+  --atlas-slate: #64748b;
+
+  --atlas-radius-sm: 8px;
+  --atlas-radius-md: 12px;
+  --atlas-radius-lg: 16px;
+  --atlas-font-sans: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --atlas-font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+}
+
+[data-theme="dark"],
+.dark {
+  --atlas-bg: #090d12;
+  --atlas-surface: #0f151e;
+  --atlas-surface-elevated: #151d29;
+  --atlas-surface-subtle: #1b2534;
+  --atlas-border: rgba(226, 232, 240, 0.1);
+  --atlas-border-strong: rgba(226, 232, 240, 0.2);
+  --atlas-grid-line: rgba(148, 163, 184, 0.07);
+
+  --atlas-ink: #f1f5f9;
+  --atlas-ink-secondary: #cbd5e1;
+  --atlas-ink-muted: #94a3b8;
+
+  --atlas-accent: #38bdf8;
+  --atlas-accent-soft: rgba(56, 189, 248, 0.14);
+  --atlas-verified: #34d399;
+  --atlas-verified-soft: rgba(52, 211, 153, 0.14);
+  --atlas-orbit: #fbbf24;
+  --atlas-orbit-soft: rgba(251, 191, 36, 0.15);
+  --atlas-danger: #f87171;
+  --atlas-danger-soft: rgba(248, 113, 113, 0.14);
+  --atlas-slate: #94a3b8;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--atlas-bg);
+    color: var(--atlas-ink);
+    font-family: var(--atlas-font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--atlas-font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.atlas-grid-bg {
+  background-image:
+    linear-gradient(to right, var(--atlas-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--atlas-grid-line) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+.atlas-surface {
+  background-color: var(--atlas-surface);
+  border: 1px solid var(--atlas-border);
+  border-radius: var(--atlas-radius-md);
+}
+
+.atlas-elevated-panel {
+  background-color: var(--atlas-surface);
+  border: 1px solid var(--atlas-border);
+  box-shadow: 0 10px 30px -18px rgba(15, 23, 42, 0.16);
+}
+
+[data-theme="dark"] .atlas-elevated-panel,
+.dark .atlas-elevated-panel {
+  box-shadow: 0 14px 36px -18px rgba(2, 6, 23, 0.65);
+}
+
+.atlas-tilt-card {
+  position: relative;
+  background-color: var(--atlas-surface);
+  border: 1px solid var(--atlas-border);
+  box-shadow: 0 8px 24px -16px rgba(15, 23, 42, 0.14);
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
+}
+
+.atlas-tilt-card:hover {
+  border-color: var(--atlas-border-strong);
+  box-shadow: 0 14px 32px -16px rgba(14, 165, 164, 0.2);
+}
+
+.atlas-tilt-card[data-selected="true"] {
+  border-color: var(--atlas-accent);
+  box-shadow: 0 0 0 1px var(--atlas-accent), 0 14px 34px -16px rgba(14, 165, 164, 0.26);
+}
+
+.atlas-tilt-glint {
+  z-index: 0;
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 220ms ease;
+  background: radial-gradient(
+    280px circle at var(--tilt-mx, 50%) var(--tilt-my, 50%),
+    rgba(56, 189, 248, 0.065),
+    transparent 62%
+  );
+}
+
+.atlas-tilt-card > :not(.atlas-tilt-glint):not([aria-hidden="true"]) {
+  position: relative;
+  z-index: 10;
+}
+
+.atlas-soft-chip {
+  background-color: var(--atlas-surface-elevated);
+  border: 1px solid var(--atlas-border);
+}
+
+.atlas-soft-row {
+  background-color: var(--atlas-surface-elevated);
+  border: 1px solid var(--atlas-border);
+}
+
+.atlas-thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--atlas-border-strong) transparent;
+}
+
+.atlas-thin-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.atlas-thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.atlas-thin-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--atlas-border-strong);
+  border-radius: 9999px;
+}
+
+/* Static crisp target elevation — zero infinite box-shadow repaints (0% idle GPU/CPU) */
+.atlas-target-beacon {
+  box-shadow:
+    0 0 0 1.5px rgba(245, 158, 11, 0.78),
+    0 12px 28px -12px rgba(245, 158, 11, 0.3);
+}
+
+/* ---------------------------------------------------------------------------
+ * 3D-to-2D Multi-Plane Camera Pipeline (Compositor-Only transform + opacity,
+ * ZERO per-card filter:blur, ZERO box-shadow transition, ZERO permanent will-change!)
+ * --------------------------------------------------------------------------- */
+.atlas-3d-camera-stage {
+  perspective: 1240px;
+  perspective-origin: 50% 36%;
+}
+
+.atlas-z-plane {
+  transition-property: transform, opacity;
+  transition-duration: 320ms, 240ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1), ease;
+}
+
+.atlas-z-receded {
+  transform: translate3d(0, 0, -80px) scale(0.968);
+  opacity: 0.58;
+}
+
+.atlas-z-foreground {
+  transform: translate3d(0, -3px, 24px) scale(1.015);
+  opacity: 1;
+}
+
+.atlas-z-deck-stage {
+  perspective: 920px;
+  transform-style: preserve-3d;
+}
+
+/* macOS Fullscreen Spatial Canvas Dotted Matrix & Compositor-Only Shared-Element Reflow */
+.atlas-spatial-dot-matrix {
+  background-color: #080d15;
+  background-image:
+    radial-gradient(circle at 1px 1px, rgba(148, 163, 184, 0.2) 1.05px, transparent 0),
+    radial-gradient(ellipse 70% 55% at 50% 45%, rgba(14, 165, 164, 0.07), transparent 75%);
+  background-size: 22px 22px, 100% 100%;
+}
+
+.atlas-spatial-dot-matrix-light {
+  background-color: #f6f8fb;
+  background-image:
+    radial-gradient(circle at 1px 1px, rgba(15, 23, 42, 0.13) 1.05px, transparent 0),
+    radial-gradient(ellipse 70% 55% at 50% 45%, rgba(14, 165, 164, 0.06), transparent 75%);
+  background-size: 22px 22px, 100% 100%;
+}
+
+.atlas-spatial-node {
+  transform-origin: 0 0;
+  transition-property: left, top, opacity, box-shadow;
+  transition-duration: 320ms, 320ms, 240ms, 180ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1), cubic-bezier(0.22, 1, 0.36, 1), ease, ease;
+}
+
+.atlas-spatial-node[data-dragging="true"] {
+  transition: none !important;
+  z-index: 50 !important;
+  cursor: grabbing !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

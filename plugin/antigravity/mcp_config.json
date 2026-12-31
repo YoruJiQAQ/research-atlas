@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "research_atlas": {
+      "command": "node",
+      "args": ["--no-warnings", "${PLUGIN_ROOT}/server/index.mjs"],
+      "env": {
+        "RESEARCH_ATLAS_APP_HTML": "${PLUGIN_ROOT}/server/app.html",
+        "RESEARCH_ATLAS_API_URL": "http://127.0.0.1:8765"
+      }
+    }
+  }
+}

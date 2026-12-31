@@ -1,0 +1,15 @@
+{
+  "name": "research-atlas",
+  "displayName": "Research Atlas",
+  "description": "Local-first, strictly read-only workspace and cross-agent knowledge index for general software/engineering projects (Antigravity, Codex, DSH, and custom folders) and scientific research workspaces, with Dual-FTS5 search, on-demand MCP lookup tools, side-pane MCP App, and optional heavy integrations (MinerU, Zotero, DeepSeek, Compute Ops, LibreOffice, FastEmbed) disabled by default.",
+  "version": "0.1.0-beta.1",
+  "author": "YoruJiQAQ",
+  "license": "MIT",
+  "repository": "https://github.com/YoruJiQAQ/research-atlas",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Research Atlas panel to browse active projects, workspace groups, and resurface tracks",
+    "Search Research Atlas for architecture notes, design documents, and past Antigravity or Codex decisions",
+    "Show my project map, canonical files, and dormant threads that need attention"
+  ]
+}
