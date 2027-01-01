@@ -11,6 +11,7 @@ import { hierarchy, treemap, type HierarchyRectangularNode } from "d3-hierarchy"
 import {
   AlertTriangle,
   BarChart3,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -1919,7 +1920,7 @@ export function FolderExplorer({
   workspaces,
   allProjects,
   workspaceGroups,
-  activeGroupId: _activeGroupId = "all",
+  activeGroupId = "all",
   reclaimableBytes,
   jumpTarget,
   onOpenOnboarding,
@@ -1927,19 +1928,9 @@ export function FolderExplorer({
   onOpenAction,
   onOpenSlides,
 }: FolderExplorerProps) {
-  void _activeGroupId;
-  // Default to "all" so the Physical Workspace dropdown ALWAYS exposes every registered workspace immediately
-  const [groupFilterId, setGroupFilterId] = useState<string>("all");
-
-  useEffect(() => {
-    if (
-      groupFilterId !== "all" &&
-      (workspaceGroups?.mode !== "grouped" ||
-        !workspaceGroups.groups.some((g) => g.id === groupFilterId))
-    ) {
-      setGroupFilterId("all");
-    }
-  }, [groupFilterId, workspaceGroups]);
+  const isGroupedMode = Boolean(
+    workspaceGroups?.mode === "grouped" && workspaceGroups.groups.length > 0
+  );
 
   const allCorpusWorkspaces = useMemo(() => {
     const corp = workspaces.filter(
@@ -1948,33 +1939,112 @@ export function FolderExplorer({
     return corp.length > 0 ? corp : workspaces;
   }, [workspaces]);
 
-  const corpusWorkspaces = useMemo(() => {
-    if (
-      !groupFilterId ||
-      groupFilterId === "all" ||
-      workspaceGroups?.mode !== "grouped"
-    ) {
-      return allCorpusWorkspaces;
-    }
-    const grp = workspaceGroups.groups.find((g) => g.id === groupFilterId);
-    const normPaths = new Set(
-      (grp?.paths ?? []).map((p) =>
-        p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
-      )
-    );
-    return allCorpusWorkspaces.filter((w) => {
-      if (w.group_id && w.group_id === groupFilterId) return true;
-      const normRoot = (w.root_path || "")
+  const resolveWorkspaceGroupId = useCallback(
+    (ws: WorkspaceRecord | undefined | null): string => {
+      if (!ws || !isGroupedMode || !workspaceGroups) return "all";
+      if (ws.group_id && workspaceGroups.groups.some((g) => g.id === ws.group_id)) {
+        return ws.group_id;
+      }
+      const normRoot = (ws.root_path || "")
         .trim()
         .replace(/\\/g, "/")
         .replace(/\/+$/, "")
         .toLowerCase();
-      return normPaths.has(normRoot);
-    });
-  }, [allCorpusWorkspaces, groupFilterId, workspaceGroups]);
+      for (const grp of workspaceGroups.groups) {
+        const hit = (grp.paths ?? []).some(
+          (p) =>
+            p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() === normRoot
+        );
+        if (hit) return grp.id;
+      }
+      return workspaceGroups.groups[0]?.id ?? "all";
+    },
+    [isGroupedMode, workspaceGroups]
+  );
+
+  const getWorkspacesForGroup = useCallback(
+    (gid: string): WorkspaceRecord[] => {
+      if (!gid || gid === "all" || !isGroupedMode || !workspaceGroups) {
+        return allCorpusWorkspaces;
+      }
+      const grp = workspaceGroups.groups.find((g) => g.id === gid);
+      const normPaths = new Set(
+        (grp?.paths ?? []).map((p) =>
+          p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+        )
+      );
+      return allCorpusWorkspaces.filter((w) => {
+        if (w.group_id && w.group_id === gid) return true;
+        const normRoot = (w.root_path || "")
+          .trim()
+          .replace(/\\/g, "/")
+          .replace(/\/+$/, "")
+          .toLowerCase();
+        return normPaths.has(normRoot);
+      });
+    },
+    [allCorpusWorkspaces, isGroupedMode, workspaceGroups]
+  );
+
+  const [groupFilterId, setGroupFilterId] = useState<string>(() => {
+    if (!isGroupedMode || !workspaceGroups) return "all";
+    if (
+      activeGroupId &&
+      activeGroupId !== "all" &&
+      workspaceGroups.groups.some((g) => g.id === activeGroupId)
+    ) {
+      return activeGroupId;
+    }
+    return workspaceGroups.groups[0]?.id ?? "all";
+  });
+
+  const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
+  const wsDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!wsDropdownOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (wsDropdownRef.current && !wsDropdownRef.current.contains(e.target as Node)) {
+        setWsDropdownOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWsDropdownOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [wsDropdownOpen]);
+
+  useEffect(() => {
+    if (!isGroupedMode || !workspaceGroups) {
+      if (groupFilterId !== "all") setGroupFilterId("all");
+      return;
+    }
+    if (
+      groupFilterId === "all" ||
+      !workspaceGroups.groups.some((g) => g.id === groupFilterId)
+    ) {
+      const preferred =
+        activeGroupId &&
+        activeGroupId !== "all" &&
+        workspaceGroups.groups.some((g) => g.id === activeGroupId)
+          ? activeGroupId
+          : workspaceGroups.groups[0].id;
+      setGroupFilterId(preferred);
+    }
+  }, [groupFilterId, isGroupedMode, workspaceGroups, activeGroupId]);
+
+  const corpusWorkspaces = useMemo(
+    () => getWorkspacesForGroup(groupFilterId),
+    [getWorkspacesForGroup, groupFilterId]
+  );
 
   const [workspaceId, setWorkspaceId] = useState<string>(
-    () => corpusWorkspaces[0]?.id ?? ""
+    () => corpusWorkspaces[0]?.id ?? allCorpusWorkspaces[0]?.id ?? ""
   );
   const [workspaceProjects, setWorkspaceProjects] = useState<ProjectSummary[]>([]);
   const [currentPath, setCurrentPath] = useState<string>("");
@@ -2296,8 +2366,12 @@ export function FolderExplorer({
     pendingJumpNonceRef.current = jumpTarget.nonce;
     const targetWs = jumpTarget.workspaceId || workspaceId;
     if (targetWs && targetWs !== workspaceId) {
-      if (groupFilterId !== "all" && !corpusWorkspaces.some((w) => w.id === targetWs)) {
-        setGroupFilterId("all");
+      const targetWsObj = allCorpusWorkspaces.find((w) => w.id === targetWs);
+      if (isGroupedMode && targetWsObj) {
+        const targetGrp = resolveWorkspaceGroupId(targetWsObj);
+        if (targetGrp && targetGrp !== groupFilterId) {
+          setGroupFilterId(targetGrp);
+        }
       }
       activeWorkspaceIdRef.current = targetWs;
       setWorkspaceId(targetWs);
@@ -2315,7 +2389,15 @@ export function FolderExplorer({
     }
     setHighlightedFileId(jumpTarget.highlightFileId ?? null);
     void selectFolder(jumpTarget.relPath || "", targetWs);
-  }, [jumpTarget, workspaceId, selectFolder, groupFilterId, corpusWorkspaces]);
+  }, [
+    jumpTarget,
+    workspaceId,
+    selectFolder,
+    groupFilterId,
+    allCorpusWorkspaces,
+    isGroupedMode,
+    resolveWorkspaceGroupId,
+  ]);
 
   // Register FolderExplorer slice with Full-Fidelity UI State History
   const folderSliceRef = useRef({
@@ -2350,6 +2432,10 @@ export function FolderExplorer({
         setExpandedDirs(saved.expandedDirs ?? {});
         setHighlightedFileId(saved.highlightedFileId ?? null);
         if (saved.workspaceId && saved.workspaceId !== folderSliceRef.current.workspaceId) {
+          const savedWsObj = allCorpusWorkspaces.find((w) => w.id === saved.workspaceId);
+          if (isGroupedMode && savedWsObj) {
+            setGroupFilterId(resolveWorkspaceGroupId(savedWsObj));
+          }
           setWorkspaceId(saved.workspaceId);
         }
         if (
@@ -2366,7 +2452,13 @@ export function FolderExplorer({
         return `文件夹：${parts.slice(-2).join("/")}`;
       },
     });
-  }, [selectFolder, setFolderViewMode]);
+  }, [
+    selectFolder,
+    setFolderViewMode,
+    allCorpusWorkspaces,
+    isGroupedMode,
+    resolveWorkspaceGroupId,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -2710,38 +2802,148 @@ export function FolderExplorer({
     <div className="space-y-4">
       {/* Top Toolbar */}
       <div className="atlas-elevated-panel flex flex-wrap items-center justify-between gap-3 rounded-[var(--atlas-radius-md)] px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1.5 text-xs text-[var(--atlas-ink-muted)]">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-1.5 text-xs text-[var(--atlas-ink-muted)] shrink-0">
             <HardDrive className="w-4 h-4 text-[var(--atlas-accent)]" />
             <span className="font-medium text-[var(--atlas-ink)]">物理工作区</span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <select
-              value={workspaceId}
-              onChange={(e) => {
-                const nextWsId = e.target.value;
-                if (nextWsId === workspaceId) return;
-                pushAtlasHistorySnapshot(undefined, { crossView: false });
-                const nextWs = corpusWorkspaces.find((w) => w.id === nextWsId);
-                activeWorkspaceIdRef.current = nextWsId;
-                resetWorkspaceSurface(nextWs?.root_path ?? "");
-                setWorkspaceId(nextWsId);
-              }}
-              aria-label="选择物理工作区"
-              className="text-xs rounded-[var(--atlas-radius-sm)] px-2.5 py-1.5 border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink)] focus:outline-none focus:border-[var(--atlas-accent)]"
+
+          {isGroupedMode && workspaceGroups && (
+            <div
+              role="tablist"
+              aria-label="切换工作区分组"
+              className="inline-flex flex-wrap items-center gap-0.5 rounded-full p-0.5 bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-xs"
             >
-              {corpusWorkspaces.length === 0 ? (
-                <option value="">
-                  {groupFilterId !== "all" ? "该分组暂无物理工作区" : "暂无已添加的工作区"}
-                </option>
-              ) : (
-                corpusWorkspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.label} ({formatNumber(ws.file_count)} 文件 · {formatBytes(ws.total_bytes)})
-                  </option>
-                ))
-              )}
-            </select>
+              {workspaceGroups.groups.map((grp) => {
+                const isActiveGrp = groupFilterId === grp.id;
+                return (
+                  <button
+                    key={grp.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActiveGrp}
+                    onClick={() => {
+                      if (isActiveGrp) return;
+                      pushAtlasHistorySnapshot(undefined, { crossView: false });
+                      setWsDropdownOpen(false);
+                      setGroupFilterId(grp.id);
+                      const grpWorkspaces = getWorkspacesForGroup(grp.id);
+                      const nextWs = grpWorkspaces[0];
+                      if (nextWs) {
+                        activeWorkspaceIdRef.current = nextWs.id;
+                        resetWorkspaceSurface(nextWs.root_path);
+                        setWorkspaceId(nextWs.id);
+                      } else {
+                        activeWorkspaceIdRef.current = "";
+                        resetWorkspaceSurface("");
+                        setWorkspaceId("");
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors whitespace-nowrap ${
+                      isActiveGrp
+                        ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-semibold border border-[var(--atlas-border-strong)] shadow-2xs"
+                        : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)] border border-transparent"
+                    }`}
+                  >
+                    {grp.color && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: grp.color }}
+                      />
+                    )}
+                    <span>{grp.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5 min-w-0">
+            {corpusWorkspaces.length === 0 ? (
+              <span className="inline-flex items-center text-xs rounded-[var(--atlas-radius-sm)] px-2.5 py-1.5 border border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-muted)]">
+                {isGroupedMode ? "该分组暂无物理工作区" : "暂无已添加的工作区"}
+              </span>
+            ) : corpusWorkspaces.length === 1 ? (
+              <div
+                className="inline-flex items-center gap-1.5 text-xs rounded-[var(--atlas-radius-sm)] px-2.5 py-1.5 border border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink)] min-w-0"
+                title={corpusWorkspaces[0].root_path || corpusWorkspaces[0].label}
+              >
+                <span className="font-medium truncate max-w-[260px]">
+                  {corpusWorkspaces[0].label}
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-[var(--atlas-ink-muted)] whitespace-nowrap">
+                  {formatNumber(corpusWorkspaces[0].file_count)} 文件 · {formatBytes(corpusWorkspaces[0].total_bytes)}
+                </span>
+              </div>
+            ) : (
+              <div ref={wsDropdownRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setWsDropdownOpen((v) => !v)}
+                  aria-label="选择物理工作区"
+                  aria-expanded={wsDropdownOpen}
+                  aria-haspopup="listbox"
+                  className="inline-flex items-center gap-2 text-xs rounded-[var(--atlas-radius-sm)] px-2.5 py-1.5 border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink)] hover:border-[var(--atlas-accent)] focus:outline-none focus:border-[var(--atlas-accent)] transition-colors"
+                >
+                  <span className="font-medium truncate max-w-[240px]">
+                    {activeWorkspace?.label ?? corpusWorkspaces[0].label}
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-[var(--atlas-ink-muted)] whitespace-nowrap">
+                    {formatNumber((activeWorkspace ?? corpusWorkspaces[0]).file_count)} 文件 ·{" "}
+                    {formatBytes((activeWorkspace ?? corpusWorkspaces[0]).total_bytes)}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-[var(--atlas-ink-muted)] shrink-0 transition-transform ${
+                      wsDropdownOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                {wsDropdownOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="物理工作区列表"
+                    className="absolute left-0 top-full mt-1.5 z-40 min-w-[280px] max-w-[400px] rounded-[var(--atlas-radius-md)] border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface)] [.dark_&]:bg-slate-900 shadow-lg p-1"
+                  >
+                    {corpusWorkspaces.map((ws) => {
+                      const selected = ws.id === workspaceId;
+                      return (
+                        <button
+                          key={ws.id}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          onClick={() => {
+                            setWsDropdownOpen(false);
+                            if (ws.id === workspaceId) return;
+                            pushAtlasHistorySnapshot(undefined, { crossView: false });
+                            activeWorkspaceIdRef.current = ws.id;
+                            resetWorkspaceSurface(ws.root_path ?? "");
+                            setWorkspaceId(ws.id);
+                          }}
+                          className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-[var(--atlas-radius-sm)] text-left text-xs transition-colors ${
+                            selected
+                              ? "bg-[var(--atlas-accent-soft)] text-[var(--atlas-ink)] font-medium"
+                              : "text-[var(--atlas-ink-secondary)] hover:bg-[var(--atlas-surface-elevated)] hover:text-[var(--atlas-ink)]"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate">{ws.label}</div>
+                            <div className="text-[10.5px] font-mono tabular-nums text-[var(--atlas-ink-muted)] truncate">
+                              {formatNumber(ws.file_count)} 文件 · {formatBytes(ws.total_bytes)}
+                            </div>
+                          </div>
+                          {selected && (
+                            <Check className="w-3.5 h-3.5 text-[var(--atlas-accent)] shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {onOpenOnboarding && (
               <IconActionBtn
                 icon={<Plus className="w-3.5 h-3.5" />}
@@ -2752,45 +2954,6 @@ export function FolderExplorer({
               />
             )}
           </div>
-          {workspaceGroups?.mode === "grouped" && workspaceGroups.groups.length > 0 && (
-            <div className="inline-flex flex-wrap items-center gap-0.5 rounded-full p-0.5 bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-[11px]">
-              <button
-                type="button"
-                onClick={() => setGroupFilterId("all")}
-                className={`px-2 py-0.5 rounded-full transition-colors ${
-                  groupFilterId === "all"
-                    ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-semibold shadow-2xs"
-                    : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
-                }`}
-              >
-                全部工作区
-              </button>
-              <span
-                className="h-3 w-px bg-[var(--atlas-border-strong)] mx-0.5"
-                aria-hidden="true"
-              />
-              {workspaceGroups.groups.map((grp) => (
-                <button
-                  key={grp.id}
-                  type="button"
-                  onClick={() => setGroupFilterId(grp.id)}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full transition-colors ${
-                    groupFilterId === grp.id
-                      ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-semibold shadow-2xs"
-                      : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
-                  }`}
-                >
-                  {grp.color && (
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ backgroundColor: grp.color }}
-                    />
-                  )}
-                  <span>{grp.name}</span>
-                </button>
-              ))}
-            </div>
-          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
