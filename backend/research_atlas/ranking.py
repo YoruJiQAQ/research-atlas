@@ -357,27 +357,38 @@ def recompute_ranking(conn: sqlite3.Connection, active_context: str = "") -> dic
             "s_main": s_main,
         }
 
-    # Build active context set from explicit active_context string + top-3 active primary (`research`/`general`) projects
-    top_active_research = sorted(
-        (
-            pid
-            for pid, info in prelim.items()
-            if info["row"]["domain"] in ("research", "general") and info["is_archived"] == 0
-        ),
-        key=lambda pid: prelim[pid]["s_main"],
-        reverse=True,
-    )[:3]
+    # Build active context set strictly per isolation scope (workspace group + domain) so high-velocity
+    # general workspaces in separate groups never bias research resurfacing scores.
+    def _proj_scope_key(row: sqlite3.Row) -> str:
+        pkeys = set(row.keys())
+        gid = str(row["group_id"] or "").strip() if "group_id" in pkeys else ""
+        dom = str(row["domain"] or "research").strip().lower()
+        if gid:
+            return f"grp:{gid}:{dom}" if dom in ("research", "general") else f"grp:{gid}"
+        return f"dom:{dom}"
 
-    active_ctx_tokens = _extract_token_set(active_context)
-    for top_pid in top_active_research:
-        active_ctx_tokens |= proj_tokens[top_pid]
-    top_active_set = set(top_active_research)
+    pids_by_scope: dict[str, list[str]] = defaultdict(list)
+    for pid, info in prelim.items():
+        if info["row"]["domain"] in ("research", "general") and info["is_archived"] == 0:
+            pids_by_scope[_proj_scope_key(info["row"])].append(pid)
 
-    # Total resurfacing impressions across corpus for UCB1 exploration bonus
-    n_views_total = sum(
-        (int(info["prev"]["resurf_impressions"]) if info["prev"] is not None else 0) + 1
-        for info in prelim.values()
-    )
+    base_ctx_tokens = _extract_token_set(active_context)
+    ctx_tokens_by_scope: dict[str, set[str]] = {}
+    top_active_by_scope: dict[str, set[str]] = {}
+    for skey, spids in pids_by_scope.items():
+        top3 = sorted(spids, key=lambda pid: prelim[pid]["s_main"], reverse=True)[:3]
+        top_active_by_scope[skey] = set(top3)
+        toks = set(base_ctx_tokens)
+        for top_pid in top3:
+            toks |= proj_tokens[top_pid]
+        ctx_tokens_by_scope[skey] = toks
+
+    # Total resurfacing impressions scoped per isolation group+domain for UCB1 exploration bonus
+    n_views_by_scope: dict[str, int] = defaultdict(int)
+    for info in prelim.values():
+        skey_v = _proj_scope_key(info["row"])
+        n_views_by_scope[skey_v] += (int(info["prev"]["resurf_impressions"]) if info["prev"] is not None else 0) + 1
+    n_views_total = sum(n_views_by_scope.values())
 
     # 4. Second pass: compute Track 2 (S_resurf — FSRS-4 + UCB1) and persist
     best_main_id: str | None = None
@@ -420,19 +431,23 @@ def recompute_ranking(conn: sqlite3.Connection, active_context: str = "") -> dic
         retrievability = (1.0 + age_days / (9.0 * stability)) ** -1.0
         forgetting_deficit = max(0.0, 1.0 - retrievability)
 
-        # Context similarity: token overlap with active work + direct lateral graph bridge to top-3 active projects
+        # Context similarity: token overlap with same-scope active work + lateral graph bridge to same-scope top-3 active projects
+        skey = _proj_scope_key(p)
+        scope_ctx_tokens = ctx_tokens_by_scope.get(skey, base_ctx_tokens)
+        scope_top_active = top_active_by_scope.get(skey, set())
         ptoks = proj_tokens[pid]
-        if ptoks and active_ctx_tokens:
-            overlap = len(ptoks & active_ctx_tokens)
-            union = len(ptoks | active_ctx_tokens)
+        if ptoks and scope_ctx_tokens:
+            overlap = len(ptoks & scope_ctx_tokens)
+            union = len(ptoks | scope_ctx_tokens)
             tok_sim = min(1.0, (overlap / max(1, min(len(ptoks), 18))) * 0.75 + (overlap / max(1, union)) * 1.25)
         else:
             tok_sim = 0.0
-        graph_bridge_active = 0.35 if (lateral_neighbors.get(pid, set()) & top_active_set) else 0.0
+        graph_bridge_active = 0.35 if (lateral_neighbors.get(pid, set()) & scope_top_active) else 0.0
         context_similarity = min(1.0, tok_sim + graph_bridge_active)
 
-        # UCB1 exploration bonus
-        ucb_bonus = 0.35 * math.sqrt((2.0 * math.log(n_views_total + 1.0)) / (impressions + 1.0))
+        # UCB1 exploration bonus (strictly scoped to the project's workspace group + domain)
+        scope_views = n_views_by_scope.get(skey, n_views_total)
+        ucb_bonus = 0.35 * math.sqrt((2.0 * math.log(scope_views + 1.0)) / (impressions + 1.0))
 
         # Open-loop weight L_i (dampen static reference / personal / infra buckets so real dormant research shines)
         open_loop_l = float(p["open_loop_score"])

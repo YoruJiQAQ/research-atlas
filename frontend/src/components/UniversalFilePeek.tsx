@@ -12,12 +12,18 @@ import { createPortal } from "react-dom";
 import {
   ArrowUpRight,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clipboard,
   Compass,
+  ExternalLink,
   FileText,
   Folder,
   FolderTree,
+  Globe,
+  Image as ImageIcon,
   MapPin,
+  Play,
   ZoomIn,
 } from "lucide-react";
 import { atlasApi } from "../lib/api";
@@ -69,6 +75,30 @@ import type {
 const loadedThumbUrls = new Set<string>();
 const failedThumbTimestamps = new Map<string, number>();
 const FAILED_THUMB_TTL_MS = 10_000;
+const PEEK_THUMB_CACHE_V = 7;
+
+function ensureThumbCacheV7(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if (
+    !/\/api\/(?:files\/[^/?#]+(?:\/pages\/\d+)?|media\/[^/?#]+|slides\/[^/?#]+\/\d+)\/thumb(?=[?#]|$)/i.test(
+      trimmed
+    )
+  ) {
+    return trimmed;
+  }
+  const hashIdx = trimmed.indexOf("#");
+  const base = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const hash = hashIdx >= 0 ? trimmed.slice(hashIdx) : "";
+  const m = base.match(/([?&])v=(\d+)/i);
+  if (m) {
+    const cur = Number(m[2]);
+    if (Number.isFinite(cur) && cur >= PEEK_THUMB_CACHE_V) return trimmed;
+    return `${base.replace(/([?&])v=\d+/i, `$1v=${PEEK_THUMB_CACHE_V}`)}${hash}`;
+  }
+  return `${base}${base.includes("?") ? "&" : "?"}v=${PEEK_THUMB_CACHE_V}${hash}`;
+}
 
 function isThumbRecentlyFailed(url: string | null | undefined): boolean {
   if (!url) return false;
@@ -117,7 +147,7 @@ export function highlightTextWithQuery(
       idx % 2 === 1 ? (
         <mark
           key={idx}
-          className="rounded-[3px] px-0.5 bg-amber-400/30 dark:bg-amber-400/25 text-[var(--atlas-ink)] font-semibold"
+          className="rounded-[3px] px-0.5 bg-amber-400/30 [.dark_&]:bg-amber-400/25 text-[var(--atlas-ink)] font-semibold"
         >
           {part}
         </mark>
@@ -251,19 +281,28 @@ export const InlineFileThumb = memo(function InlineFileThumb({
     return raw.includes(":") ? raw.split(":")[0] : raw;
   }, [mediaId]);
 
-  const primarySrc = useMemo(
-    () =>
-      resolveFileThumbUrl({
-        thumbUrl,
-        fileId: cleanFileId,
-        mediaId: cleanMediaId,
-        ext,
-        name,
-        width: 360,
-        page,
-      }),
-    [thumbUrl, cleanFileId, cleanMediaId, ext, name, page]
-  );
+  const primarySrc = useMemo(() => {
+    const resolved = resolveFileThumbUrl({
+      thumbUrl,
+      fileId: cleanFileId,
+      mediaId: cleanMediaId,
+      ext,
+      name,
+      width: 360,
+      page,
+    });
+    if (resolved) return ensureThumbCacheV7(resolved);
+    const normExt = extractNormalizedExt(ext || name);
+    if (
+      (normExt === ".html" || normExt === ".htm") &&
+      cleanFileId &&
+      !cleanFileId.startsWith("syn-") &&
+      !cleanFileId.startsWith("ev-")
+    ) {
+      return `/api/files/${encodeURIComponent(cleanFileId)}/thumb?w=360&v=${PEEK_THUMB_CACHE_V}`;
+    }
+    return null;
+  }, [thumbUrl, cleanFileId, cleanMediaId, ext, name, page]);
 
   const fallbackApiSrc = useMemo(() => {
     if (isNonVisualTextExt(ext || name)) return null;
@@ -273,14 +312,17 @@ export const InlineFileThumb = memo(function InlineFileThumb({
       !cleanMediaId.startsWith("ev-") &&
       !cleanFileId
     ) {
-      return `/api/media/${encodeURIComponent(cleanMediaId)}/thumb?w=360&v=6`;
+      return `/api/media/${encodeURIComponent(cleanMediaId)}/thumb?w=360&v=${PEEK_THUMB_CACHE_V}`;
     }
     if (!cleanFileId || cleanFileId.startsWith("syn-") || cleanFileId.startsWith("ev-")) {
       return null;
     }
-    if (!isVisualPreviewableExt(ext || name)) return null;
+    const normExt = extractNormalizedExt(ext || name);
+    if (!isVisualPreviewableExt(ext || name) && normExt !== ".html" && normExt !== ".htm") {
+      return null;
+    }
     const p = page && page > 0 ? `&page=${Math.floor(page)}` : "";
-    return `/api/files/${encodeURIComponent(cleanFileId)}/thumb?w=360${p}&v=6`;
+    return `/api/files/${encodeURIComponent(cleanFileId)}/thumb?w=360${p}&v=${PEEK_THUMB_CACHE_V}`;
   }, [cleanFileId, cleanMediaId, ext, name, page]);
 
   const initialSrc = useMemo(() => {
@@ -436,7 +478,7 @@ export const InlineFileThumb = memo(function InlineFileThumb({
           ? { maxWidth: `${widthPx}px`, maxHeight: `${effectiveMaxH}px` }
           : { width: `${widthPx}px`, height: `${heightPx}px` }
       }
-      className={`group/ithumb relative rounded-[6px] overflow-hidden border border-[var(--atlas-border-strong)]/75 bg-white dark:bg-[var(--atlas-surface-elevated)] shrink-0 flex items-center justify-center select-none transition-all ${
+      className={`group/ithumb relative rounded-[6px] overflow-hidden border border-[var(--atlas-border-strong)]/75 bg-white [.dark_&]:bg-[var(--atlas-surface-elevated)] shrink-0 flex items-center justify-center select-none transition-all ${
         fitNaturalHeight ? "w-fit h-fit" : ""
       } ${
         !loaded && fitNaturalHeight ? "min-w-[56px] min-h-[38px]" : ""
@@ -924,12 +966,12 @@ export const OpenInExplorerButton = memo(function OpenInExplorerButton({
         iconOnly ? "w-7 h-7 p-0" : "px-2 py-1"
       } ${
         opened
-          ? "bg-emerald-500/18 text-emerald-700 dark:text-emerald-300 border-emerald-500/45 shadow-2xs"
+          ? "bg-emerald-500/18 text-emerald-700 [.dark_&]:text-emerald-300 border-emerald-500/45 shadow-2xs"
           : "bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-secondary)] border-[var(--atlas-border-strong)]/80 hover:border-[var(--atlas-accent)] hover:text-[var(--atlas-accent)] hover:bg-[var(--atlas-surface)]"
       } disabled:opacity-40 ${className}`}
     >
       {opened ? (
-        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-300 shrink-0" />
+        <Check className="w-3.5 h-3.5 text-emerald-600 [.dark_&]:text-emerald-300 shrink-0" />
       ) : (
         <ExplorerFolderArrowIcon className="w-3.5 h-3.5 shrink-0" />
       )}
@@ -1143,12 +1185,12 @@ export const CopyPathButton = memo(function CopyPathButton({
         iconOnly ? "w-7 h-7 p-0" : "px-2 py-1"
       } ${
         copied
-          ? "bg-emerald-500/18 text-emerald-700 dark:text-emerald-300 border-emerald-500/45 shadow-2xs"
+          ? "bg-emerald-500/18 text-emerald-700 [.dark_&]:text-emerald-300 border-emerald-500/45 shadow-2xs"
           : "bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-secondary)] border-[var(--atlas-border-strong)]/80 hover:border-[var(--atlas-accent)] hover:text-[var(--atlas-accent)] hover:bg-[var(--atlas-surface)]"
       } disabled:opacity-40 ${className}`}
     >
       {copied ? (
-        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-300 shrink-0" />
+        <Check className="w-3.5 h-3.5 text-emerald-600 [.dark_&]:text-emerald-300 shrink-0" />
       ) : (
         <Clipboard className="w-3.5 h-3.5 shrink-0" />
       )}
@@ -1204,13 +1246,30 @@ export function dispatchSummonProjectStructure(payload: ProjectStructureSummonPa
 }
 
 /* ---------------------------------------------------------------------------
- * 4. Frameless Dual-Edge Luminous Scrollable PDF Page-Peek Rail (P01 .. Pn)
- *    (Matches OrganicPptDeck's FramelessSlidePeekRail: zero outer rectangular box,
- *     dual 1.5px specular edge light-veils, vertical luminous mask-image fade,
- *     real-time hover/wheel page sync + amber highlight ring on matched pages!)
+ * 4. Unlimited Multi-Page Document Peek Rail & Horizontal Filmstrip (P01 .. PN)
+ *    Supports PPTX, PPT, PDF, DOCX/DOC/RTF/ODT, and multi-frame docs with zero
+ *    4-page or 60-page caps, lazy loading, wheel/keyboard flip, and click-to-jump.
  * --------------------------------------------------------------------------- */
-const PdfRailPageThumb = memo(function PdfRailPageThumb({
+interface FilePeekDocPageItem {
+  page_no: number;
+  label: string;
+  title?: string | null;
+  thumb_url: string;
+  fallback_thumb_url?: string | null;
+}
+
+const slidesDetailCache = new Map<string, FilePeekSlideItem[]>();
+const INITIAL_VISIBLE_PAGES = 120;
+const PAGE_EXPAND_CHUNK = 80;
+
+function formatPageCode(pageNo: number, totalPages?: number | null): string {
+  const digits = (totalPages ?? 0) >= 100 || pageNo >= 100 ? 3 : 2;
+  return `P${String(pageNo).padStart(digits, "0")}`;
+}
+
+const DocRailPageThumb = memo(function DocRailPageThumb({
   item,
+  isSlideAspect,
   isActive,
   isMatched,
   eager,
@@ -1220,7 +1279,8 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
   onOpenExternalPage,
   onOutOfRangeError,
 }: {
-  item: FilePeekPdfPageItem;
+  item: FilePeekDocPageItem;
+  isSlideAspect: boolean;
   isActive: boolean;
   isMatched: boolean;
   eager: boolean;
@@ -1233,11 +1293,13 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [src, setSrc] = useState<string>(item.thumb_url);
   const [loaded, setLoaded] = useState<boolean>(() => loadedThumbUrls.has(item.thumb_url));
+  const [triedFallback, setTriedFallback] = useState(false);
   const [retried, setRetried] = useState(false);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setSrc(item.thumb_url);
+    setTriedFallback(false);
     setRetried(false);
     setFailed(false);
     setLoaded(loadedThumbUrls.has(item.thumb_url));
@@ -1251,11 +1313,16 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
     }
   }, [src, loaded]);
 
-  const pageLabel = item.label || `P${String(item.page_no).padStart(2, "0")}`;
+  const pageLabel = item.label || formatPageCode(item.page_no, knownPageCount);
+  const captionText =
+    item.title && !/^slide\s*#?\d+$/i.test(item.title.trim())
+      ? item.title.trim()
+      : `第 ${item.page_no} 页`;
 
   return (
     <div
       data-pdf-rail-page={item.page_no}
+      data-peek-page-item={item.page_no}
       onMouseEnter={() => onHoverPage(item.page_no)}
       className={`group/pdfp relative block w-full text-left rounded-[7px] overflow-hidden transition-transform duration-150 ${
         isMatched
@@ -1264,7 +1331,7 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
             : "ring-2 ring-amber-400/85 opacity-95 hover:opacity-100"
           : isActive
             ? "scale-[1.025] ring-1 ring-[var(--atlas-accent)] shadow-[0_8px_20px_-8px_rgba(14,165,164,0.55)]"
-            : "opacity-90 hover:opacity-100 ring-1 ring-black/12 dark:ring-white/12"
+            : "opacity-90 hover:opacity-100 ring-1 ring-black/12 [.dark_&]:ring-white/12"
       }`}
     >
       <button
@@ -1277,12 +1344,16 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
           }
           onOpenInternalPage(item.page_no);
         }}
-        title={`点击内部打开第 ${item.page_no} 页 · Ctrl+点击外部打开第 ${item.page_no} 页`}
+        title={
+          item.title
+            ? `打开 ${pageLabel} · ${item.title}`
+            : `打开第 ${item.page_no} 页`
+        }
         className="block w-full text-left"
       >
         <div
-          className={`relative w-full bg-white dark:bg-[var(--atlas-surface-elevated)] overflow-hidden flex items-center justify-center ${
-            !loaded && !failed ? "min-h-[84px]" : ""
+          className={`relative w-full bg-white [.dark_&]:bg-[var(--atlas-surface-elevated)] overflow-hidden flex items-center justify-center ${
+            !loaded && !failed ? (isSlideAspect ? "aspect-[16/9]" : "min-h-[84px]") : ""
           }`}
         >
           {!loaded && !failed && (
@@ -1303,7 +1374,7 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
             <img
               ref={imgRef}
               src={src}
-              alt={`PDF 第 ${item.page_no} 页`}
+              alt={`${pageLabel} ${captionText}`}
               loading={eager ? "eager" : "lazy"}
               decoding="async"
               onLoad={() => {
@@ -1311,6 +1382,16 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
                 setLoaded(true);
               }}
               onError={() => {
+                if (
+                  item.fallback_thumb_url &&
+                  !triedFallback &&
+                  item.fallback_thumb_url !== src
+                ) {
+                  setTriedFallback(true);
+                  setSrc(item.fallback_thumb_url);
+                  setLoaded(loadedThumbUrls.has(item.fallback_thumb_url));
+                  return;
+                }
                 if (
                   (knownPageCount === null && item.page_no > 1) ||
                   (knownPageCount !== null && item.page_no > knownPageCount)
@@ -1320,8 +1401,9 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
                 }
                 if (!retried) {
                   setRetried(true);
+                  const retryBase = item.fallback_thumb_url || item.thumb_url;
                   window.setTimeout(() => {
-                    setSrc(appendRetryParam(item.thumb_url, 1));
+                    setSrc(appendRetryParam(retryBase, 1));
                     setLoaded(false);
                   }, 300);
                 } else {
@@ -1348,14 +1430,14 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
           }`}
         >
           <span
-            className={`font-mono text-[9.5px] font-semibold tabular-nums ${
+            className={`font-mono text-[9.5px] font-semibold tabular-nums shrink-0 ${
               isMatched ? "text-amber-300" : "text-teal-300"
             }`}
           >
             {pageLabel}
           </span>
           <span className="text-[9.5px] text-slate-200 truncate">
-            第 {item.page_no} 页
+            {captionText}
           </span>
         </div>
       </button>
@@ -1364,7 +1446,7 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
       <button
         type="button"
         aria-label={`外部打开第 ${item.page_no} 页`}
-        title={`外部程序直接跳转到第 ${item.page_no} 页`}
+        title={`外部打开第 ${item.page_no} 页`}
         onClick={(e) => {
           e.stopPropagation();
           onOpenExternalPage(item.page_no);
@@ -1377,77 +1459,107 @@ const PdfRailPageThumb = memo(function PdfRailPageThumb({
   );
 });
 
-function FramelessPdfPagePeekRail({
+function FramelessDocPagePeekRail({
   fileId,
   pages,
   totalPageCount,
+  isSlideAspect,
   activePageNo,
   matchedPageSet,
   autoScrollPageNo,
   isDark,
   maxHeightPx,
-  onHoverPage,
+  onSelectPage,
   onOpenInternalPage,
   onOpenExternalPage,
   onOutOfRangeError,
 }: {
   fileId: string;
-  pages: FilePeekPdfPageItem[];
+  pages: FilePeekDocPageItem[];
   totalPageCount: number | null;
+  isSlideAspect: boolean;
   activePageNo: number;
   matchedPageSet: Set<number>;
   autoScrollPageNo: number | null;
   isDark: boolean;
   maxHeightPx: number;
-  onHoverPage: (pageNo: number) => void;
+  onSelectPage: (pageNo: number) => void;
   onOpenInternalPage: (pageNo: number) => void;
   onOpenExternalPage: (pageNo: number) => void;
   onOutOfRangeError: (pageNo: number) => void;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastAutoScrolledKeyRef = useRef<string>("");
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_PAGES);
 
-  // Auto-scroll straight to matched page when match_locations specifies a page!
   useEffect(() => {
-    if (!autoScrollPageNo || autoScrollPageNo <= 1) return;
-    const key = `${fileId}::${autoScrollPageNo}::${pages.length}`;
+    setVisibleLimit(INITIAL_VISIBLE_PAGES);
+    lastAutoScrolledKeyRef.current = "";
+  }, [fileId]);
+
+  useEffect(() => {
+    if (activePageNo + 16 > visibleLimit) {
+      setVisibleLimit((prev) =>
+        Math.max(prev, activePageNo + PAGE_EXPAND_CHUNK)
+      );
+    }
+  }, [activePageNo, visibleLimit]);
+
+  const renderedPages = useMemo(
+    () =>
+      pages.length <= visibleLimit ? pages : pages.slice(0, visibleLimit),
+    [pages, visibleLimit]
+  );
+
+  // Auto-scroll smoothly when page changes via wheel, keyboard, or matched query
+  useEffect(() => {
+    const targetNo = autoScrollPageNo ?? activePageNo;
+    if (!targetNo || targetNo < 1) return;
+    const key = `${fileId}::${targetNo}::${renderedPages.length}`;
     if (lastAutoScrolledKeyRef.current === key) return;
     const container = scrollRef.current;
     if (!container) return;
     const targetBtn = container.querySelector(
-      `[data-pdf-rail-page="${autoScrollPageNo}"]`
+      `[data-peek-page-item="${targetNo}"]`
     ) as HTMLElement | null;
     if (targetBtn) {
       lastAutoScrolledKeyRef.current = key;
-      const offset =
-        targetBtn.offsetTop - container.clientHeight * 0.5 + targetBtn.offsetHeight * 0.5;
-      container.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
+      const itemTop = targetBtn.offsetTop;
+      const itemBottom = itemTop + targetBtn.offsetHeight;
+      const viewTop = container.scrollTop;
+      const viewBottom = viewTop + container.clientHeight;
+      if (itemTop < viewTop + 20 || itemBottom > viewBottom - 20) {
+        const offset =
+          itemTop - container.clientHeight * 0.5 + targetBtn.offsetHeight * 0.5;
+        container.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
+      }
     }
-  }, [fileId, autoScrollPageNo, pages.length]);
+  }, [fileId, autoScrollPageNo, activePageNo, renderedPages.length]);
 
   if (pages.length === 0) return null;
 
-  const countLabel =
-    totalPageCount && totalPageCount > pages.length
-      ? `${pages.length}/${totalPageCount} 页`
-      : `${totalPageCount ?? pages.length} 页`;
+  const displayTotal = Math.max(totalPageCount ?? 0, pages.length);
+  const counterText = `${formatPageCode(activePageNo, displayTotal)} / ${displayTotal}`;
 
   return (
     <div
+      data-peek-filmstrip="rail"
+      data-peek-page-count={displayTotal}
+      data-peek-active-page={activePageNo}
       style={{
-        width: "184px",
-        height: `${Math.min(510, Math.max(320, maxHeightPx))}px`,
+        width: isSlideAspect ? "196px" : "184px",
+        height: `${Math.min(540, Math.max(320, maxHeightPx))}px`,
         background: isDark
-          ? "linear-gradient(90deg, rgba(14,165,164,0.06) 0%, rgba(11,17,27,0.86) 14%, rgba(11,17,27,0.86) 86%, rgba(14,165,164,0.06) 100%)"
-          : "linear-gradient(90deg, rgba(13,148,136,0.06) 0%, rgba(255,255,255,0.90) 14%, rgba(255,255,255,0.90) 86%, rgba(13,148,136,0.06) 100%)",
+          ? "linear-gradient(90deg, rgba(14,165,164,0.06) 0%, rgba(11,17,27,0.88) 14%, rgba(11,17,27,0.88) 86%, rgba(14,165,164,0.06) 100%)"
+          : "linear-gradient(90deg, rgba(13,148,136,0.06) 0%, rgba(255,255,255,0.92) 14%, rgba(255,255,255,0.92) 86%, rgba(13,148,136,0.06) 100%)",
         backdropFilter: "blur(14px)",
         boxShadow: isDark
           ? "0 10px 24px -12px rgba(2, 6, 23, 0.72)"
           : "0 10px 24px -12px rgba(15, 23, 42, 0.22)",
       }}
-      className="relative shrink-0 flex flex-col overflow-visible select-none"
+      className="relative shrink-0 flex flex-col overflow-visible select-none rounded-[10px]"
     >
-      {/* Left & Right Ultra-Fine Dual Specular Light-Veils (Zero outer box border!) */}
+      {/* Left & Right Ultra-Fine Dual Specular Light-Veils */}
       <span
         aria-hidden="true"
         className="pointer-events-none absolute inset-y-3 left-0 w-[1.5px]"
@@ -1467,37 +1579,392 @@ function FramelessPdfPagePeekRail({
         }}
       />
 
-      {/* Minimal Floating Header Pill */}
-      <div className="px-3 pt-2 pb-1 flex items-center justify-between gap-1 text-[10px] font-mono text-[var(--atlas-accent)] shrink-0">
-        <span className="truncate font-semibold">{countLabel}</span>
+      {/* Compact P01 / N Counter + Prev/Next Steppers */}
+      <div className="px-2.5 pt-2 pb-1 flex items-center justify-between gap-1 text-[10px] font-mono text-[var(--atlas-accent)] shrink-0">
+        <span className="truncate font-semibold tabular-nums">{counterText}</span>
+        {displayTotal > 1 && (
+          <div className="inline-flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              aria-label="上一页"
+              title="上一页"
+              disabled={activePageNo <= 1}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectPage(Math.max(1, activePageNo - 1));
+              }}
+              className="w-4 h-4 rounded flex items-center justify-center text-[var(--atlas-ink-secondary)] hover:text-[var(--atlas-accent)] hover:bg-[var(--atlas-accent-soft)] disabled:opacity-30 transition-colors"
+            >
+              <ChevronLeft className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="下一页"
+              title="下一页"
+              disabled={activePageNo >= displayTotal}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectPage(Math.min(displayTotal, activePageNo + 1));
+              }}
+              className="w-4 h-4 rounded flex items-center justify-center text-[var(--atlas-ink-secondary)] hover:text-[var(--atlas-accent)] hover:bg-[var(--atlas-accent-soft)] disabled:opacity-30 transition-colors"
+            >
+              <ChevronRight className="w-3 h-3" />
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Silky Wheel-Scrollable PDF Page Stream with Top/Bottom Luminous Fade Mask */}
+      {/* Scrollable Page Stream (All 1..N pages, lazy-loaded!) */}
       <div
         ref={scrollRef}
         data-ctrl-wheel-scroll="true"
+        onScroll={(e) => {
+          if (visibleLimit >= pages.length) return;
+          const el = e.currentTarget;
+          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 240) {
+            setVisibleLimit((prev) => Math.min(pages.length, prev + PAGE_EXPAND_CHUNK));
+          }
+        }}
         style={{
           maskImage:
-            "linear-gradient(to bottom, transparent 0%, black 8%, black 92%, transparent 100%)",
+            "linear-gradient(to bottom, transparent 0%, black 6%, black 94%, transparent 100%)",
           WebkitMaskImage:
-            "linear-gradient(to bottom, transparent 0%, black 8%, black 92%, transparent 100%)",
+            "linear-gradient(to bottom, transparent 0%, black 6%, black 94%, transparent 100%)",
         }}
-        className="atlas-thin-scroll flex-1 min-h-0 overflow-y-auto px-3 py-4 space-y-2.5"
+        className="atlas-thin-scroll flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-2"
       >
-        {pages.map((pg, idx) => (
-          <PdfRailPageThumb
-            key={`${fileId}-pdf-p-${pg.page_no}`}
+        {renderedPages.map((pg, idx) => (
+          <DocRailPageThumb
+            key={`${fileId}-doc-p-${pg.page_no}`}
             item={pg}
+            isSlideAspect={isSlideAspect}
             isActive={activePageNo === pg.page_no}
             isMatched={matchedPageSet.has(pg.page_no)}
-            eager={idx < 6 || matchedPageSet.has(pg.page_no)}
-            knownPageCount={totalPageCount}
-            onHoverPage={onHoverPage}
+            eager={
+              idx < 6 ||
+              Math.abs(pg.page_no - activePageNo) <= 2 ||
+              matchedPageSet.has(pg.page_no)
+            }
+            knownPageCount={displayTotal}
+            onHoverPage={onSelectPage}
             onOpenInternalPage={onOpenInternalPage}
             onOpenExternalPage={onOpenExternalPage}
             onOutOfRangeError={onOutOfRangeError}
           />
         ))}
+        {visibleLimit < pages.length && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setVisibleLimit((prev) => Math.min(pages.length, prev + PAGE_EXPAND_CHUNK));
+            }}
+            className="w-full py-1.5 rounded-[6px] border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[10px] font-mono text-[var(--atlas-accent)] hover:border-[var(--atlas-accent)] transition-colors"
+          >
+            加载更多页 ({renderedPages.length}/{pages.length})
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* In-Card Horizontally Scrollable Filmstrip (Used whenever side rail doesn't fit — NEVER capped at 4!) */
+const InlineFilmstripThumb = memo(function InlineFilmstripThumb({
+  item,
+  isSlideAspect,
+  isActive,
+  isMatched,
+  eager,
+  knownPageCount,
+  onSelectPage,
+  onOpenInternalPage,
+  onOpenExternalPage,
+  onOutOfRangeError,
+}: {
+  item: FilePeekDocPageItem;
+  isSlideAspect: boolean;
+  isActive: boolean;
+  isMatched: boolean;
+  eager: boolean;
+  knownPageCount: number | null;
+  onSelectPage: (pageNo: number) => void;
+  onOpenInternalPage: (pageNo: number) => void;
+  onOpenExternalPage: (pageNo: number) => void;
+  onOutOfRangeError: (pageNo: number) => void;
+}) {
+  const [src, setSrc] = useState<string>(item.thumb_url);
+  const [triedFallback, setTriedFallback] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setSrc(item.thumb_url);
+    setTriedFallback(false);
+    setFailed(false);
+  }, [item.thumb_url]);
+
+  const pageLabel = item.label || formatPageCode(item.page_no, knownPageCount);
+
+  return (
+    <div
+      data-peek-page-item={item.page_no}
+      onMouseEnter={() => onSelectPage(item.page_no)}
+      className={`group/slstrip relative shrink-0 rounded-[6px] overflow-hidden border transition-all bg-white [.dark_&]:bg-[var(--atlas-surface-elevated)] ${
+        isSlideAspect ? "w-[88px]" : "w-[64px]"
+      } ${
+        isMatched
+          ? isActive
+            ? "border-amber-400 ring-2 ring-amber-400/75"
+            : "border-amber-400/80 ring-1 ring-amber-400/50"
+          : isActive
+            ? "border-[var(--atlas-accent)] ring-1 ring-[var(--atlas-accent)]"
+            : "border-[var(--atlas-border)] opacity-85 hover:opacity-100"
+      }`}
+    >
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.ctrlKey || e.metaKey) {
+            onOpenExternalPage(item.page_no);
+            return;
+          }
+          onOpenInternalPage(item.page_no);
+        }}
+        className="w-full block text-left"
+        title={
+          item.title
+            ? `打开 ${pageLabel} · ${item.title}`
+            : `打开第 ${item.page_no} 页`
+        }
+      >
+        <div
+          className={`w-full flex items-center justify-center overflow-hidden bg-white [.dark_&]:bg-[var(--atlas-surface-elevated)] ${
+            isSlideAspect ? "aspect-[16/9]" : "aspect-[3/4]"
+          }`}
+        >
+          {failed ? (
+            <span className="text-[9px] font-mono text-[var(--atlas-ink-muted)]">
+              {pageLabel}
+            </span>
+          ) : (
+            <img
+              src={src}
+              alt={`${pageLabel}`}
+              decoding="async"
+              loading={eager ? "eager" : "lazy"}
+              className="block w-full h-full object-cover bg-white"
+              onError={() => {
+                if (
+                  item.fallback_thumb_url &&
+                  !triedFallback &&
+                  item.fallback_thumb_url !== src
+                ) {
+                  setTriedFallback(true);
+                  setSrc(item.fallback_thumb_url);
+                  return;
+                }
+                if (
+                  (knownPageCount === null && item.page_no > 1) ||
+                  (knownPageCount !== null && item.page_no > knownPageCount)
+                ) {
+                  onOutOfRangeError(item.page_no);
+                  return;
+                }
+                setFailed(true);
+              }}
+            />
+          )}
+        </div>
+        <span
+          className={`pointer-events-none absolute left-1 bottom-0.5 px-1 rounded text-[8.5px] font-mono font-semibold ${
+            isMatched
+              ? "bg-amber-500 text-slate-950"
+              : "bg-slate-950/82 text-white"
+          }`}
+        >
+          {pageLabel}
+        </span>
+      </button>
+      <button
+        type="button"
+        aria-label={`外部打开第 ${item.page_no} 页`}
+        title={`外部打开第 ${item.page_no} 页`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpenExternalPage(item.page_no);
+        }}
+        className="absolute top-0.5 right-0.5 w-4 h-4 rounded bg-slate-950/85 text-teal-200 flex items-center justify-center opacity-0 group-hover/slstrip:opacity-100 hover:bg-teal-400 hover:text-slate-950 transition-opacity"
+      >
+        <ArrowUpRight className="w-2.5 h-2.5" />
+      </button>
+    </div>
+  );
+});
+
+function InlineHorizontalPageFilmstrip({
+  fileId,
+  pages,
+  totalPageCount,
+  isSlideAspect,
+  activePageNo,
+  matchedPageSet,
+  onSelectPage,
+  onOpenInternalPage,
+  onOpenExternalPage,
+  onOutOfRangeError,
+}: {
+  fileId: string;
+  pages: FilePeekDocPageItem[];
+  totalPageCount: number | null;
+  isSlideAspect: boolean;
+  activePageNo: number;
+  matchedPageSet: Set<number>;
+  onSelectPage: (pageNo: number) => void;
+  onOpenInternalPage: (pageNo: number) => void;
+  onOpenExternalPage: (pageNo: number) => void;
+  onOutOfRangeError: (pageNo: number) => void;
+}) {
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_PAGES);
+
+  useEffect(() => {
+    setVisibleLimit(INITIAL_VISIBLE_PAGES);
+  }, [fileId]);
+
+  useEffect(() => {
+    if (activePageNo + 16 > visibleLimit) {
+      setVisibleLimit((prev) => Math.max(prev, activePageNo + PAGE_EXPAND_CHUNK));
+    }
+  }, [activePageNo, visibleLimit]);
+
+  const renderedPages = useMemo(
+    () => (pages.length <= visibleLimit ? pages : pages.slice(0, visibleLimit)),
+    [pages, visibleLimit]
+  );
+
+  // Convert vertical wheel over the horizontal filmstrip into smooth horizontal scrolling
+  useEffect(() => {
+    const el = stripRef.current;
+    if (!el || pages.length <= 1) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      el.scrollLeft += e.deltaY;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [pages.length]);
+
+  useEffect(() => {
+    const container = stripRef.current;
+    if (!container) return;
+    const targetEl = container.querySelector(
+      `[data-peek-page-item="${activePageNo}"]`
+    ) as HTMLElement | null;
+    if (!targetEl) return;
+    const leftEdge = targetEl.offsetLeft;
+    const rightEdge = leftEdge + targetEl.offsetWidth;
+    if (
+      leftEdge < container.scrollLeft + 12 ||
+      rightEdge > container.scrollLeft + container.clientWidth - 12
+    ) {
+      container.scrollTo({
+        left: Math.max(0, leftEdge - container.clientWidth * 0.5 + targetEl.offsetWidth * 0.5),
+        behavior: "smooth",
+      });
+    }
+  }, [activePageNo, renderedPages.length]);
+
+  if (pages.length <= 1) return null;
+
+  const displayTotal = Math.max(totalPageCount ?? 0, pages.length);
+
+  return (
+    <div
+      data-peek-filmstrip="horizontal"
+      data-peek-page-count={displayTotal}
+      data-peek-active-page={activePageNo}
+      className="space-y-1 select-none"
+    >
+      <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-[var(--atlas-ink-muted)]">
+        <span className="font-semibold text-[var(--atlas-accent)] tabular-nums">
+          {formatPageCode(activePageNo, displayTotal)} / {displayTotal}
+        </span>
+        <div className="inline-flex items-center gap-0.5">
+          <button
+            type="button"
+            aria-label="上一页"
+            title="上一页"
+            disabled={activePageNo <= 1}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectPage(Math.max(1, activePageNo - 1));
+            }}
+            className="w-5 h-5 rounded border border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)] flex items-center justify-center text-[var(--atlas-ink-secondary)] hover:border-[var(--atlas-accent)] hover:text-[var(--atlas-accent)] disabled:opacity-35 transition-colors"
+          >
+            <ChevronLeft className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            aria-label="下一页"
+            title="下一页"
+            disabled={activePageNo >= displayTotal}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectPage(Math.min(displayTotal, activePageNo + 1));
+            }}
+            className="w-5 h-5 rounded border border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)] flex items-center justify-center text-[var(--atlas-ink-secondary)] hover:border-[var(--atlas-accent)] hover:text-[var(--atlas-accent)] disabled:opacity-35 transition-colors"
+          >
+            <ChevronRight className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+
+      <div
+        ref={stripRef}
+        data-ctrl-wheel-scroll="true"
+        onScroll={(e) => {
+          if (visibleLimit >= pages.length) return;
+          const el = e.currentTarget;
+          if (el.scrollLeft + el.clientWidth >= el.scrollWidth - 240) {
+            setVisibleLimit((prev) => Math.min(pages.length, prev + PAGE_EXPAND_CHUNK));
+          }
+        }}
+        className="atlas-thin-scroll flex flex-nowrap items-stretch gap-1.5 overflow-x-auto pb-1"
+      >
+        {renderedPages.map((pg, idx) => (
+          <InlineFilmstripThumb
+            key={`${fileId}-strip-p-${pg.page_no}`}
+            item={pg}
+            isSlideAspect={isSlideAspect}
+            isActive={activePageNo === pg.page_no}
+            isMatched={matchedPageSet.has(pg.page_no)}
+            eager={
+              idx < 6 ||
+              Math.abs(pg.page_no - activePageNo) <= 2 ||
+              matchedPageSet.has(pg.page_no)
+            }
+            knownPageCount={displayTotal}
+            onSelectPage={onSelectPage}
+            onOpenInternalPage={onOpenInternalPage}
+            onOpenExternalPage={onOpenExternalPage}
+            onOutOfRangeError={onOutOfRangeError}
+          />
+        ))}
+        {visibleLimit < pages.length && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setVisibleLimit((prev) => Math.min(pages.length, prev + PAGE_EXPAND_CHUNK));
+            }}
+            className="shrink-0 px-2.5 rounded-[6px] border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[10px] font-mono text-[var(--atlas-accent)] hover:border-[var(--atlas-accent)] transition-colors"
+          >
+            +{pages.length - renderedPages.length} 页
+          </button>
+        )}
       </div>
     </div>
   );
@@ -1506,94 +1973,136 @@ function FramelessPdfPagePeekRail({
 /* ---------------------------------------------------------------------------
  * 5. Universal Floating Peek Portal Card (<UniversalFilePeek />)
  * --------------------------------------------------------------------------- */
-function normalizePdfPageItems(
-  pdfPages: FilePeekPdfPageItem[] | undefined,
-  pageThumbs: Array<string | FilePeekPdfPageItem> | undefined,
-  fileId: string,
-  pageCount: number | null | undefined
-): FilePeekPdfPageItem[] {
+function buildFullDocumentPages(opts: {
+  fileId: string;
+  ext: string;
+  isPptx: boolean;
+  isPagedA4Doc: boolean;
+  isMultiFrameNonPdf: boolean;
+  pageCount: number | null | undefined;
+  pdfPages: FilePeekPdfPageItem[] | undefined;
+  pageThumbs: Array<string | FilePeekPdfPageItem> | undefined;
+  slideThumbs: Array<string | FilePeekSlideItem> | undefined;
+  extraSlides: FilePeekSlideItem[] | undefined;
+}): FilePeekDocPageItem[] {
+  const {
+    fileId,
+    ext,
+    isPptx,
+    isPagedA4Doc,
+    isMultiFrameNonPdf,
+    pageCount,
+    pdfPages,
+    pageThumbs,
+    slideThumbs,
+    extraSlides,
+  } = opts;
+  if (!fileId) return [];
+  if (!isPagedA4Doc && !isPptx && !isMultiFrameNonPdf) return [];
+
+  const encodedFid = encodeURIComponent(fileId);
+  const byPage = new Map<number, { title?: string | null; label?: string | null; thumbUrl?: string | null }>();
+  let maxObservedPage = 0;
+
+  const upsert = (
+    pageNo: number,
+    entry: { title?: string | null; label?: string | null; thumbUrl?: string | null }
+  ) => {
+    if (!Number.isFinite(pageNo) || pageNo < 1) return;
+    const p = Math.floor(pageNo);
+    if (p > maxObservedPage) maxObservedPage = p;
+    const prev = byPage.get(p);
+    byPage.set(p, {
+      title: entry.title || prev?.title || null,
+      label: entry.label || prev?.label || null,
+      thumbUrl: entry.thumbUrl || prev?.thumbUrl || null,
+    });
+  };
+
   if (pdfPages && pdfPages.length > 0) {
-    return pdfPages
-      .slice(0, 60)
-      .map((p, idx) => ({
-        page_no: p.page_no || idx + 1,
-        label: p.label || `P${String(p.page_no || idx + 1).padStart(2, "0")}`,
-        thumb_url:
-          normalizeThumbUrl(p.thumb_url, 420) ||
-          `/api/files/${encodeURIComponent(fileId)}/thumb?w=420&page=${p.page_no || idx + 1}&v=6`,
-      }));
-  }
-  if (pageThumbs && pageThumbs.length > 0) {
-    return pageThumbs.slice(0, 60).map((item, idx) => {
-      if (typeof item === "string") {
-        const pageNo = idx + 1;
-        return {
-          page_no: pageNo,
-          label: `P${String(pageNo).padStart(2, "0")}`,
-          thumb_url:
-            normalizeThumbUrl(item, 420) ||
-            `/api/files/${encodeURIComponent(fileId)}/thumb?w=420&page=${pageNo}&v=6`,
-        };
-      }
-      const pageNo = item.page_no || idx + 1;
-      return {
-        page_no: pageNo,
-        label: item.label || `P${String(pageNo).padStart(2, "0")}`,
-        thumb_url:
-          normalizeThumbUrl(item.thumb_url, 420) ||
-          `/api/files/${encodeURIComponent(fileId)}/thumb?w=420&page=${pageNo}&v=6`,
-      };
+    pdfPages.forEach((p, idx) => {
+      const pNo = p.page_no || idx + 1;
+      upsert(pNo, {
+        label: p.label,
+        thumbUrl: ensureThumbCacheV7(normalizeThumbUrl(p.thumb_url, 420)),
+      });
     });
   }
-  if (!fileId) return [];
-  // P0 Single-Page PDF 404 Fix: default speculative fallback to 1 page ONLY until /peek returns page_count!
-  const count = Math.min(60, Math.max(1, pageCount && pageCount > 0 ? pageCount : 1));
-  return Array.from({ length: count }, (_, idx) => {
-    const p = idx + 1;
-    return {
-      page_no: p,
-      label: `P${String(p).padStart(2, "0")}`,
-      thumb_url: `/api/files/${encodeURIComponent(fileId)}/thumb?w=420&page=${p}&v=6`,
-    };
-  });
-}
 
-function normalizeSlideThumbs(
-  raw: Array<string | FilePeekSlideItem> | undefined,
-  fileId: string,
-  pageCount: number | null | undefined,
-  isMultiSlideOrFrame: boolean
-): FilePeekSlideItem[] {
-  if (raw && raw.length > 0) {
-    return raw
-      .slice(0, 4)
-      .map((item, idx) => {
-        if (typeof item === "string") {
-          return {
-            slide_no: idx + 1,
-            thumb_url: normalizeThumbUrl(item) ?? item,
-          };
-        }
-        return {
-          slide_no: item.slide_no ?? idx + 1,
+  if (pageThumbs && pageThumbs.length > 0) {
+    pageThumbs.forEach((item, idx) => {
+      if (typeof item === "string") {
+        upsert(idx + 1, {
+          thumbUrl: ensureThumbCacheV7(normalizeThumbUrl(item, 420)),
+        });
+      } else {
+        const pNo = item.page_no || idx + 1;
+        upsert(pNo, {
+          label: item.label,
+          thumbUrl: ensureThumbCacheV7(normalizeThumbUrl(item.thumb_url, 420)),
+        });
+      }
+    });
+  }
+
+  if (slideThumbs && slideThumbs.length > 0) {
+    slideThumbs.forEach((item, idx) => {
+      if (typeof item === "string") {
+        upsert(idx + 1, {
+          thumbUrl: ensureThumbCacheV7(normalizeThumbUrl(item, 420) ?? item),
+        });
+      } else {
+        const sNo = item.slide_no || idx + 1;
+        upsert(sNo, {
           title: item.title,
-          thumb_url: normalizeThumbUrl(item.thumb_url) ?? item.thumb_url,
-        };
-      })
-      .filter((s) => Boolean(s.thumb_url));
+          thumbUrl: ensureThumbCacheV7(normalizeThumbUrl(item.thumb_url, 420) ?? item.thumb_url),
+        });
+      }
+    });
   }
-  if (isMultiSlideOrFrame && fileId && pageCount && pageCount > 1) {
-    const count = Math.min(4, pageCount);
-    const list: FilePeekSlideItem[] = [];
-    for (let i = 1; i <= count; i += 1) {
-      list.push({
-        slide_no: i,
-        thumb_url: `/api/files/${encodeURIComponent(fileId)}/thumb?w=360&page=${i}&v=6`,
+
+  if (extraSlides && extraSlides.length > 0) {
+    extraSlides.forEach((item, idx) => {
+      const sNo = item.slide_no || idx + 1;
+      upsert(sNo, {
+        title: item.title,
+        thumbUrl: ensureThumbCacheV7(normalizeThumbUrl(item.thumb_url, 420) ?? item.thumb_url),
       });
-    }
-    return list;
+    });
   }
-  return [];
+
+  const declaredCount =
+    pageCount && Number.isFinite(pageCount) && pageCount > 0
+      ? Math.floor(pageCount)
+      : 0;
+  // Single-page PDF/DOCX/PPTX stays at 1 until authoritative page_count arrives (zero speculative 404s!)
+  const totalPages = Math.max(declaredCount, maxObservedPage, isPagedA4Doc ? 1 : 0);
+  if (totalPages <= 0) return [];
+
+  const isLegacyPpt = ext === ".ppt";
+  const items: FilePeekDocPageItem[] = [];
+  for (let p = 1; p <= totalPages; p += 1) {
+    const rec = byPage.get(p);
+    const universalThumb = `/api/files/${encodedFid}/thumb?w=420&page=${p}&v=${PEEK_THUMB_CACHE_V}`;
+    const slideThumb = `/api/slides/${encodedFid}/${p}/thumb?v=${PEEK_THUMB_CACHE_V}`;
+    const primaryUrl =
+      rec?.thumbUrl || (isPptx && !isLegacyPpt ? slideThumb : universalThumb);
+    const fallbackUrl =
+      isPptx && !isLegacyPpt && primaryUrl !== universalThumb
+        ? universalThumb
+        : primaryUrl !== slideThumb && isPptx && !isLegacyPpt
+          ? slideThumb
+          : null;
+
+    items.push({
+      page_no: p,
+      label: rec?.label || formatPageCode(p, totalPages),
+      title: rec?.title ?? null,
+      thumb_url: primaryUrl,
+      fallback_thumb_url: fallbackUrl,
+    });
+  }
+  return items;
 }
 
 export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
@@ -1610,8 +2119,12 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
   const [selectedPageOverride, setSelectedPageOverride] = useState<number | null>(null);
   const [stageSrcFailed, setStageSrcFailed] = useState(false);
   const [stageRetryAttempt, setStageRetryAttempt] = useState(0);
+  const [stageFallbackUsed, setStageFallbackUsed] = useState(false);
   const [stageLoaded, setStageLoaded] = useState(false);
-  const [hiddenPdfPages, setHiddenPdfPages] = useState<Record<number, boolean>>({});
+  const [hiddenDocPages, setHiddenDocPages] = useState<Record<number, boolean>>({});
+  const [extraSlides, setExtraSlides] = useState<FilePeekSlideItem[] | undefined>(undefined);
+  const [htmlLiveMode, setHtmlLiveMode] = useState(false);
+  const [htmlPreviewIdx, setHtmlPreviewIdx] = useState(0);
 
   const seed = snap.seed;
   const enriched = snap.enriched;
@@ -1624,8 +2137,12 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
     setSelectedPageOverride(null);
     setStageSrcFailed(false);
     setStageRetryAttempt(0);
-    setHiddenPdfPages({});
-  }, [targetIdentity]);
+    setStageFallbackUsed(false);
+    setHiddenDocPages({});
+    setExtraSlides(cleanFid ? slidesDetailCache.get(cleanFid) : undefined);
+    setHtmlLiveMode(false);
+    setHtmlPreviewIdx(0);
+  }, [targetIdentity, cleanFid]);
 
   // Measure actual card height for rock-solid viewport clamping
   useLayoutEffect(() => {
@@ -1639,19 +2156,7 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [snap.open, targetIdentity, snap.enriched]);
-
-  // Dismiss on Escape
-  useEffect(() => {
-    if (!snap.open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        dismissUniversalPeekImmediate();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [snap.open]);
+  }, [snap.open, targetIdentity, snap.enriched, htmlLiveMode]);
 
   const mergedName = enriched?.name || seed?.name || "";
   const mergedExt = extractNormalizedExt(
@@ -1719,10 +2224,15 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
     enriched?.preview_kind === "word_paged";
   const isPagedA4Doc = isPdf || isPagedOfficeDoc;
   const isExcel = resolvedFormat.family === "excel";
-  const isNonVisualText = isNonVisualTextExt(mergedExt || mergedName);
+  const isHtmlFile =
+    mergedExt === ".html" ||
+    mergedExt === ".htm" ||
+    enriched?.preview_kind === "interactive_html";
+  const isNonVisualText = !isHtmlFile && isNonVisualTextExt(mergedExt || mergedName);
   const isVisualStage =
     !isNonVisualText &&
-    (isPptx ||
+    (isHtmlFile ||
+      isPptx ||
       isPagedA4Doc ||
       isExcel ||
       enriched?.preview_kind === "image" ||
@@ -1733,74 +2243,217 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
   const isMultiFrameNonPdf =
     !isPagedA4Doc &&
     !isExcel &&
+    !isHtmlFile &&
     (isPptx ||
       (resolvedFormat.isPaginated && (mergedPageCount ?? 0) > 1));
 
   const isPaginatedDoc =
-    isPagedA4Doc ||
-    isPptx ||
-    Boolean(mergedSheetNames && mergedSheetNames.length > 1) ||
-    (resolvedFormat.isPaginated && (mergedPageCount ?? 0) > 1);
+    !isHtmlFile &&
+    (isPagedA4Doc ||
+      isPptx ||
+      Boolean(mergedSheetNames && mergedSheetNames.length > 1) ||
+      (resolvedFormat.isPaginated && (mergedPageCount ?? 0) > 1));
 
-  const pdfPageStream = useMemo(() => {
-    if (!isPagedA4Doc || !cleanFid) return [];
-    const raw = normalizePdfPageItems(
-      enriched?.pdf_pages,
-      enriched?.page_thumbs,
-      cleanFid,
-      mergedPageCount
-    );
-    return raw.filter((item) => !hiddenPdfPages[item.page_no]);
+  // On-demand full PPTX slide metadata fetch if /peek returned truncated slides or lacked titles
+  useEffect(() => {
+    if (!snap.open || !isPptx || mergedExt === ".ppt" || !cleanFid || snap.loadingEnrich) return;
+    const cached = slidesDetailCache.get(cleanFid);
+    if (cached) {
+      setExtraSlides(cached);
+      return;
+    }
+    const existingCount = enriched?.slide_thumbs?.length ?? 0;
+    const declaredCount = mergedPageCount ?? 0;
+    if (declaredCount > 0 && existingCount >= declaredCount) return;
+
+    let cancelled = false;
+    atlasApi
+      .getSlides(cleanFid)
+      .then((res) => {
+        if (cancelled) return;
+        const mapped: FilePeekSlideItem[] = (res.slides ?? []).map((sl) => ({
+          slide_no: sl.slide_no,
+          title: sl.title,
+          thumb_url: `/api/slides/${encodeURIComponent(cleanFid)}/${sl.slide_no}/thumb?v=${PEEK_THUMB_CACHE_V}`,
+        }));
+        if (mapped.length > 0) {
+          slidesDetailCache.set(cleanFid, mapped);
+          setExtraSlides(mapped);
+        }
+      })
+      .catch(() => {
+        // Non-blocking fallback; pageCount synthesis still covers all 1..N slides
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [snap.open, isPptx, mergedExt, cleanFid, snap.loadingEnrich, enriched?.slide_thumbs?.length, mergedPageCount]);
+
+  const allDocumentPages = useMemo(() => {
+    if (!cleanFid || isHtmlFile) return [];
+    const raw = buildFullDocumentPages({
+      fileId: cleanFid,
+      ext: mergedExt,
+      isPptx,
+      isPagedA4Doc,
+      isMultiFrameNonPdf,
+      pageCount: mergedPageCount,
+      pdfPages: enriched?.pdf_pages,
+      pageThumbs: enriched?.page_thumbs,
+      slideThumbs: enriched?.slide_thumbs,
+      extraSlides,
+    });
+    return raw.filter((item) => !hiddenDocPages[item.page_no]);
   }, [
-    isPagedA4Doc,
     cleanFid,
+    isHtmlFile,
+    mergedExt,
+    isPptx,
+    isPagedA4Doc,
+    isMultiFrameNonPdf,
+    mergedPageCount,
     enriched?.pdf_pages,
     enriched?.page_thumbs,
-    mergedPageCount,
-    hiddenPdfPages,
+    enriched?.slide_thumbs,
+    extraSlides,
+    hiddenDocPages,
   ]);
 
-  const handleOutOfRangePdfPage = useCallback((badPageNo: number) => {
-    setHiddenPdfPages((prev) => {
+  const totalNavPages = useMemo(() => {
+    if (isExcel && mergedSheetNames && mergedSheetNames.length > 0) {
+      return mergedSheetNames.length;
+    }
+    if (allDocumentPages.length > 0) {
+      return allDocumentPages[allDocumentPages.length - 1]?.page_no ?? allDocumentPages.length;
+    }
+    return mergedPageCount && mergedPageCount > 0 ? mergedPageCount : 1;
+  }, [isExcel, mergedSheetNames, allDocumentPages, mergedPageCount]);
+
+  const handleOutOfRangeDocPage = useCallback((badPageNo: number) => {
+    setHiddenDocPages((prev) => {
       if (prev[badPageNo]) return prev;
       const next = { ...prev };
-      // Hide badPageNo and all higher speculative fallback slots (> EOF)
-      for (let p = badPageNo; p <= 60; p += 1) {
+      const upper = Math.max(badPageNo + 16, totalNavPages);
+      for (let p = badPageNo; p <= upper; p += 1) {
         next[p] = true;
       }
       return next;
     });
-  }, []);
+  }, [totalNavPages]);
+
+  const htmlPreviewCandidates = useMemo(() => {
+    if (!isHtmlFile) return [] as string[];
+    const list: string[] = [];
+    const pushUnique = (u: string | null | undefined) => {
+      const cleaned = (u ?? "").trim();
+      if (cleaned && !list.includes(cleaned)) list.push(cleaned);
+    };
+    if (enriched?.web_app_preview_url) pushUnique(enriched.web_app_preview_url);
+    if (enriched?.html_preview_url) pushUnique(enriched.html_preview_url);
+    if (enriched?.web_app_id) {
+      pushUnique(`/api/apps/web/preview/${encodeURIComponent(enriched.web_app_id)}`);
+    }
+    if (enriched?.thumb_url) {
+      pushUnique(ensureThumbCacheV7(normalizeThumbUrl(enriched.thumb_url, 640)));
+    }
+    if (seed?.thumbUrl) {
+      pushUnique(ensureThumbCacheV7(normalizeThumbUrl(seed.thumbUrl, 640)));
+    }
+    if (cleanFid) {
+      pushUnique(`/api/files/${encodeURIComponent(cleanFid)}/thumb?w=640&v=${PEEK_THUMB_CACHE_V}`);
+    }
+    return list;
+  }, [
+    isHtmlFile,
+    enriched?.web_app_preview_url,
+    enriched?.html_preview_url,
+    enriched?.web_app_id,
+    enriched?.thumb_url,
+    seed?.thumbUrl,
+    cleanFid,
+  ]);
+
+  const htmlLiveUrl = useMemo(() => {
+    if (!isHtmlFile) return null;
+    if (enriched?.web_app_serve_url) return enriched.web_app_serve_url;
+    if (enriched?.serve_url) return enriched.serve_url;
+    if (enriched?.html_serve_url) return enriched.html_serve_url;
+    if (enriched?.web_app_id) {
+      return `/api/apps/serve/${encodeURIComponent(enriched.web_app_id)}`;
+    }
+    if (cleanFid) {
+      return `/api/files/${encodeURIComponent(cleanFid)}/html`;
+    }
+    return null;
+  }, [
+    isHtmlFile,
+    enriched?.web_app_serve_url,
+    enriched?.serve_url,
+    enriched?.html_serve_url,
+    enriched?.web_app_id,
+    cleanFid,
+  ]);
+
+  const activeDocPageNo = useMemo(() => {
+    const raw = selectedPageOverride ?? defaultMatchedPage ?? 1;
+    if (totalNavPages > 0) {
+      return Math.max(1, Math.min(totalNavPages, raw));
+    }
+    return Math.max(1, raw);
+  }, [selectedPageOverride, defaultMatchedPage, totalNavPages]);
+
+  const activeDocPageObj = useMemo(
+    () => allDocumentPages.find((p) => p.page_no === activeDocPageNo) ?? null,
+    [allDocumentPages, activeDocPageNo]
+  );
 
   const stageThumbUrl = useMemo(() => {
     if (!isVisualStage) return null;
+    if (isHtmlFile) {
+      const cand = htmlPreviewCandidates[htmlPreviewIdx] ?? null;
+      if (!cand) return null;
+      return stageRetryAttempt > 0 ? appendRetryParam(cand, stageRetryAttempt) : cand;
+    }
+    if (activeDocPageObj) {
+      const base =
+        stageFallbackUsed && activeDocPageObj.fallback_thumb_url
+          ? activeDocPageObj.fallback_thumb_url
+          : activeDocPageObj.thumb_url;
+      return stageRetryAttempt > 0 ? appendRetryParam(base, stageRetryAttempt) : base;
+    }
     if (isPagedA4Doc && cleanFid) {
-      // Share exact ?w=420&page=N&v=6 URL with FramelessPdfPagePeekRail for 0ms browser memory cache hits!
-      const activePdfPage = selectedPageOverride ?? defaultMatchedPage ?? 1;
-      const base = `/api/files/${encodeURIComponent(cleanFid)}/thumb?w=420&page=${activePdfPage}&v=6`;
+      const base = `/api/files/${encodeURIComponent(cleanFid)}/thumb?w=420&page=${activeDocPageNo}&v=${PEEK_THUMB_CACHE_V}`;
       return stageRetryAttempt > 0 ? appendRetryParam(base, stageRetryAttempt) : base;
     }
     if (selectedPageOverride !== null && cleanFid) {
-      const base = `/api/files/${encodeURIComponent(cleanFid)}/thumb?w=360&page=${selectedPageOverride}&v=6`;
+      const base = `/api/files/${encodeURIComponent(cleanFid)}/thumb?w=420&page=${selectedPageOverride}&v=${PEEK_THUMB_CACHE_V}`;
       return stageRetryAttempt > 0 ? appendRetryParam(base, stageRetryAttempt) : base;
     }
-    const baseThumb = normalizeThumbUrl(enriched?.thumb_url || seed?.thumbUrl, 360);
+    const baseThumb = ensureThumbCacheV7(
+      normalizeThumbUrl(enriched?.thumb_url || seed?.thumbUrl, 420)
+    );
     if (baseThumb) {
       return stageRetryAttempt > 0 ? appendRetryParam(baseThumb, stageRetryAttempt) : baseThumb;
     }
     if (!cleanFid && cleanMid) {
-      const base = `/api/media/${encodeURIComponent(cleanMid)}/thumb?w=360&v=6`;
+      const base = `/api/media/${encodeURIComponent(cleanMid)}/thumb?w=420&v=${PEEK_THUMB_CACHE_V}`;
       return stageRetryAttempt > 0 ? appendRetryParam(base, stageRetryAttempt) : base;
     }
     if (cleanFid) {
       const p = defaultMatchedPage ? `&page=${defaultMatchedPage}` : "";
-      const base = `/api/files/${encodeURIComponent(cleanFid)}/thumb?w=360${p}&v=6`;
+      const base = `/api/files/${encodeURIComponent(cleanFid)}/thumb?w=420${p}&v=${PEEK_THUMB_CACHE_V}`;
       return stageRetryAttempt > 0 ? appendRetryParam(base, stageRetryAttempt) : base;
     }
     return null;
   }, [
     isVisualStage,
+    isHtmlFile,
+    htmlPreviewCandidates,
+    htmlPreviewIdx,
+    activeDocPageObj,
+    stageFallbackUsed,
     isPagedA4Doc,
+    activeDocPageNo,
     selectedPageOverride,
     cleanFid,
     cleanMid,
@@ -1809,6 +2462,11 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
     defaultMatchedPage,
     stageRetryAttempt,
   ]);
+
+  useEffect(() => {
+    setStageFallbackUsed(false);
+    setStageRetryAttempt(0);
+  }, [activeDocPageNo]);
 
   useEffect(() => {
     setStageSrcFailed(false);
@@ -1822,19 +2480,6 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
       if (!stageLoaded) setStageLoaded(true);
     }
   }, [stageThumbUrl, stageLoaded]);
-
-  const slideStrip = useMemo(
-    () =>
-      isMultiFrameNonPdf
-        ? normalizeSlideThumbs(
-            enriched?.slide_thumbs,
-            cleanFid,
-            mergedPageCount ?? (isPptx ? 4 : null),
-            isMultiFrameNonPdf
-          )
-        : [],
-    [isMultiFrameNonPdf, isPptx, enriched?.slide_thumbs, cleanFid, mergedPageCount]
-  );
 
   const humanSummary = useMemo(
     () =>
@@ -1900,7 +2545,10 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
     ]
   );
 
-  const hasVisibleVisualStage = Boolean(isVisualStage && stageThumbUrl && !stageSrcFailed);
+  const hasVisibleVisualStage = Boolean(
+    (isHtmlFile && htmlLiveMode && htmlLiveUrl) ||
+      (isVisualStage && stageThumbUrl && !stageSrcFailed)
+  );
 
   const mergedDocBody =
     enriched?.doc_markdown_body ?? seed?.docMarkdownBody ?? "";
@@ -2002,10 +2650,22 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
     [mergedStructuredPreview?.badges]
   );
 
-  const activePdfPageNo = selectedPageOverride ?? defaultMatchedPage ?? 1;
+  const openHtmlInBrowserTab = useCallback(() => {
+    if (htmlLiveUrl) {
+      window.open(htmlLiveUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (mergedAbsPath) {
+      void atlasApi.openAction({ target_kind: "default_app", path: mergedAbsPath });
+    }
+  }, [htmlLiveUrl, mergedAbsPath]);
 
   const openInternalAt = useCallback(
     (page?: number | null, line?: number | null) => {
+      if (isHtmlFile) {
+        openHtmlInBrowserTab();
+        return;
+      }
       dispatchOpenPaginatedPreview({
         fileId: cleanFid || null,
         name: mergedName,
@@ -2014,12 +2674,12 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
         ext: mergedExt || null,
         projectId: mergedProjectId,
         projectName: mergedProjectName,
-        initialPage: page ?? activePdfPageNo,
+        initialPage: page ?? activeDocPageNo,
         initialLine: line ?? null,
         totalPages:
           mergedSheetNames && mergedSheetNames.length > 0
             ? mergedSheetNames.length
-            : mergedPageCount,
+            : Math.max(mergedPageCount ?? 0, allDocumentPages.length) || null,
         sheetNames: mergedSheetNames,
         activeQuery: seed?.activeQuery ?? null,
         formatFamily: resolvedFormat.family,
@@ -2030,6 +2690,8 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
       });
     },
     [
+      isHtmlFile,
+      openHtmlInBrowserTab,
       cleanFid,
       mergedName,
       mergedRelPath,
@@ -2037,9 +2699,10 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
       mergedExt,
       mergedProjectId,
       mergedProjectName,
-      activePdfPageNo,
+      activeDocPageNo,
       mergedSheetNames,
       mergedPageCount,
+      allDocumentPages.length,
       seed?.activeQuery,
       resolvedFormat.family,
       isProseDoc,
@@ -2064,30 +2727,78 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
     [mergedAbsPath, mergedRelPath, cleanFid]
   );
 
-  // Non-passive native wheel listener on multi-page A4 document stage (PDF + Word/RTF/ODT!)
+  // Keyboard navigation: Escape dismisses; Left/Right/PageUp/PageDown/Home/End flips ALL 1..N pages!
+  useEffect(() => {
+    if (!snap.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        dismissUniversalPeekImmediate();
+        return;
+      }
+      if (!isPaginatedDoc || totalNavPages <= 1) return;
+      const t = e.target as HTMLElement | null;
+      if (
+        t instanceof HTMLInputElement ||
+        t instanceof HTMLTextAreaElement ||
+        t instanceof HTMLSelectElement ||
+        Boolean(t?.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === "ArrowRight" || e.key === "PageDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedPageOverride((prev) => {
+          const cur = prev ?? defaultMatchedPage ?? 1;
+          return Math.min(totalNavPages, cur + 1);
+        });
+      } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedPageOverride((prev) => {
+          const cur = prev ?? defaultMatchedPage ?? 1;
+          return Math.max(1, cur - 1);
+        });
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedPageOverride(1);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedPageOverride(totalNavPages);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [snap.open, isPaginatedDoc, totalNavPages, defaultMatchedPage]);
+
+  // Non-passive native wheel listener on EVERY multi-page document stage (PPTX, PDF, DOCX, Excel, multi-frame!)
   useEffect(() => {
     const el = stageBoxRef.current;
-    if (!snap.open || !el || !isPagedA4Doc || pdfPageStream.length <= 1) return;
+    if (!snap.open || !el || !isPaginatedDoc || totalNavPages <= 1 || htmlLiveMode) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      const maxPage = pdfPageStream[pdfPageStream.length - 1]?.page_no ?? 1;
-      const cur = activePdfPageNo;
-      const next = Math.max(1, Math.min(maxPage, cur + (e.deltaY > 0 ? 1 : -1)));
+      const cur = activeDocPageNo;
+      const next = Math.max(1, Math.min(totalNavPages, cur + (e.deltaY > 0 ? 1 : -1)));
       if (next !== cur) setSelectedPageOverride(next);
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [snap.open, isPagedA4Doc, pdfPageStream, activePdfPageNo, stageThumbUrl, stageSrcFailed]);
+  }, [snap.open, isPaginatedDoc, totalNavPages, activeDocPageNo, htmlLiveMode, stageThumbUrl, stageSrcFailed]);
 
   if (!snap.open || !seed || !snap.anchor || typeof document === "undefined") {
     return null;
   }
 
   const cardW = 384;
-  const hasPdfRailRaw = isPagedA4Doc && Boolean(cleanFid) && pdfPageStream.length > 0;
+  const hasSidePageRailRaw =
+    Boolean(cleanFid) &&
+    !isHtmlFile &&
+    (allDocumentPages.length > 1 || (isPagedA4Doc && allDocumentPages.length > 0));
   const railGap = 10;
-  const railW = 184;
+  const railW = isPptx ? 196 : 184;
   const margin = 12;
   const gap = 16;
   const vw = window.innerWidth;
@@ -2098,13 +2809,12 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
   const spaceRight = vw - anchor.right - margin;
   const spaceLeft = anchor.left - margin;
 
-  // R27 Strict Zero-Button-Overlap Docking:
+  // Strict Zero-Button-Overlap Docking:
   // 1) Try full assembly (card + side rail) strictly outside [anchor.left, anchor.right]
-  // 2) Else try cardW alone strictly outside [anchor.left, anchor.right]
+  // 2) Else try cardW alone strictly outside [anchor.left, anchor.right] (in-card scrollable horizontal filmstrip activates automatically!)
   // 3) Only for wide full-row anchors where neither side fits, dock ABOVE or BELOW the row
-  //    and keep X clear of the row's right-end [🧭][📋][🗂️][📂↗][↗] action buttons!
-  let hasPdfRail = hasPdfRailRaw && vw >= 612;
-  let totalAssemblyW = hasPdfRail ? fullAssemblyW : cardW;
+  let hasSidePageRail = hasSidePageRailRaw && vw >= 624;
+  let totalAssemblyW = hasSidePageRail ? fullAssemblyW : cardW;
   let placedSide: "left" | "right" = "right";
   let verticalDock: "above" | "below" | null = null;
   let left = margin;
@@ -2121,17 +2831,17 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
   };
 
   let horiz = tryHorizontalDock(totalAssemblyW);
-  if (!horiz && hasPdfRail) {
+  if (!horiz && hasSidePageRail) {
     const cardOnlyHoriz = tryHorizontalDock(cardW);
     if (cardOnlyHoriz) {
-      hasPdfRail = false;
+      hasSidePageRail = false;
       totalAssemblyW = cardW;
       horiz = cardOnlyHoriz;
     }
   }
 
   const maxAllowedH = Math.max(260, vh - margin * 2);
-  const effectiveAssemblyH = hasPdfRail
+  const effectiveAssemblyH = hasSidePageRail
     ? Math.max(cardHeight, Math.min(480, maxAllowedH))
     : cardHeight;
 
@@ -2265,18 +2975,62 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
         )}
       </div>
 
-      {/* STAGE A: Large High-Clarity Visual Preview Stage (360×240 object-contain) */}
-      {hasVisibleVisualStage && stageThumbUrl && (
+      {/* STAGE A: High-Clarity Visual & Real Web HTML Preview Stage */}
+      {hasVisibleVisualStage && (
         <div className="space-y-1.5">
+          {isHtmlFile && htmlLiveMode && htmlLiveUrl ? (
+            <div
+              data-peek-html-live="true"
+              className="relative w-full rounded-[10px] overflow-hidden border border-[var(--atlas-accent)] bg-white [.dark_&]:bg-[var(--atlas-surface-elevated)] shadow-2xs"
+            >
+              <iframe
+                title={mergedName || "网页交互预览"}
+                src={htmlLiveUrl}
+                sandbox="allow-scripts allow-same-origin allow-downloads allow-popups"
+                className="block w-full aspect-[16/10] bg-white border-0"
+              />
+              <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-label="返回网页截图"
+                  title="返回网页截图"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setHtmlLiveMode(false);
+                  }}
+                  className="w-6 h-6 rounded-md bg-slate-950/88 text-slate-100 border border-white/15 hover:border-[var(--atlas-accent)] hover:text-teal-300 flex items-center justify-center shadow-sm transition-colors"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="在新标签页打开"
+                  title="在新标签页打开"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openHtmlInBrowserTab();
+                  }}
+                  className="w-6 h-6 rounded-md bg-slate-950/88 text-teal-200 border border-teal-400/40 hover:bg-teal-400 hover:text-slate-950 flex items-center justify-center shadow-sm transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : stageThumbUrl ? (
           <div
             ref={stageBoxRef}
             data-ctrl-wheel-pageturn={
-              isPagedA4Doc && pdfPageStream.length > 1 ? "true" : undefined
+              isPaginatedDoc && totalNavPages > 1 ? "true" : undefined
             }
+            data-peek-html-stage={isHtmlFile ? "true" : undefined}
             onClick={(e) => {
               e.stopPropagation();
+              if (isHtmlFile) {
+                openHtmlInBrowserTab();
+                return;
+              }
               if (e.ctrlKey || e.metaKey) {
-                openExternalAt(isPaginatedDoc ? activePdfPageNo : undefined);
+                openExternalAt(isPaginatedDoc ? activeDocPageNo : undefined);
                 return;
               }
               if (e.shiftKey) {
@@ -2290,7 +3044,7 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
                 return;
               }
               if ((isPaginatedDoc || isVisualStage) && (cleanFid || mergedRelPath || mergedAbsPath)) {
-                openInternalAt(isPaginatedDoc ? activePdfPageNo : 1);
+                openInternalAt(isPaginatedDoc ? activeDocPageNo : 1);
                 return;
               }
               dispatchAtlasFolderJump({
@@ -2313,13 +3067,15 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
                 }
               });
             }}
-            className={`group/peekstage relative w-fit max-w-full mx-auto rounded-[10px] overflow-hidden overscroll-contain bg-white dark:bg-[var(--atlas-surface-elevated)] flex items-center justify-center border border-[var(--atlas-border-strong)] hover:border-[var(--atlas-accent)] cursor-pointer transition-colors shadow-2xs ${
+            className={`group/peekstage relative mx-auto rounded-[10px] overflow-hidden overscroll-contain bg-white [.dark_&]:bg-[var(--atlas-surface-elevated)] flex items-center justify-center border border-[var(--atlas-border-strong)] hover:border-[var(--atlas-accent)] cursor-pointer transition-colors shadow-2xs ${
+              isHtmlFile ? "w-full" : "w-fit max-w-full"
+            } ${
               !stageLoaded ? "min-w-[240px] min-h-[120px]" : "min-w-[216px]"
             }`}
           >
             {!stageLoaded && (
               <div className="absolute inset-0 bg-[var(--atlas-surface-elevated)] animate-pulse flex items-center justify-center text-[11px] text-[var(--atlas-ink-muted)]">
-                高清预览解码中…
+                {isHtmlFile ? "网页预览加载中…" : "预览加载中…"}
               </div>
             )}
             <img
@@ -2332,6 +3088,21 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
                 setStageLoaded(true);
               }}
               onError={() => {
+                if (isHtmlFile && htmlPreviewIdx + 1 < htmlPreviewCandidates.length) {
+                  setHtmlPreviewIdx((idx) => idx + 1);
+                  setStageRetryAttempt(0);
+                  setStageLoaded(false);
+                  return;
+                }
+                if (
+                  activeDocPageObj?.fallback_thumb_url &&
+                  !stageFallbackUsed &&
+                  activeDocPageObj.fallback_thumb_url !== stageThumbUrl
+                ) {
+                  setStageFallbackUsed(true);
+                  setStageLoaded(false);
+                  return;
+                }
                 if (stageRetryAttempt < 1) {
                   window.setTimeout(() => {
                     setStageRetryAttempt(1);
@@ -2341,74 +3112,137 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
                   setStageSrcFailed(true);
                 }
               }}
-              className={`block w-auto h-auto max-w-[356px] max-h-[308px] bg-white transition-opacity duration-100 ${
-                stageLoaded ? "opacity-100" : "opacity-0"
-              }`}
+              className={`block bg-white transition-opacity duration-100 ${
+                isHtmlFile
+                  ? "w-full h-auto max-h-[308px] object-contain"
+                  : "w-auto h-auto max-w-[356px] max-h-[308px]"
+              } ${stageLoaded ? "opacity-100" : "opacity-0"}`}
             />
 
-            {/* Stage Overlay Context Pill + Bottom-Right Quick Action Chips */}
+            {/* Stage Overlay Context Pill + Quick Controls */}
             <div className="pointer-events-none absolute left-2 bottom-2 right-2 flex items-center justify-between gap-1.5">
-              <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-medium bg-slate-950/82 text-slate-100 border border-white/12 backdrop-blur-xs whitespace-nowrap shrink-0">
-                {isPdf
-                  ? matchedPageSet.has(activePdfPageNo)
-                    ? `PDF · ${activePdfPageNo} 页 · 命中`
-                    : `PDF · ${activePdfPageNo}${mergedPageCount ? `/${mergedPageCount}` : ""} 页`
-                  : isPagedOfficeDoc
-                    ? (() => {
-                        const docTag =
-                          mergedExt === ".docx"
-                            ? "DOCX"
-                            : mergedExt === ".rtf"
-                              ? "RTF"
-                              : mergedExt === ".odt"
-                                ? "ODT"
-                                : "DOC";
-                        return matchedPageSet.has(activePdfPageNo)
-                          ? `${docTag} · ${activePdfPageNo} 页 · 命中`
-                          : `${docTag} · ${activePdfPageNo}${
-                              mergedPageCount ? `/${mergedPageCount}` : ""
-                            } 页`;
-                      })()
-                    : isExcel && mergedSheetNames && mergedSheetNames[activePdfPageNo - 1]
-                      ? `表 ${activePdfPageNo}: ${mergedSheetNames[activePdfPageNo - 1]}`
-                      : isPptx
-                        ? `PPT · Slide #${activePdfPageNo}`
-                        : isPaginatedDoc
-                          ? `${resolvedFormat.shortTag} · #${activePdfPageNo}`
-                          : resolvedFormat.shortTag}
-              </span>
-
-              <div className="pointer-events-auto inline-flex items-center gap-1 opacity-0 group-hover/peekstage:opacity-100 transition-opacity">
-                {!isPaginatedDoc && (cleanFid || mergedRelPath || mergedAbsPath) && (
+              <div className="pointer-events-auto inline-flex items-center gap-0.5 rounded-md bg-slate-950/84 text-slate-100 border border-white/12 backdrop-blur-xs px-1.5 py-0.5 text-[10px] font-mono font-medium whitespace-nowrap shrink-0">
+                {isPaginatedDoc && totalNavPages > 1 && (
                   <button
                     type="button"
-                    title="打开高清大图预览（支持滚轮缩放与拖拽）"
+                    aria-label="上一页"
+                    title="上一页"
+                    disabled={activeDocPageNo <= 1}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedPageOverride(Math.max(1, activeDocPageNo - 1));
+                    }}
+                    className="p-0.5 rounded hover:text-teal-300 disabled:opacity-35 transition-colors"
+                  >
+                    <ChevronLeft className="w-3 h-3" />
+                  </button>
+                )}
+                <span className="px-0.5 tabular-nums">
+                  {isHtmlFile
+                    ? "HTML 网页"
+                    : isPdf
+                      ? matchedPageSet.has(activeDocPageNo)
+                        ? `PDF · ${formatPageCode(activeDocPageNo, totalNavPages)} / ${totalNavPages} · 命中`
+                        : `PDF · ${formatPageCode(activeDocPageNo, totalNavPages)} / ${totalNavPages}`
+                      : isPagedOfficeDoc
+                        ? (() => {
+                            const docTag =
+                              mergedExt === ".docx"
+                                ? "DOCX"
+                                : mergedExt === ".rtf"
+                                  ? "RTF"
+                                  : mergedExt === ".odt"
+                                    ? "ODT"
+                                    : "DOC";
+                            return matchedPageSet.has(activeDocPageNo)
+                              ? `${docTag} · ${formatPageCode(activeDocPageNo, totalNavPages)} / ${totalNavPages} · 命中`
+                              : `${docTag} · ${formatPageCode(activeDocPageNo, totalNavPages)} / ${totalNavPages}`;
+                          })()
+                        : isExcel && mergedSheetNames && mergedSheetNames[activeDocPageNo - 1]
+                          ? `表 ${activeDocPageNo}/${totalNavPages}: ${mergedSheetNames[activeDocPageNo - 1]}`
+                          : isPptx
+                            ? `PPT · ${formatPageCode(activeDocPageNo, totalNavPages)} / ${totalNavPages}`
+                            : isPaginatedDoc
+                              ? `${resolvedFormat.shortTag} · ${formatPageCode(activeDocPageNo, totalNavPages)} / ${totalNavPages}`
+                              : resolvedFormat.shortTag}
+                </span>
+                {isPaginatedDoc && totalNavPages > 1 && (
+                  <button
+                    type="button"
+                    aria-label="下一页"
+                    title="下一页"
+                    disabled={activeDocPageNo >= totalNavPages}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedPageOverride(Math.min(totalNavPages, activeDocPageNo + 1));
+                    }}
+                    className="p-0.5 rounded hover:text-teal-300 disabled:opacity-35 transition-colors"
+                  >
+                    <ChevronRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className="pointer-events-auto inline-flex items-center gap-1 opacity-0 group-hover/peekstage:opacity-100 focus-within:opacity-100 transition-opacity">
+                {isHtmlFile && htmlLiveUrl && (
+                  <button
+                    type="button"
+                    aria-label="实时交互预览"
+                    title="在当前卡片中实时交互预览"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setHtmlLiveMode(true);
+                    }}
+                    className="w-6 h-6 rounded-md bg-slate-950/90 text-teal-200 border border-teal-400/45 hover:bg-teal-400 hover:text-slate-950 flex items-center justify-center shadow-sm transition-colors"
+                  >
+                    <Play className="w-3 h-3" />
+                  </button>
+                )}
+                {isHtmlFile && (
+                  <button
+                    type="button"
+                    aria-label="在新标签页打开"
+                    title="在浏览器新标签页打开"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openHtmlInBrowserTab();
+                    }}
+                    className="w-6 h-6 rounded-md bg-slate-950/90 text-amber-200 border border-amber-400/45 hover:bg-amber-400 hover:text-slate-950 flex items-center justify-center shadow-sm transition-colors"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                  </button>
+                )}
+                {!isPaginatedDoc && !isHtmlFile && (cleanFid || mergedRelPath || mergedAbsPath) && (
+                  <button
+                    type="button"
+                    aria-label="查看大图"
+                    title="查看大图"
                     onClick={(e) => {
                       e.stopPropagation();
                       openInternalAt(1);
                     }}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-slate-950/90 text-amber-200 border border-amber-400/45 hover:bg-amber-400 hover:text-slate-950 shadow-sm"
+                    className="w-6 h-6 rounded-md bg-slate-950/90 text-amber-200 border border-amber-400/45 hover:bg-amber-400 hover:text-slate-950 flex items-center justify-center shadow-sm transition-colors"
                   >
                     <ZoomIn className="w-3 h-3" />
-                    <span>查看大图</span>
                   </button>
                 )}
                 {isPaginatedDoc && (
                   <button
                     type="button"
-                    title={`外部程序直接跳转到第 ${activePdfPageNo} 页`}
+                    aria-label={`外部打开第 ${activeDocPageNo} 页`}
+                    title={`外部打开第 ${activeDocPageNo} 页`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      openExternalAt(activePdfPageNo);
+                      openExternalAt(activeDocPageNo);
                     }}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-slate-950/90 text-amber-200 border border-amber-400/45 hover:bg-amber-400 hover:text-slate-950 shadow-sm"
+                    className="w-6 h-6 rounded-md bg-slate-950/90 text-amber-200 border border-amber-400/45 hover:bg-amber-400 hover:text-slate-950 flex items-center justify-center shadow-sm transition-colors"
                   >
                     <ArrowUpRight className="w-3 h-3" />
-                    <span>外部跳至此页</span>
                   </button>
                 )}
                 <button
                   type="button"
+                  aria-label="在面板文件夹中打开"
                   title="在面板文件夹中打开"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -2421,20 +3255,21 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
                       projectId: mergedProjectId,
                     });
                   }}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-slate-950/88 text-teal-200 border border-teal-400/40 hover:bg-teal-500 hover:text-slate-950 shadow-sm"
+                  className="w-6 h-6 rounded-md bg-slate-950/88 text-teal-200 border border-teal-400/40 hover:bg-teal-500 hover:text-slate-950 flex items-center justify-center shadow-sm transition-colors"
                 >
                   <FolderTree className="w-3 h-3" />
                 </button>
               </div>
             </div>
           </div>
+          ) : null}
 
           {/* Excel Multi-Sheet Interactive Strip (`Sheet 1..K`: hover previews, click opens internal sheet, ↗ opens external!) */}
           {isExcel && mergedSheetNames && mergedSheetNames.length > 1 && (
             <div className="flex items-center gap-1 overflow-x-auto atlas-thin-scroll pb-0.5">
               {mergedSheetNames.map((sName, idx) => {
                 const sNo = idx + 1;
-                const active = activePdfPageNo === sNo;
+                const active = activeDocPageNo === sNo;
                 return (
                   <div
                     key={`${sName}-${sNo}`}
@@ -2477,77 +3312,22 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
             </div>
           )}
 
-          {/* PPTX / Multi-Frame Mini Horizontal Strip (First 4 Slides/Frames: click internal jump, ↗ external jump!) */}
-          {slideStrip.length > 1 && (
-            <div className="grid grid-cols-4 gap-1.5">
-              {slideStrip.map((sl) => {
-                const isSelectedSlide =
-                  (selectedPageOverride ?? defaultMatchedPage ?? 1) === sl.slide_no;
-                return (
-                  <div
-                    key={sl.slide_no}
-                    onMouseEnter={() => setSelectedPageOverride(sl.slide_no)}
-                    className={`group/slstrip relative rounded-[6px] overflow-hidden border transition-all bg-white dark:bg-[var(--atlas-surface-elevated)] ${
-                      isSelectedSlide
-                        ? "border-[var(--atlas-accent)] ring-1 ring-[var(--atlas-accent)]"
-                        : "border-[var(--atlas-border)] opacity-85 hover:opacity-100"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (e.ctrlKey || e.metaKey) {
-                          openExternalAt(
-                            sl.slide_no,
-                            null,
-                            isPptx ? `Slide #${sl.slide_no}` : `第 ${sl.slide_no} 页`
-                          );
-                          return;
-                        }
-                        openInternalAt(sl.slide_no);
-                      }}
-                      className="w-full block"
-                      title={
-                        sl.title
-                          ? `点击内部跳转到 #${sl.slide_no}: ${sl.title}`
-                          : `点击内部跳转到第 ${sl.slide_no} 页`
-                      }
-                    >
-                      <img
-                        src={sl.thumb_url}
-                        alt={`Page ${sl.slide_no}`}
-                        decoding="async"
-                        loading="lazy"
-                        className="block w-full h-auto max-h-[60px] object-cover bg-white"
-                        onError={(e) => {
-                          (e.currentTarget as HTMLImageElement).style.opacity = "0.15";
-                        }}
-                      />
-                      <span className="pointer-events-none absolute left-1 bottom-0.5 px-1 rounded text-[8.5px] font-mono bg-slate-950/80 text-white">
-                        #{sl.slide_no}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`外部打开第 ${sl.slide_no} 页`}
-                      title={`外部程序直接打开第 ${sl.slide_no} 页`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openExternalAt(
-                          sl.slide_no,
-                          null,
-                          isPptx ? `Slide #${sl.slide_no}` : `第 ${sl.slide_no} 页`
-                        );
-                      }}
-                      className="absolute top-0.5 right-0.5 w-4 h-4 rounded bg-slate-950/85 text-teal-200 flex items-center justify-center opacity-0 group-hover/slstrip:opacity-100 hover:bg-teal-400 hover:text-slate-950 transition-opacity"
-                    >
-                      <ArrowUpRight className="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
+          {/* Unlimited Scrollable Horizontal Filmstrip (Automatic when side rail doesn't fit — ALL 1..N pages!) */}
+          {!hasSidePageRail && allDocumentPages.length > 1 && (
+            <InlineHorizontalPageFilmstrip
+              fileId={cleanFid}
+              pages={allDocumentPages}
+              totalPageCount={totalNavPages}
+              isSlideAspect={isPptx}
+              activePageNo={activeDocPageNo}
+              matchedPageSet={matchedPageSet}
+              onSelectPage={(pNo) => setSelectedPageOverride(pNo)}
+              onOpenInternalPage={(pNo) => openInternalAt(pNo)}
+              onOpenExternalPage={(pNo) =>
+                openExternalAt(pNo, null, isPptx ? `Slide #${pNo}` : `第 ${pNo} 页`)
+              }
+              onOutOfRangeError={handleOutOfRangeDocPage}
+            />
           )}
 
           {/* Optional Compact Structured Badges alongside Visual Stage */}
@@ -2563,6 +3343,39 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* HTML Fallback Action Bar when screenshot unavailable and prose/info stage renders */}
+      {isHtmlFile && !hasVisibleVisualStage && (htmlLiveUrl || mergedAbsPath) && (
+        <div className="rounded-[9px] border border-[var(--atlas-border-strong)]/70 bg-[var(--atlas-surface-elevated)]/75 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+          <span className="inline-flex items-center gap-1.5 text-[var(--atlas-ink-secondary)] truncate">
+            <Globe className="w-3.5 h-3.5 text-[var(--atlas-accent)] shrink-0" />
+            <span className="truncate">HTML 网页文件</span>
+          </span>
+          <div className="inline-flex items-center gap-1 shrink-0">
+            {htmlLiveUrl && (
+              <IconActionBtn
+                size="xs"
+                tone="accent"
+                icon={<Play className="w-3 h-3" />}
+                label="实时交互预览"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHtmlLiveMode(true);
+                }}
+              />
+            )}
+            <IconActionBtn
+              size="xs"
+              icon={<ExternalLink className="w-3 h-3" />}
+              label="在新标签页打开"
+              onClick={(e) => {
+                e.stopPropagation();
+                openHtmlInBrowserTab();
+              }}
+            />
+          </div>
         </div>
       )}
 
@@ -2807,7 +3620,7 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                      <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-amber-500/18 text-amber-800 dark:text-amber-300 border border-amber-500/35 shrink-0">
+                      <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-amber-500/18 text-amber-800 [.dark_&]:text-amber-300 border border-amber-500/35 shrink-0">
                         [{loc.label}]
                       </span>
                       {excerpt ? (
@@ -2864,8 +3677,8 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
               <span>{formatNumber(mergedLineCount)} 行</span>
             ) : mergedSheetNames && mergedSheetNames.length > 0 ? (
               <span>{mergedSheetNames.length} 张表</span>
-            ) : mergedPageCount && mergedPageCount > 0 && resolvedFormat.isPaginated ? (
-              <span>{mergedPageCount} 页</span>
+            ) : (totalNavPages > 1 || (mergedPageCount && mergedPageCount > 0)) && resolvedFormat.isPaginated ? (
+              <span>{Math.max(mergedPageCount ?? 0, totalNavPages)} 页</span>
             ) : null}
           </div>
 
@@ -2901,21 +3714,24 @@ export function UniversalFilePeek({ theme = "light" }: { theme?: ThemeMode }) {
       </div>
       </div>
 
-      {/* Frameless Dual-Edge Luminous Scrollable PDF Page-Peek Rail (P01 .. Pn, just like PPT Slide-Peek Rail!) */}
-      {hasPdfRail && (
-        <FramelessPdfPagePeekRail
+      {/* Frameless Dual-Edge Luminous Scrollable Document Page-Peek Rail (ALL 1..N pages for PPTX/PDF/DOCX!) */}
+      {hasSidePageRail && (
+        <FramelessDocPagePeekRail
           fileId={cleanFid}
-          pages={pdfPageStream}
-          totalPageCount={mergedPageCount}
-          activePageNo={activePdfPageNo}
+          pages={allDocumentPages}
+          totalPageCount={totalNavPages}
+          isSlideAspect={isPptx}
+          activePageNo={activeDocPageNo}
           matchedPageSet={matchedPageSet}
           autoScrollPageNo={selectedPageOverride ?? firstMatchedPageNo}
           isDark={isDark}
           maxHeightPx={maxAllowedH}
-          onHoverPage={(pNo) => setSelectedPageOverride(pNo)}
+          onSelectPage={(pNo) => setSelectedPageOverride(pNo)}
           onOpenInternalPage={(pNo) => openInternalAt(pNo)}
-          onOpenExternalPage={(pNo) => openExternalAt(pNo, null, `第 ${pNo} 页`)}
-          onOutOfRangeError={handleOutOfRangePdfPage}
+          onOpenExternalPage={(pNo) =>
+            openExternalAt(pNo, null, isPptx ? `Slide #${pNo}` : `第 ${pNo} 页`)
+          }
+          onOutOfRangeError={handleOutOfRangeDocPage}
         />
       )}
     </div>,

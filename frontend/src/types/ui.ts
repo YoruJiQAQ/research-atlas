@@ -414,6 +414,12 @@ export interface FilePeekResponse {
   is_canonical?: boolean;
   human_summary?: string | null;
   one_line_abstract?: string | null;
+  web_app_id?: string | null;
+  web_app_serve_url?: string | null;
+  web_app_preview_url?: string | null;
+  serve_url?: string | null;
+  html_preview_url?: string | null;
+  html_serve_url?: string | null;
   thumb_url?: string | null;
   preview_kind?:
     | "image"
@@ -516,6 +522,8 @@ export interface StructureCardItem {
     | "binary"
     | string
     | null;
+  page_count?: number | null;
+  slide_count?: number | null;
   media_id?: string | null;
   is_target?: boolean;
   popped_from_stack?: string | null;

@@ -777,6 +777,7 @@ interface SpatialFreestandingVisualNode {
   isUserConfirmed: boolean;
   decisionNote?: string | null;
   card?: StructureCardItem;
+  pageCount?: number | null;
   w: number;
   h: number;
   compact: SpatialCoords;
@@ -1926,7 +1927,7 @@ function buildSpatialTopology(
           relPath: kr.rel_path,
           deliverableRole: kr.deliverable_role,
         });
-        const thumb960 =
+        const rawThumb960 =
           resolveFileThumbUrl({
             thumbUrl: kr.thumb_url,
             fileId: kr.file_id,
@@ -1934,7 +1935,14 @@ function buildSpatialTopology(
             ext: kr.ext,
             name: kr.name,
             width: 960,
-          }) || "";
+          }) ||
+          ((ext === ".html" || ext === ".htm") && kr.file_id
+            ? `/api/files/${encodeURIComponent(kr.file_id)}/thumb?w=960&v=7`
+            : "");
+        const thumb960 =
+          (ext === ".html" || ext === ".htm") && rawThumb960.includes("/thumb")
+            ? rawThumb960.replace(/([?&])v=\d+/i, "$1v=7")
+            : rawThumb960;
         const krIso = pickIsoFromRecord(kr);
         const krDateLabel = formatDateWithRelative(krIso, {
           dateYmd: kr.date_ymd,
@@ -1961,6 +1969,8 @@ function buildSpatialTopology(
           is_user_confirmed: Boolean(kr.is_user_confirmed),
           decision_note: kr.decision_note ?? null,
           preview_kind: kr.preview_kind ?? null,
+          page_count: kr.page_count ?? kr.slide_count ?? null,
+          slide_count: kr.slide_count ?? null,
           media_id: kr.media_id ?? null,
           is_target: Boolean(kr.is_target || (targetFileId && kr.file_id === targetFileId)),
         };
@@ -2004,6 +2014,7 @@ function buildSpatialTopology(
           isUserConfirmed: Boolean(kr.is_user_confirmed),
           decisionNote: kr.decision_note ?? null,
           card: cardFromKr,
+          pageCount: kr.page_count ?? kr.slide_count ?? null,
         };
       })
       .filter((v) => Boolean(v.thumbUrl480))
@@ -2420,6 +2431,7 @@ const SpatialPillCard = memo(function SpatialPillCard({
           humanSummary: c.human_summary,
           oneLineAbstract: c.one_line_abstract,
           thumbUrl: node.thumbUrl || c.thumb_url,
+          pageCount: c.page_count ?? c.slide_count ?? null,
           roleBadge: c.role_badge,
           deliverableRole: c.deliverable_role,
         },
@@ -2653,6 +2665,7 @@ const CurlyStackClusterBadge = memo(function CurlyStackClusterBadge({
             projectName,
             humanSummary: c.human_summary,
             thumbUrl: c.thumb_url,
+            pageCount: c.page_count ?? c.slide_count ?? null,
           },
           elRef.current,
           { immediate: true }
@@ -2724,6 +2737,7 @@ const CurlyStackClusterBadge = memo(function CurlyStackClusterBadge({
               projectName,
               humanSummary: activeCard.human_summary,
               thumbUrl: activeCard.thumb_url,
+              pageCount: activeCard.page_count ?? activeCard.slide_count ?? null,
             },
             e.currentTarget
           );
@@ -3044,6 +3058,7 @@ const FoldedStackListPopover = memo(function FoldedStackListPopover({
                       projectName,
                       humanSummary: summary,
                       thumbUrl: thumb || c.thumb_url,
+                      pageCount: c.page_count ?? c.slide_count ?? null,
                       roleBadge: c.role_badge,
                       deliverableRole: c.deliverable_role,
                     },
@@ -3204,6 +3219,7 @@ const FreestandingVisualStageCard = memo(function FreestandingVisualStageCard({
             projectName,
             humanSummary: vis.summary,
             thumbUrl: vis.thumbUrl480,
+            pageCount: vis.pageCount ?? vis.card?.page_count ?? vis.card?.slide_count ?? null,
           },
           e.currentTarget
         );
@@ -4322,6 +4338,8 @@ export function ProjectStructurePopover({
           human_summary: kr.human_summary,
           thumb_url: kr.thumb_url,
           preview_kind: kr.preview_kind,
+          page_count: kr.page_count ?? kr.slide_count ?? null,
+          slide_count: kr.slide_count ?? null,
           media_id: kr.media_id,
           role_badge: kr.role_badge,
           deliverable_role: kr.deliverable_role,
@@ -5034,6 +5052,7 @@ export function ProjectStructurePopover({
                               projectName: item.project_label || projName,
                               humanSummary: item.summary ?? matchedCard?.human_summary ?? null,
                               thumbUrl: item.thumb_url ?? matchedCard?.thumb_url ?? null,
+                              pageCount: matchedCard?.page_count ?? matchedCard?.slide_count ?? null,
                             },
                             e.currentTarget
                           );

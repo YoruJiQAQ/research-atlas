@@ -126,6 +126,18 @@ function normalizeStacks(webApps?: ProjectWebAppsResponse): WebAppStack[] {
   }));
 }
 
+/** Extract concise variant label when stacked versions share a common base title (e.g. `·真实计数模式`). */
+function extractVariantSuffix(stackTitle: string, versionTitle: string): string | null {
+  const base = (stackTitle || "").trim();
+  const full = (versionTitle || "").trim();
+  if (!base || !full || full === base) return null;
+  if (full.startsWith(base)) {
+    const rest = full.slice(base.length).replace(/^[\s·\-—_:：()（）【】[\]]+/, "").replace(/[)）】\]]+$/, "").trim();
+    if (rest) return rest;
+  }
+  return null;
+}
+
 /* ---------------------------------------------------------------------------
  * Multi-Version Comparison Shelf (Spring Fan-Out Drawer under Card / List Row)
  * --------------------------------------------------------------------------- */
@@ -133,20 +145,24 @@ function VersionShelf({
   stack,
   activeIdx,
   previewNonce,
-  busyPromoteId,
+  busyActionId,
   onSelectPreviewIdx,
   onOpenVersion,
   onPromoteCanonical,
+  onTogglePin,
+  onToggleHidden,
   onOpenCurate,
   onOpenAction,
 }: {
   stack: WebAppStack;
   activeIdx: number;
   previewNonce: number;
-  busyPromoteId: string | null;
+  busyActionId: string | null;
   onSelectPreviewIdx: (idx: number) => void;
   onOpenVersion: (app: ProjectWebAppItem) => void;
   onPromoteCanonical: (app: ProjectWebAppItem) => Promise<void>;
+  onTogglePin: (app: ProjectWebAppItem) => Promise<void>;
+  onToggleHidden: (app: ProjectWebAppItem) => Promise<void>;
   onOpenCurate: (app: ProjectWebAppItem, rect: DOMRect) => void;
   onOpenAction: (kind: OpenActionKind, payload: { path?: string }) => void;
 }) {
@@ -172,7 +188,8 @@ function VersionShelf({
         {versions.map((ver, idx) => {
           const isCurrent = idx === activeIdx;
           const vNum = versions.length - idx;
-          const isPromoting = busyPromoteId === ver.id;
+          const isBusy = busyActionId === ver.id;
+          const variantTag = extractVariantSuffix(stack.stack_title, ver.title);
           return (
             <motion.div
               key={ver.id}
@@ -200,16 +217,16 @@ function VersionShelf({
                       v{vNum}
                     </span>
                     <span className="text-xs font-medium text-[var(--atlas-ink)] truncate">
-                      {ver.title}
+                      {variantTag ? `· ${variantTag}` : ver.title}
                     </span>
                     {ver.is_canonical && (
-                      <span className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
+                      <span className="text-[10px] font-medium text-emerald-600 [.dark_&]:text-emerald-400 shrink-0">
                         · 定稿
                       </span>
                     )}
                     {ver.is_hidden && (
-                      <span className="text-[10px] text-amber-600 dark:text-amber-300 shrink-0">
-                        · 已收起
+                      <span className="text-[10px] text-amber-600 [.dark_&]:text-amber-300 shrink-0">
+                        · 已移出
                       </span>
                     )}
                   </div>
@@ -227,16 +244,38 @@ function VersionShelf({
                 {!ver.is_canonical && (
                   <button
                     type="button"
-                    disabled={isPromoting}
+                    disabled={isBusy}
                     onClick={(e) => {
                       e.stopPropagation();
                       void onPromoteCanonical(ver);
                     }}
-                    className="px-2 py-1 rounded-[6px] border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[10.5px] text-[var(--atlas-ink-secondary)] hover:border-emerald-500/60 hover:text-emerald-600 dark:hover:text-emerald-300 transition-colors disabled:opacity-50"
+                    className="px-2 py-1 rounded-[6px] border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[10.5px] text-[var(--atlas-ink-secondary)] hover:border-emerald-500/60 hover:text-emerald-600 [.dark_&]:hover:text-emerald-300 transition-colors disabled:opacity-50"
                   >
-                    {isPromoting ? "处理中" : "设为定稿"}
+                    {isBusy ? "处理中" : "设为定稿"}
                   </button>
                 )}
+                <IconActionBtn
+                  size="xs"
+                  active={Boolean(ver.is_pinned)}
+                  tone="accent"
+                  disabled={isBusy}
+                  icon={<Pin className="w-3 h-3" />}
+                  label={ver.is_pinned ? "取消置顶" : "置顶应用"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void onTogglePin(ver);
+                  }}
+                />
+                <IconActionBtn
+                  size="xs"
+                  disabled={isBusy}
+                  icon={ver.is_hidden ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                  label={ver.is_hidden ? "恢复到应用页" : "移出应用页"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void onToggleHidden(ver);
+                  }}
+                />
                 <IconActionBtn
                   size="xs"
                   icon={<SlidersHorizontal className="w-3 h-3" />}
@@ -271,12 +310,14 @@ function WebAppStackCard({
   stack,
   showProjectHeader,
   previewNonce,
-  busyPromoteId,
+  busyActionId,
   onHoverEnter,
   onHoverLeave,
   onDismissPeek,
   onOpenViewer,
   onPromoteCanonical,
+  onTogglePin,
+  onToggleHidden,
   onOpenCurate,
   onOpenProject,
   onJumpSession,
@@ -286,12 +327,14 @@ function WebAppStackCard({
   stack: WebAppStack;
   showProjectHeader: boolean;
   previewNonce: number;
-  busyPromoteId: string | null;
+  busyActionId: string | null;
   onHoverEnter: (stack: WebAppStack, app: ProjectWebAppItem, el: HTMLElement) => void;
   onHoverLeave: () => void;
   onDismissPeek: () => void;
   onOpenViewer: (stack: WebAppStack, app: ProjectWebAppItem) => void;
   onPromoteCanonical: (app: ProjectWebAppItem) => Promise<void>;
+  onTogglePin: (app: ProjectWebAppItem) => Promise<void>;
+  onToggleHidden: (app: ProjectWebAppItem) => Promise<void>;
   onOpenCurate: (app: ProjectWebAppItem, rect: DOMRect) => void;
   onOpenProject: (projectId: string) => void;
   onJumpSession: (sessionId: string) => void;
@@ -310,6 +353,7 @@ function WebAppStackCard({
   const safeIdx = Math.max(0, Math.min(versions.length - 1, verIdx));
   const activeApp = versions[safeIdx] ?? stack.primary_app;
   const isStacked = stack.version_count > 1 || versions.length > 1;
+  const isBusy = busyActionId === activeApp.id;
   const accentColor = activeApp.project_color || stack.project_color || "var(--atlas-accent)";
   const shape = resolveWebAppShape(
     activeApp.project_shape || stack.project_shape,
@@ -321,14 +365,24 @@ function WebAppStackCard({
   const createdDisplay = formatDateTime(activeApp.created_at || stack.earliest_created_at || activeApp.mtime_iso);
   const updatedRel = formatRelativeTime(activeApp.updated_at || stack.latest_updated_at || activeApp.mtime_iso);
 
-  // Single persistent status indicator (<= 1 per card per cognitive declutter budget!)
+  // Single persistent status indicator (<= 1 per card per visual-cognitive-declutter budget!)
   const singleStatus = activeApp.is_pinned
     ? { label: "置顶", cls: "bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)]" }
     : activeApp.is_hidden
-      ? { label: "草稿", cls: "bg-amber-500/15 text-amber-700 dark:text-amber-300" }
+      ? { label: "已移出", cls: "bg-amber-500/15 text-amber-700 [.dark_&]:text-amber-300" }
       : activeApp.is_canonical || activeApp.is_verified
-        ? { label: "定稿", cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" }
+        ? { label: "定稿", cls: "bg-emerald-500/15 text-emerald-700 [.dark_&]:text-emerald-300" }
         : null;
+
+  const siblingVariantHints = useMemo(() => {
+    if (!isStacked) return [] as string[];
+    const list: string[] = [];
+    for (const v of versions) {
+      const suf = extractVariantSuffix(stack.stack_title, v.title);
+      if (suf && !list.includes(suf)) list.push(suf);
+    }
+    return list;
+  }, [isStacked, versions, stack.stack_title]);
 
   return (
     <div className="flex flex-col">
@@ -384,7 +438,48 @@ function WebAppStackCard({
           <div className="relative overflow-hidden border-b border-[var(--atlas-border)]/70">
             <WebAppPreview app={activeApp} revisionNonce={previewNonce} />
 
-            {/* Subtle Top-Right Single Status Marker or Version Counter */}
+            {/* Pure-Vector Hover Curation Buttons (`置顶应用` / `移出应用页`, tooltips only, zero badge clutter!) */}
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity"
+            >
+              <IconActionBtn
+                size="xs"
+                tooltipSide="bottom"
+                disabled={isBusy}
+                icon={<Pin className="w-3.5 h-3.5" />}
+                label={activeApp.is_pinned ? "取消置顶" : "置顶应用"}
+                onClick={() => {
+                  onDismissPeek();
+                  void onTogglePin(activeApp);
+                }}
+                className={`!w-6 !h-6 !p-0 !bg-slate-950/84 !border-white/20 shadow-sm ${
+                  activeApp.is_pinned
+                    ? "!text-teal-300 hover:!border-teal-300"
+                    : "!text-slate-100 hover:!border-teal-300 hover:!text-teal-300"
+                }`}
+              />
+              <IconActionBtn
+                size="xs"
+                tooltipSide="bottom"
+                disabled={isBusy}
+                icon={
+                  activeApp.is_hidden ? (
+                    <Eye className="w-3.5 h-3.5" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  )
+                }
+                label={activeApp.is_hidden ? "恢复到应用页" : "移出应用页"}
+                onClick={() => {
+                  onDismissPeek();
+                  void onToggleHidden(activeApp);
+                }}
+                className="!w-6 !h-6 !p-0 !bg-slate-950/84 !text-slate-100 !border-white/20 hover:!border-amber-400 hover:!text-amber-300 shadow-sm"
+              />
+            </div>
+
+            {/* Subtle Bottom-Right Version Stepper for Multi-Version Stacks */}
             {isStacked && (
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -484,7 +579,7 @@ function WebAppStackCard({
 
               {/* Quiet Version / Duplicate Hint Line */}
               {(isStacked || dupCount > 0) && (
-                <div className="flex items-center gap-2 text-[10.5px] text-[var(--atlas-ink-muted)]">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-[var(--atlas-ink-muted)]">
                   {isStacked && (
                     <button
                       type="button"
@@ -493,7 +588,7 @@ function WebAppStackCard({
                         onDismissPeek();
                         setShelfOpen((v) => !v);
                       }}
-                      className="inline-flex items-center gap-1 text-[var(--atlas-accent)] hover:underline font-medium"
+                      className="inline-flex items-center gap-1 text-[var(--atlas-accent)] hover:underline font-medium shrink-0"
                     >
                       <Layers className="w-3 h-3" />
                       <span>{versions.length} 个版本</span>
@@ -503,6 +598,12 @@ function WebAppStackCard({
                         <ChevronDown className="w-3 h-3" />
                       )}
                     </button>
+                  )}
+                  {siblingVariantHints.length > 0 && (
+                    <span className="truncate max-w-[170px]" title={siblingVariantHints.join(" · ")}>
+                      含 ·{siblingVariantHints[0]}
+                      {siblingVariantHints.length > 1 ? ` 等 ${siblingVariantHints.length} 变体` : ""}
+                    </span>
                   )}
                   {dupCount > 0 && <span>含 {dupCount} 处重复</span>}
                 </div>
@@ -617,10 +718,12 @@ function WebAppStackCard({
             stack={stack}
             activeIdx={safeIdx}
             previewNonce={previewNonce}
-            busyPromoteId={busyPromoteId}
+            busyActionId={busyActionId}
             onSelectPreviewIdx={setVerIdx}
             onOpenVersion={(ver) => onOpenViewer(stack, ver)}
             onPromoteCanonical={onPromoteCanonical}
+            onTogglePin={onTogglePin}
+            onToggleHidden={onToggleHidden}
             onOpenCurate={onOpenCurate}
             onOpenAction={onOpenAction}
           />
@@ -637,12 +740,14 @@ function WebAppStackListRow({
   stack,
   showProjectHeader,
   previewNonce,
-  busyPromoteId,
+  busyActionId,
   onHoverEnter,
   onHoverLeave,
   onDismissPeek,
   onOpenViewer,
   onPromoteCanonical,
+  onTogglePin,
+  onToggleHidden,
   onOpenCurate,
   onOpenProject,
   onJumpSession,
@@ -652,12 +757,14 @@ function WebAppStackListRow({
   stack: WebAppStack;
   showProjectHeader: boolean;
   previewNonce: number;
-  busyPromoteId: string | null;
+  busyActionId: string | null;
   onHoverEnter: (stack: WebAppStack, app: ProjectWebAppItem, el: HTMLElement) => void;
   onHoverLeave: () => void;
   onDismissPeek: () => void;
   onOpenViewer: (stack: WebAppStack, app: ProjectWebAppItem) => void;
   onPromoteCanonical: (app: ProjectWebAppItem) => Promise<void>;
+  onTogglePin: (app: ProjectWebAppItem) => Promise<void>;
+  onToggleHidden: (app: ProjectWebAppItem) => Promise<void>;
   onOpenCurate: (app: ProjectWebAppItem, rect: DOMRect) => void;
   onOpenProject: (projectId: string) => void;
   onJumpSession: (sessionId: string) => void;
@@ -675,6 +782,7 @@ function WebAppStackListRow({
   const safeIdx = Math.max(0, Math.min(versions.length - 1, verIdx));
   const activeApp = versions[safeIdx] ?? stack.primary_app;
   const isStacked = stack.version_count > 1 || versions.length > 1;
+  const isBusy = busyActionId === activeApp.id;
   const accentColor = activeApp.project_color || stack.project_color || "var(--atlas-accent)";
   const shape = resolveWebAppShape(
     activeApp.project_shape || stack.project_shape,
@@ -819,6 +927,28 @@ function WebAppStackListRow({
           )}
           <IconActionBtn
             size="xs"
+            active={Boolean(activeApp.is_pinned)}
+            tone="accent"
+            disabled={isBusy}
+            icon={<Pin className="w-3.5 h-3.5" />}
+            label={activeApp.is_pinned ? "取消置顶" : "置顶应用"}
+            onClick={() => {
+              onDismissPeek();
+              void onTogglePin(activeApp);
+            }}
+          />
+          <IconActionBtn
+            size="xs"
+            disabled={isBusy}
+            icon={activeApp.is_hidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            label={activeApp.is_hidden ? "恢复到应用页" : "移出应用页"}
+            onClick={() => {
+              onDismissPeek();
+              void onToggleHidden(activeApp);
+            }}
+          />
+          <IconActionBtn
+            size="xs"
             icon={<SlidersHorizontal className="w-3.5 h-3.5" />}
             label="管理"
             onClick={(e) => {
@@ -859,10 +989,12 @@ function WebAppStackListRow({
             stack={stack}
             activeIdx={safeIdx}
             previewNonce={previewNonce}
-            busyPromoteId={busyPromoteId}
+            busyActionId={busyActionId}
             onSelectPreviewIdx={setVerIdx}
             onOpenVersion={(ver) => onOpenViewer(stack, ver)}
             onPromoteCanonical={onPromoteCanonical}
+            onTogglePin={onTogglePin}
+            onToggleHidden={onToggleHidden}
             onOpenCurate={onOpenCurate}
             onOpenAction={onOpenAction}
           />
@@ -902,7 +1034,7 @@ export function ProjectWebAppsTab({
     app: ProjectWebAppItem;
   } | null>(null);
   const [curateTarget, setCurateTarget] = useState<WebAppCurateState | null>(null);
-  const [busyPromoteId, setBusyPromoteId] = useState<string | null>(null);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   // Hover Peek state with gentle dwell & hover bridge
   const [peekState, setPeekState] = useState<WebAppPeekState | null>(null);
@@ -1092,15 +1224,53 @@ export function ProjectWebAppsTab({
 
   const handlePromoteCanonical = useCallback(
     async (app: ProjectWebAppItem) => {
-      setBusyPromoteId(app.id);
+      setBusyActionId(app.id);
       try {
-        await atlasApi.patchAppWeb(app.id, { is_canonical: true });
+        await atlasApi.patchAppWeb(app.id, { is_canonical: true, origin: "human" });
         onNotify("success", "已设为定稿版本", app.title);
         await onRefresh();
       } catch (err) {
         onNotify("error", "设置定稿失败", err instanceof Error ? err.message : undefined);
       } finally {
-        setBusyPromoteId(null);
+        setBusyActionId(null);
+      }
+    },
+    [onNotify, onRefresh]
+  );
+
+  const handleTogglePin = useCallback(
+    async (app: ProjectWebAppItem) => {
+      setBusyActionId(app.id);
+      try {
+        const nextPinned = !app.is_pinned;
+        await atlasApi.patchAppWeb(app.id, { is_pinned: nextPinned, origin: "human" });
+        onNotify("success", nextPinned ? "已置顶应用" : "已取消置顶", app.title);
+        await onRefresh();
+      } catch (err) {
+        onNotify("error", "置顶操作失败", err instanceof Error ? err.message : undefined);
+      } finally {
+        setBusyActionId(null);
+      }
+    },
+    [onNotify, onRefresh]
+  );
+
+  const handleToggleHidden = useCallback(
+    async (app: ProjectWebAppItem) => {
+      setBusyActionId(app.id);
+      try {
+        const nextHidden = !app.is_hidden;
+        await atlasApi.patchAppWeb(app.id, { is_hidden: nextHidden, origin: "human" });
+        onNotify(
+          "success",
+          nextHidden ? "已移出应用页" : "已恢复到应用页",
+          app.title
+        );
+        await onRefresh();
+      } catch (err) {
+        onNotify("error", "更新显示状态失败", err instanceof Error ? err.message : undefined);
+      } finally {
+        setBusyActionId(null);
       }
     },
     [onNotify, onRefresh]
@@ -1121,12 +1291,14 @@ export function ProjectWebAppsTab({
               stack={st}
               showProjectHeader={showProjectHeader}
               previewNonce={previewNonce}
-              busyPromoteId={busyPromoteId}
+              busyActionId={busyActionId}
               onHoverEnter={schedulePeekOpen}
               onHoverLeave={schedulePeekClose}
               onDismissPeek={dismissPeekImmediate}
               onOpenViewer={(s, a) => setViewerState({ stack: s, app: a })}
               onPromoteCanonical={handlePromoteCanonical}
+              onTogglePin={handleTogglePin}
+              onToggleHidden={handleToggleHidden}
               onOpenCurate={(a, r) => setCurateTarget({ app: a, anchorRect: r })}
               onOpenProject={onOpenProject}
               onJumpSession={onJumpSession}
@@ -1146,12 +1318,14 @@ export function ProjectWebAppsTab({
             stack={st}
             showProjectHeader={showProjectHeader}
             previewNonce={previewNonce}
-            busyPromoteId={busyPromoteId}
+            busyActionId={busyActionId}
             onHoverEnter={schedulePeekOpen}
             onHoverLeave={schedulePeekClose}
             onDismissPeek={dismissPeekImmediate}
             onOpenViewer={(s, a) => setViewerState({ stack: s, app: a })}
             onPromoteCanonical={handlePromoteCanonical}
+            onTogglePin={handleTogglePin}
+            onToggleHidden={handleToggleHidden}
             onOpenCurate={(a, r) => setCurateTarget({ app: a, anchorRect: r })}
             onOpenProject={onOpenProject}
             onJumpSession={onJumpSession}
@@ -1228,12 +1402,12 @@ export function ProjectWebAppsTab({
             onClick={onToggleIncludeHidden}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border text-xs transition-colors ${
               includeHidden
-                ? "border-amber-500/55 bg-amber-500/12 text-amber-700 dark:text-amber-300 font-medium"
+                ? "border-amber-500/55 bg-amber-500/12 text-amber-700 [.dark_&]:text-amber-300 font-medium"
                 : "border-[var(--atlas-border-strong)] bg-[var(--atlas-surface)] text-[var(--atlas-ink-secondary)] hover:text-[var(--atlas-ink)]"
             }`}
           >
             {includeHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            <span>显示已收起草稿{hiddenCount > 0 ? ` (${hiddenCount})` : ""}</span>
+            <span>显示已移出应用{hiddenCount > 0 ? ` (${hiddenCount})` : ""}</span>
           </button>
 
           <TactileButton

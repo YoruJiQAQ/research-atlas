@@ -28,6 +28,7 @@ interface AppsHubProps {
   isActive: boolean;
   theme: ThemeMode;
   allProjects: ProjectSummary[];
+  activeGroupId?: string | null;
   optionalModules?: OptionalModulesConfig;
   onEnableComputeOps?: () => Promise<void>;
   onOpenSettings?: (tab?: SettingsTab) => void;
@@ -50,6 +51,7 @@ export function AppsHub({
   isActive,
   theme,
   allProjects,
+  activeGroupId,
   optionalModules,
   onEnableComputeOps,
   onOpenSettings,
@@ -64,7 +66,8 @@ export function AppsHub({
   const [includeHidden, setIncludeHidden] = useState(false);
   const [syncingWebApps, setSyncingWebApps] = useState(false);
   const [previewNonce, setPreviewNonce] = useState(0);
-  const prevReadyCountRef = useRef<number>(0);
+  const prevQueueSigRef = useRef<string>("");
+  const overviewSeqRef = useRef<number>(0);
 
   // Shared Runbook / Guide Markdown Reader Modal
   const [docModal, setDocModal] = useState<{
@@ -75,23 +78,30 @@ export function AppsHub({
 
   const loadOverview = useCallback(
     async (silent = false) => {
+      const seq = ++overviewSeqRef.current;
       if (!silent) setLoading(true);
       try {
-        const ov = await atlasApi.getAppsOverview({ include_hidden: includeHidden });
+        const ov = await atlasApi.getAppsOverview({
+          include_hidden: includeHidden,
+          group_id: activeGroupId && activeGroupId !== "all" ? activeGroupId : undefined,
+        });
+        if (seq !== overviewSeqRef.current) return;
         setData(ov);
 
         const nextReady = ov.web_apps?.preview_queue?.ready ?? 0;
-        if (nextReady > prevReadyCountRef.current) {
+        const nextFailed = ov.web_apps?.preview_queue?.failed ?? 0;
+        const nextSig = `${nextReady}:${nextFailed}`;
+        if (prevQueueSigRef.current && nextSig !== prevQueueSigRef.current) {
           setPreviewNonce((n) => n + 1);
         }
-        prevReadyCountRef.current = nextReady;
+        prevQueueSigRef.current = nextSig;
       } catch {
         // Retain last good snapshot across transient polling blips
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && seq === overviewSeqRef.current) setLoading(false);
       }
     },
-    [includeHidden]
+    [includeHidden, activeGroupId]
   );
 
   // Adaptive low-overhead polling: pause completely when tab is hidden; 3s while rendering previews, 15s on compute/sessions, 60s on idle web tab

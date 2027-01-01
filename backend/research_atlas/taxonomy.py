@@ -514,6 +514,12 @@ def seed_projects(
         or str(profile.get("workspace_id") or "").strip()
         or getattr(_cfg, "DEFAULT_CORPUS_WORKSPACE_ID", DEFAULT_CORPUS_WORKSPACE_ID)
     )
+    profile_default_ws = str(profile.get("workspace_id") or "").strip() or default_ws
+    existing_ws_rows = conn.execute("SELECT id, group_id FROM workspaces;").fetchall()
+    existing_ws_map: dict[str, str] = {
+        str(r["id"]): str(r["group_id"] or "") if "group_id" in r.keys() else ""
+        for r in existing_ws_rows
+    }
     now = utc_now_iso()
     count = 0
 
@@ -523,12 +529,15 @@ def seed_projects(
         if not isinstance(item, dict):
             continue
         cpid = str(item.get("project_id") or "").strip()
+        cws = str(item.get("workspace_id") or profile_default_ws).strip()
+        if workspace_id is not None and cws != workspace_id:
+            continue
         crels = [str(x).strip() for x in (item.get("rel_paths") or []) if str(x).strip()]
         if cpid and crels:
             ph = ",".join("?" for _ in crels)
             conn.execute(
                 f"DELETE FROM project_paths WHERE workspace_id = ? AND project_id = ? AND rel_path IN ({ph});",
-                (default_ws, cpid, *crels),
+                (cws, cpid, *crels),
             )
 
     # First pass: seed root projects (parent_id is None), then children so FK constraints hold.
@@ -540,7 +549,15 @@ def seed_projects(
     has_group_id = "group_id" in proj_cols
 
     for proj in ordered:
-        eff_ws = str(proj.get("workspace_id") or default_ws)
+        explicit_ws = str(proj.get("workspace_id") or "").strip()
+        eff_ws = explicit_ws or profile_default_ws
+        # When seeding for a specific workspace_id, only seed projects targeting that workspace
+        # (prevents cross-workspace binding and avoids FK errors on workspaces not yet in this DB).
+        if workspace_id is not None and eff_ws != workspace_id:
+            continue
+        if existing_ws_map and eff_ws not in existing_ws_map:
+            continue
+        eff_gid = str(proj.get("group_id") or "").strip() or existing_ws_map.get(eff_ws, "")
         if has_group_id:
             conn.execute(
                 """
@@ -560,7 +577,7 @@ def seed_projects(
                     proj["ownership"],
                     proj["status"],
                     proj["domain"],
-                    str(proj.get("group_id") or ""),
+                    eff_gid,
                     float(proj["verify_tier"]),
                     int(proj["is_pinned"]),
                     float(proj["open_loop_score"]),
@@ -570,6 +587,11 @@ def seed_projects(
                     now,
                 ),
             )
+            if eff_gid:
+                conn.execute(
+                    "UPDATE projects SET group_id = ? WHERE id = ? AND workspace_id = ? AND COALESCE(group_id, '') = '';",
+                    (eff_gid, proj["id"], eff_ws),
+                )
         else:
             conn.execute(
                 """
@@ -612,8 +634,13 @@ def seed_projects(
 
     ke_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(knowledge_edges);").fetchall()}
     has_origin = "origin" in ke_cols
+    existing_pids = {str(r[0]) for r in conn.execute("SELECT id FROM projects;").fetchall()}
 
     for src_kind, src_id, dst_kind, dst_id, edge_type, label, weight, evidence in edges:
+        if src_kind == "project" and src_id not in existing_pids:
+            continue
+        if dst_kind == "project" and dst_id not in existing_pids:
+            continue
         if has_origin:
             conn.execute(
                 """
@@ -747,6 +774,13 @@ _AUTO_DISCOVER_BLOCKED_EXACT_NAMES: frozenset[str] = frozenset(
         "exports",
         "download",
         "downloads",
+        "dl",
+        "inbox",
+        "captures",
+        "apk",
+        "imggen",
+        "android-sdk",
+        "gradle-home",
         "misc",
         "other",
         "others",
@@ -769,6 +803,13 @@ _AUTO_DISCOVER_BLOCKED_SUBSTRS: tuple[str, ...] = (
     "pdf_parse",
     "parsed_pdf",
     "ocr_output",
+    "cleanup-backup",
+    "-test-out",
+    "_test_out",
+    "-src-check",
+    "_src_check",
+    "tm-payload-",
+    "tm-restore-",
     "参考文献",
     "参考资料",
     "参考论文",
@@ -782,7 +823,11 @@ _AUTO_DISCOVER_BLOCKED_SUBSTRS: tuple[str, ...] = (
 _RE_AUTO_DISCOVER_TEMP_NAME = re.compile(
     r"^(?:_?tmp(?:[_\-\s].*)?|_?temp(?:[_\-\s].*)?|scratch(?:[_\-\s].*)?|"
     r"sandbox(?:[_\-\s].*)?|new folder(?:\s*\(\d+\))?|新建文件夹(?:\s*\(\d+\))?|"
-    r"临时.*|草稿.*|copy of .*|backup(?:[_\-\s].*)?)$",
+    r"临时.*|草稿.*|copy of .*|backup(?:[_\-\s].*)?|"
+    r".*-(?:cleanup-)?backups?(?:$|[_\-\s\d].*)|"
+    r".*_(?:cleanup_)?backups?(?:$|[_\-\s\d].*)|"
+    r".*-(?:ref|dl|check|dump|bak)|"
+    r".*_(?:extract|prof|cache|tmp|bak|dump))$",
     re.IGNORECASE,
 )
 _RE_AUTO_DISCOVER_ET_AL = re.compile(r"\bet\s+al\.?\b", re.IGNORECASE)
@@ -831,8 +876,8 @@ def _should_reject_auto_discover_folder(folder_path: Path, rel_posix: str) -> tu
     """
     folder_name = folder_path.name.strip()
     low_name = folder_name.lower()
-    if not folder_name or folder_name.startswith("."):
-        return True, "hidden_or_empty_name"
+    if not folder_name or folder_name.startswith((".", "_")):
+        return True, "hidden_or_scratch_prefix"
 
     if low_name in _AUTO_DISCOVER_BLOCKED_EXACT_NAMES:
         return True, f"blocked_folder_name:{low_name}"
@@ -1003,6 +1048,18 @@ def auto_discover_unrecognized_projects(
     ).fetchall()
     existing_norm = [str(r["rel_path"]).replace("\\", "/").strip("/").lower() for r in existing_rows]
 
+    ws_group_id = ""
+    try:
+        ws_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(workspaces);").fetchall()}
+        if "group_id" in ws_cols:
+            wgr = conn.execute("SELECT group_id FROM workspaces WHERE id = ?;", (workspace_id,)).fetchone()
+            if wgr is not None:
+                ws_group_id = str(wgr["group_id"] or "").strip()
+    except Exception:
+        ws_group_id = ""
+    proj_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(projects);").fetchall()}
+    has_proj_gid = "group_id" in proj_cols
+
     def _is_covered(rel_posix: str) -> bool:
         low = rel_posix.lower()
         for ep in existing_norm:
@@ -1026,26 +1083,49 @@ def auto_discover_unrecognized_projects(
             now = utc_now_iso()
             pid = f"auto-{_slugify(workspace_id)}"
             markers = _detect_folder_markers(root_path)
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO projects (
-                    id, workspace_id, parent_id, name, short_label, summary,
-                    ownership, status, domain, verify_tier, is_pinned,
-                    open_loop_score, open_loops_json, tags_json, created_at, updated_at
-                ) VALUES (?, ?, NULL, ?, ?, ?, 'own_primary', 'active', ?, 0.75, 0, 0.45, '[]', ?, ?, ?);
-                """,
-                (
-                    pid,
-                    workspace_id,
-                    root_path.name,
-                    root_path.name[:22],
-                    f"Workspace project at {root_path.name}.",
-                    domain,
-                    json.dumps(list(dict.fromkeys([root_path.name, *markers, "auto_discovered"])), ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
+            if has_proj_gid:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO projects (
+                        id, workspace_id, parent_id, name, short_label, summary,
+                        ownership, status, domain, group_id, verify_tier, is_pinned,
+                        open_loop_score, open_loops_json, tags_json, created_at, updated_at
+                    ) VALUES (?, ?, NULL, ?, ?, ?, 'own_primary', 'active', ?, ?, 0.75, 0, 0.45, '[]', ?, ?, ?);
+                    """,
+                    (
+                        pid,
+                        workspace_id,
+                        root_path.name,
+                        root_path.name[:22],
+                        f"Workspace project at {root_path.name}.",
+                        domain,
+                        ws_group_id,
+                        json.dumps(list(dict.fromkeys([root_path.name, *markers, "auto_discovered"])), ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO projects (
+                        id, workspace_id, parent_id, name, short_label, summary,
+                        ownership, status, domain, verify_tier, is_pinned,
+                        open_loop_score, open_loops_json, tags_json, created_at, updated_at
+                    ) VALUES (?, ?, NULL, ?, ?, ?, 'own_primary', 'active', ?, 0.75, 0, 0.45, '[]', ?, ?, ?);
+                    """,
+                    (
+                        pid,
+                        workspace_id,
+                        root_path.name,
+                        root_path.name[:22],
+                        f"Workspace project at {root_path.name}.",
+                        domain,
+                        json.dumps(list(dict.fromkeys([root_path.name, *markers, "auto_discovered"])), ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
             conn.execute(
                 """
                 INSERT OR IGNORE INTO project_paths (project_id, workspace_id, rel_path, path_role, match_priority)
@@ -1098,26 +1178,49 @@ def auto_discover_unrecognized_projects(
         pid = f"auto-{_slugify(workspace_id)}-{_slugify(folder_name)}"
         short = folder_name[:22]
         tags = list(dict.fromkeys([folder_name, *markers, "auto_discovered"]))
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO projects (
-                id, workspace_id, parent_id, name, short_label, summary,
-                ownership, status, domain, verify_tier, is_pinned,
-                open_loop_score, open_loops_json, tags_json, created_at, updated_at
-            ) VALUES (?, ?, NULL, ?, ?, ?, 'own_primary', 'active', ?, 0.65, 0, 0.50, '[]', ?, ?, ?);
-            """,
-            (
-                pid,
-                workspace_id,
-                folder_name,
-                short,
-                f"Auto-discovered workspace project at {rel_posix}.",
-                domain,
-                json.dumps(tags, ensure_ascii=False),
-                now,
-                now,
-            ),
-        )
+        if has_proj_gid:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO projects (
+                    id, workspace_id, parent_id, name, short_label, summary,
+                    ownership, status, domain, group_id, verify_tier, is_pinned,
+                    open_loop_score, open_loops_json, tags_json, created_at, updated_at
+                ) VALUES (?, ?, NULL, ?, ?, ?, 'own_primary', 'active', ?, ?, 0.65, 0, 0.50, '[]', ?, ?, ?);
+                """,
+                (
+                    pid,
+                    workspace_id,
+                    folder_name,
+                    short,
+                    f"Auto-discovered workspace project at {rel_posix}.",
+                    domain,
+                    ws_group_id,
+                    json.dumps(tags, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO projects (
+                    id, workspace_id, parent_id, name, short_label, summary,
+                    ownership, status, domain, verify_tier, is_pinned,
+                    open_loop_score, open_loops_json, tags_json, created_at, updated_at
+                ) VALUES (?, ?, NULL, ?, ?, ?, 'own_primary', 'active', ?, 0.65, 0, 0.50, '[]', ?, ?, ?);
+                """,
+                (
+                    pid,
+                    workspace_id,
+                    folder_name,
+                    short,
+                    f"Auto-discovered workspace project at {rel_posix}.",
+                    domain,
+                    json.dumps(tags, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
         conn.execute(
             """
             INSERT OR IGNORE INTO project_paths (project_id, workspace_id, rel_path, path_role, match_priority)
@@ -1731,8 +1834,9 @@ def classify_file(
             "/copy - ",
             "/archive/",
             "/old/",
+            "/mineru-test-out/",
         )
-    )
+    ) or bool(re.search(r"/[^/]*-(?:cleanup-)?backups?[^/]*/", padded))
     has_explicit_revision_marker = (
         any(sub in norm for sub in rules["_human_verified_rel_substrs"])
         or bool(re.search(r"(?:_revised|_final|_修订|定稿)", low_name))
@@ -1798,10 +1902,25 @@ def classify_file(
             return _finish(FileClassification("plot_figure", "media", "regenerable", 0.08, 0, 1, deliverable_role="vendored_env"))
         return _finish(FileClassification("reference_doc", "doc", "regenerable", 0.08, 0, 1, deliverable_role="vendored_env"))
 
-    # 3. Explicit scratch / bare-number junk docs
-    if low_name in rules["_scratch_basenames"] or _RE_BARE_NUM_DOC.match(low_name):
-        mod = "slide" if low_ext in SLIDE_EXTS else ("data" if low_ext in SPREADSHEET_EXTS else "doc")
-        return _finish(FileClassification("ai_dump", mod, "ai_draft", 0.15, 0, 0, deliverable_role="ai_process_junk"))
+    # 3. Explicit scratch / bare-number / workspace-root scratch dumps (`_*.json`, `_*.log`, `_*.tmp`, `_pg*.png`, `*.db-wal`, `_*.ps1`)
+    is_root_scratch = (
+        ("/" not in norm and bool(re.match(
+            r"^(?:_[^/]+\.(?:json|log|tmp|ps1|bat|cmd|sh|py|txt|out|err|bak|png|jpe?g|webp|bmp|html?|xml|csv|db)|"
+            r"_pg\d+\.(?:png|jpe?g|webp|bmp)|_bs_[^/]+\.(?:png|jpe?g|webp|bmp))$",
+            low_name,
+        )))
+        or bool(re.match(r"^(?:_pg\d+|_bs_[^/]+)\.(?:png|jpe?g|webp|bmp)$", low_name))
+        or low_name.endswith((".db-wal", ".db-shm", ".db-journal", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal"))
+    )
+    if low_name in rules["_scratch_basenames"] or _RE_BARE_NUM_DOC.match(low_name) or is_root_scratch:
+        mod = "slide" if low_ext in SLIDE_EXTS else ("data" if low_ext in SPREADSHEET_EXTS else ("media" if low_ext in IMAGE_EXTS else "doc"))
+        return _finish(FileClassification("ai_dump", mod, "regenerable" if is_root_scratch else "ai_draft", 0.08 if is_root_scratch else 0.15, 0, 1 if is_root_scratch else 0, deliverable_role="ai_process_junk"))
+
+    # 3b. Vector design source files (`.ai` — pairs with `.pdf` in cross-format artifact families)
+    if low_ext == ".ai":
+        if is_in_history_or_backup or is_copy_name:
+            return _finish(FileClassification("plot_figure", "media", "superseded", 0.22, 0, 0, deliverable_role="version_history"))
+        return _finish(FileClassification("plot_figure", "media", "canonical", 0.88, 1, 0, deliverable_role="core_deliverable"))
 
     # 4. Microscopy raw acquisitions vs publication-plot / scientific-figure TIFFs
     if low_ext in MICROSCOPY_RAW_EXTS:

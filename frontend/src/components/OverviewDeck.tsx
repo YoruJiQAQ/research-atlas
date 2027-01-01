@@ -222,6 +222,18 @@ export function OverviewDeck({
 }: OverviewDeckProps) {
   const [showAllProjects, setShowAllProjects] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+
+  const activeGroup = useMemo(
+    () =>
+      workspaceGroups?.mode === "grouped" && activeGroupId !== "all"
+        ? workspaceGroups.groups.find((g) => g.id === activeGroupId) ?? null
+        : null,
+    [workspaceGroups, activeGroupId]
+  );
+  const isResearchScope = activeGroup
+    ? activeGroup.domain === "research"
+    : domain === "research";
+  const unitNoun = isResearchScope ? "课题" : "项目";
   const [projectViewMode, setProjectViewMode] = usePersistedViewMode(
     "atlas_view_mode_overview",
     "list"
@@ -627,28 +639,23 @@ export function OverviewDeck({
               {workspaceGroups?.mode === "grouped" &&
               workspaceGroups.groups.length > 0 &&
               onGroupChange ? (
-                <div className="inline-flex flex-wrap items-center rounded-full p-0.5 bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => onGroupChange("all")}
-                    className={`px-2.5 py-0.5 rounded-full transition-colors ${
-                      activeGroupId === "all"
-                        ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-medium shadow-2xs"
-                        : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
-                    }`}
-                  >
-                    全部
-                  </button>
+                <div
+                  role="tablist"
+                  aria-label="项目分组切换"
+                  className="inline-flex flex-wrap items-center gap-0.5 rounded-full p-0.5 bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-[11px]"
+                >
                   {workspaceGroups.groups.map((grp) => {
                     const active = activeGroupId === grp.id;
                     return (
                       <button
                         key={grp.id}
                         type="button"
+                        role="tab"
+                        aria-selected={active}
                         onClick={() => onGroupChange(grp.id)}
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full transition-colors ${
                           active
-                            ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-medium shadow-2xs"
+                            ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-semibold shadow-2xs"
                             : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
                         }`}
                       >
@@ -662,6 +669,23 @@ export function OverviewDeck({
                       </button>
                     );
                   })}
+                  <span
+                    className="h-3 w-px bg-[var(--atlas-border-strong)] mx-0.5"
+                    aria-hidden="true"
+                  />
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeGroupId === "all"}
+                    onClick={() => onGroupChange("all")}
+                    className={`px-2.5 py-0.5 rounded-full transition-colors ${
+                      activeGroupId === "all"
+                        ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-semibold shadow-2xs"
+                        : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
+                    }`}
+                  >
+                    全部
+                  </button>
                 </div>
               ) : (
                 <div className="inline-flex rounded-full p-0.5 bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-[11px]">
@@ -742,7 +766,7 @@ export function OverviewDeck({
               <div className="w-full mt-1 atlas-elevated-panel rounded-[var(--atlas-radius-md)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs tabular-nums">
                 <div className="inline-flex items-center gap-1.5 text-[var(--atlas-ink-secondary)]">
                   <Layers className="w-3.5 h-3.5 text-[var(--atlas-accent)]" />
-                  <span>{formatNumber(totals.projects)} 课题</span>
+                  <span>{formatNumber(totals.projects)} {unitNoun}</span>
                   <span className="text-[var(--atlas-ink-muted)]">
                     ({totals.workspaces} 工作区)
                   </span>
@@ -797,7 +821,11 @@ export function OverviewDeck({
             <div className="space-y-3">
               <EmptyGeometry
                 title="当前没有正在做的项目"
-                subtitle="可切换为“全部领域”、打开目录初始化向导添加本地项目，或触发增量索引同步。"
+                subtitle={
+                  workspaceGroups?.mode === "grouped" && workspaceGroups.groups.length > 0
+                    ? "当前分组暂无正在做的项目，可切换其他分组、打开目录初始化向导添加本地项目，或触发增量索引同步。"
+                    : "可切换为“全部领域”、打开目录初始化向导添加本地项目，或触发增量索引同步。"
+                }
               />
               {onOpenOnboarding && (
                 <div className="flex justify-center">
@@ -856,7 +884,7 @@ export function OverviewDeck({
                   (heroFileId &&
                   !heroFileId.startsWith("syn-") &&
                   (proj.media_count > 0 || proj.slide_count > 0 || proj.doc_count > 0)
-                    ? `/api/files/${encodeURIComponent(heroFileId)}/thumb?w=420&v=6`
+                    ? `/api/files/${encodeURIComponent(heroFileId)}/thumb?w=420&v=7`
                     : null);
                 // Cap persistent colored pills strictly at <= 1 (Treisman/Wolfe Single-Channel Law!)
                 const isFormallyCompleted = proj.status === "completed";
@@ -1232,7 +1260,7 @@ export function OverviewDeck({
                                     <RelicPinIcon pinned={isPinnedEffective} size={14} />
                                   )
                                 }
-                                label={isPinnedEffective ? "取消置顶" : "置顶课题"}
+                                label={isPinnedEffective ? "取消置顶" : `置顶${unitNoun}`}
                                 active={isPinnedEffective}
                                 disabled={pinBusy}
                                 onClick={(e) => {
@@ -1469,7 +1497,7 @@ export function OverviewDeck({
                                     <RelicPinIcon pinned={isPinnedEffective} size={14} />
                                   )
                                 }
-                                label={isPinnedEffective ? "取消置顶" : "置顶课题"}
+                                label={isPinnedEffective ? "取消置顶" : `置顶${unitNoun}`}
                                 active={isPinnedEffective}
                                 disabled={pinBusy}
                                 onClick={(e) => {
@@ -1774,7 +1802,7 @@ export function OverviewDeck({
                                   <Archive className="w-3.5 h-3.5" />
                                 )
                               }
-                              label="归档课题"
+                              label={`归档${unitNoun}`}
                               disabled={archiveBusy}
                               onClick={() => void triggerAction(proj.id, "archive")}
                             />

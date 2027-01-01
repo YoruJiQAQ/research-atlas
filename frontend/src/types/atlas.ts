@@ -1836,6 +1836,8 @@ export interface WebAppSyncResponse {
 export interface WebAppCurationPatchRequest {
   custom_title?: string | null;
   custom_project_id?: string | null;
+  custom_stack_key?: string | null;
+  origin?: "human" | "agent" | string;
   user_tags?: string[];
   user_note?: string | null;
   is_pinned?: boolean;
@@ -2271,11 +2273,13 @@ export interface OnboardingCandidateDir {
   path: string;
   name: string;
   source: "antigravity" | "codex" | "dsh" | "custom" | string;
+  sources?: string[];
   exists: boolean;
   file_count_est: number;
   detected_markers: string[];
   already_indexed: boolean;
   suggested_group: string;
+  is_self_repo?: boolean;
 }
 
 export interface OnboardingExistingWorkspace {
@@ -2322,13 +2326,25 @@ export interface OnboardingConfigureRequest {
 export interface OnboardingPromptResult {
   prompt_zh: string;
   prompt_en: string;
+  mode?: string;
+  selected_count?: number;
+  install_command?: string;
 }
 
 export interface OnboardingConfigureResponse {
   ok: boolean;
   workspaces_added: number;
+  workspaces_updated?: number;
+  workspaces?: Array<{
+    id: string;
+    label: string;
+    root_path: string;
+    domain: string;
+    group_id?: string;
+  }>;
   workspace_groups: WorkspaceGroupsConfig;
   optional_modules: OptionalModulesConfig;
   optional_skills?: OptionalSkillsConfig;
+  onboarding_completed?: boolean;
   init_prompt: OnboardingPromptResult;
 }

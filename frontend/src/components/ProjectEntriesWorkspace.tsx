@@ -163,14 +163,23 @@ const EntryMemberFileRow = memo(function EntryMemberFileRow({
     deliverableRole: file.deliverable_role,
   });
   const fid = file.file_id || file.id || "";
-  const thumb = resolveFileThumbUrl({
-    thumbUrl: file.thumb_url,
-    fileId: fid,
-    mediaId: file.media_id,
-    ext: file.ext,
-    name: file.name,
-    width: 360,
-  });
+  const fExt = extractNormalizedExt(file.ext || file.name);
+  const rawThumb =
+    resolveFileThumbUrl({
+      thumbUrl: file.thumb_url,
+      fileId: fid,
+      mediaId: file.media_id,
+      ext: file.ext,
+      name: file.name,
+      width: 360,
+    }) ||
+    ((fExt === ".html" || fExt === ".htm") && fid
+      ? `/api/files/${encodeURIComponent(fid)}/thumb?w=360&v=7`
+      : null);
+  const thumb =
+    (fExt === ".html" || fExt === ".htm") && rawThumb && rawThumb.includes("/thumb")
+      ? rawThumb.replace(/([?&])v=\d+/i, "$1v=7")
+      : rawThumb;
 
   return (
     <div
@@ -765,14 +774,28 @@ export const ProjectEntriesView = memo(function ProjectEntriesView({
               const mergeIndex = selectedForMerge.indexOf(entry.id);
               const isSelected = mergeIndex >= 0;
 
-              const repThumb = resolveFileThumbUrl({
-                thumbUrl: entry.representative_thumb_url || repFile?.thumb_url,
-                fileId: entry.representative_file_id || repFile?.file_id,
-                mediaId: repFile?.media_id,
-                ext: entry.representative_ext || repFile?.ext,
-                name: entry.representative_name || repFile?.name || entry.title,
-                width: 360,
-              });
+              const repExt = extractNormalizedExt(
+                entry.representative_ext || repFile?.ext || entry.representative_name || repFile?.name
+              );
+              const repFid = entry.representative_file_id || repFile?.file_id || "";
+              const rawRepThumb =
+                resolveFileThumbUrl({
+                  thumbUrl: entry.representative_thumb_url || repFile?.thumb_url,
+                  fileId: repFid,
+                  mediaId: repFile?.media_id,
+                  ext: entry.representative_ext || repFile?.ext,
+                  name: entry.representative_name || repFile?.name || entry.title,
+                  width: 360,
+                }) ||
+                ((repExt === ".html" || repExt === ".htm") && repFid
+                  ? `/api/files/${encodeURIComponent(repFid)}/thumb?w=360&v=7`
+                  : null);
+              const repThumb =
+                (repExt === ".html" || repExt === ".htm") &&
+                rawRepThumb &&
+                rawRepThumb.includes("/thumb")
+                  ? rawRepThumb.replace(/([?&])v=\d+/i, "$1v=7")
+                  : rawRepThumb;
               const subfolderHint =
                 entry.source_project_label ||
                 resolveQuietSubfolder(entry.subfolder_label, repFile?.rel_path);

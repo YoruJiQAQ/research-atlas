@@ -13,6 +13,7 @@ function resolvePreviewSrc(app: ProjectWebAppItem, revisionNonce: number): strin
     ? encodeURIComponent(app.preview_updated_at.slice(0, 19))
     : "";
   const sep = base.includes("?") ? "&" : "?";
+  if (stamp && revisionNonce > 0) return `${base}${sep}u=${stamp}&r=${revisionNonce}`;
   if (stamp) return `${base}${sep}u=${stamp}`;
   if (revisionNonce > 0) return `${base}${sep}r=${revisionNonce}`;
   return base;
@@ -40,9 +41,13 @@ export const WebAppPreview = memo(function WebAppPreview({
   className?: string;
 }) {
   const imgRef = useRef<HTMLImageElement | null>(null);
-  const status = app.preview_status || "ready";
+  const status = String(app.preview_status || "ready").toLowerCase();
   const isRendering = status === "pending" || status === "rendering";
-  const isFailed = status === "failed";
+  const isUnavailable =
+    status === "failed" ||
+    status === "blank" ||
+    status === "unavailable" ||
+    status === "skipped";
   const src = resolvePreviewSrc(app, revisionNonce);
 
   const [loaded, setLoaded] = useState(false);
@@ -62,40 +67,60 @@ export const WebAppPreview = memo(function WebAppPreview({
   useEffect(() => {
     setImgError(false);
     const el = imgRef.current;
-    if (el && !isRendering && !isFailed && el.complete && el.naturalWidth > 0) {
+    if (
+      el &&
+      !isRendering &&
+      !isUnavailable &&
+      el.complete &&
+      el.naturalWidth >= 16 &&
+      el.naturalHeight >= 16
+    ) {
       setLoaded(true);
     } else {
       setLoaded(false);
     }
-  }, [src, isRendering, isFailed]);
+  }, [src, isRendering, isUnavailable]);
 
   return (
     <div
+      data-webapp-preview-status={imgError ? "fallback" : status}
       className={`relative aspect-[16/10] w-full overflow-hidden bg-[var(--atlas-surface-elevated)] ${className}`}
     >
       {isRendering ? (
-        <div className="absolute inset-0 animate-pulse flex flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-[var(--atlas-surface-elevated)] via-[var(--atlas-surface-subtle)] to-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-muted)]">
-          <KindIcon kind={app.app_kind} className={compact ? "w-4 h-4 opacity-70" : "w-6 h-6 opacity-70"} />
-          {!compact && (
-            <span className="text-[10.5px] font-mono opacity-80">正在生成网页预览…</span>
-          )}
-        </div>
-      ) : isFailed || imgError ? (
-        <div
-          className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-3 text-center text-[var(--atlas-ink-muted)]"
-          style={{
-            background:
-              "linear-gradient(135deg, var(--atlas-surface-elevated) 0%, var(--atlas-surface-subtle) 100%)",
-          }}
-        >
+        <div className="absolute inset-0 animate-pulse flex flex-col items-center justify-center gap-1.5 px-3 text-center bg-gradient-to-br from-[var(--atlas-surface-elevated)] via-[var(--atlas-surface-subtle)] to-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-muted)]">
           <KindIcon
             kind={app.app_kind}
-            className={compact ? "w-4 h-4 text-[var(--atlas-accent)]" : "w-6 h-6 text-[var(--atlas-accent)]"}
+            className={compact ? "w-4 h-4 opacity-70" : "w-6 h-6 text-[var(--atlas-accent)] opacity-75"}
           />
           {!compact && (
-            <span className="text-[11px] font-medium text-[var(--atlas-ink-secondary)] line-clamp-1">
-              {app.app_kind_label || "项目网页"}
+            <span className="text-[10.5px] font-medium text-[var(--atlas-ink-secondary)]">
+              正在生成预览…
             </span>
+          )}
+        </div>
+      ) : isUnavailable || imgError ? (
+        <div
+          className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-4 text-center text-[var(--atlas-ink-muted)] bg-gradient-to-br from-[var(--atlas-surface-elevated)] via-[var(--atlas-surface-subtle)] to-[var(--atlas-surface-elevated)]"
+        >
+          <div
+            className={`rounded-[10px] border border-[var(--atlas-border-strong)]/60 bg-[var(--atlas-surface)]/80 flex items-center justify-center ${
+              compact ? "w-7 h-7" : "w-10 h-10"
+            }`}
+          >
+            <KindIcon
+              kind={app.app_kind}
+              className={compact ? "w-3.5 h-3.5 text-[var(--atlas-accent)]" : "w-5 h-5 text-[var(--atlas-accent)]"}
+            />
+          </div>
+          {!compact && (
+            <>
+              <span className="text-[11.5px] font-medium text-[var(--atlas-ink)] line-clamp-1">
+                {app.title}
+              </span>
+              <span className="text-[10px] text-[var(--atlas-ink-muted)] line-clamp-1">
+                {app.app_kind_label || "交互网页"} · 点击直接运行
+              </span>
+            </>
           )}
         </div>
       ) : (
@@ -112,7 +137,15 @@ export const WebAppPreview = memo(function WebAppPreview({
             alt={app.title}
             loading={eager ? "eager" : "lazy"}
             decoding="async"
-            onLoad={() => setLoaded(true)}
+            onLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth < 16 || img.naturalHeight < 16) {
+                setImgError(true);
+                setLoaded(true);
+                return;
+              }
+              setLoaded(true);
+            }}
             onError={() => {
               setImgError(true);
               setLoaded(true);
@@ -120,6 +153,10 @@ export const WebAppPreview = memo(function WebAppPreview({
             className={`w-full h-full object-cover object-top transition-opacity duration-200 ${
               loaded ? "opacity-100" : "opacity-0"
             }`}
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 ring-1 ring-inset ring-black/6 [.dark_&]:ring-white/8"
           />
         </>
       )}

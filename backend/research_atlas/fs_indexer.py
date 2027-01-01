@@ -39,6 +39,7 @@ from .config import (
     is_privacy_excluded,
     is_reparse_point,
     is_vendored_skip_dir,
+    is_workspace_scratch_dump,
     should_skip_dir,
     should_skip_filename,
 )
@@ -1391,6 +1392,14 @@ def _upsert_hygiene_finding(
     recommendation: str,
     detected_at: str,
 ) -> None:
+    eff_project_id: str | None = project_id
+    if eff_project_id:
+        pr_chk = conn.execute(
+            "SELECT 1 FROM projects WHERE id = ? AND workspace_id = ?;",
+            (eff_project_id, workspace_id),
+        ).fetchone()
+        if pr_chk is None:
+            eff_project_id = None
     conn.execute(
         """
         INSERT INTO hygiene_findings (
@@ -1411,7 +1420,7 @@ def _upsert_hygiene_finding(
         (
             finding_id,
             workspace_id,
-            project_id,
+            eff_project_id,
             finding_type,
             severity,
             title,
@@ -1709,12 +1718,19 @@ def scan_workspace(
             "elapsed_s": round(time.perf_counter() - t0, 3),
         }
 
-    # Ensure seed projects exist for default corpus + auto-discover any unrecognized folders
-    if workspace_id == DEFAULT_CORPUS_WORKSPACE_ID:
-        seed_projects(conn, workspace_id)
+    # Seed any taxonomy_profile.json projects targeting this workspace BEFORE auto-discovery
+    seed_projects(conn, workspace_id)
     auto_discover_unrecognized_projects(conn, workspace_id, root_path, domain=ws_domain)
 
     matcher = ProjectPathMatcher.from_db(conn, workspace_id)
+    explicit_project_rel_prefixes: set[str] = {
+        str(r["rel_path"]).replace("\\", "/").strip("/").lower()
+        for r in conn.execute(
+            "SELECT rel_path FROM project_paths WHERE workspace_id = ?;",
+            (workspace_id,),
+        ).fetchall()
+        if str(r["rel_path"] or "").strip()
+    }
     proj_domain_rows = conn.execute(
         "SELECT id, domain FROM projects WHERE workspace_id = ?;", (workspace_id,)
     ).fetchall()
@@ -1897,11 +1913,13 @@ def scan_workspace(
                     version_state = excluded.version_state,
                     adoption_state = excluded.adoption_state,
                     one_line_abstract = CASE
+                        WHEN excluded.is_excluded = 1 THEN ''
                         WHEN files.source_revision IS NOT excluded.source_revision THEN excluded.one_line_abstract
                         WHEN excluded.one_line_abstract != '' THEN excluded.one_line_abstract
                         ELSE files.one_line_abstract
                     END,
                     extracted_text_preview = CASE
+                        WHEN excluded.is_excluded = 1 THEN ''
                         WHEN files.source_revision IS NOT excluded.source_revision THEN excluded.extracted_text_preview
                         WHEN excluded.extracted_text_preview != '' THEN excluded.extracted_text_preview
                         ELSE files.extracted_text_preview
@@ -1986,8 +2004,15 @@ def scan_workspace(
                     deferred_pii_dirs.append((Path(entry.path), rel_posix))
                     continue
 
-                # Heavy/vendored/temp directory skips
+                # Heavy/vendored/temp/scratch directory skips
+                rel_low_dir = rel_posix.lower()
+                is_explicit_proj_dir = any(
+                    ep == rel_low_dir or ep.startswith(rel_low_dir + "/")
+                    for ep in explicit_project_rel_prefixes
+                )
                 skip_dir, skip_reason = should_skip_dir(name, rel_posix)
+                if not skip_dir and not is_explicit_proj_dir and cur_rel == "" and name.startswith("_"):
+                    skip_dir, skip_reason = True, "root_scratch_dir"
                 if skip_dir:
                     low_rel = rel_posix.lower()
                     if any(
@@ -1995,12 +2020,17 @@ def scan_workspace(
                         for k in ("/dist", "/portable", "/release_", ".codex-build")
                     ):
                         deferred_build_dirs.append((Path(entry.path), rel_posix))
-                    elif skip_reason == "vendored_dump" or skip_reason in (
+                    elif skip_reason in (
+                        "vendored_dump",
+                        "root_scratch_dir",
                         "skip_dir:.tmp_pdfium",
                         "skip_dir:.mse-plot",
                         "skip_dir:.dsh-vision-router",
                         "skip_dir:src_dump",
-                    ) or (skip_reason and skip_reason.startswith("skip_prefix:.chart-data-")):
+                    ) or (
+                        skip_reason
+                        and skip_reason.startswith(("skip_prefix:", "hidden_dot_dir:", "skip_pattern:"))
+                    ):
                         deferred_vendored_dirs.append((Path(entry.path), rel_posix))
                     continue
 
@@ -2016,34 +2046,38 @@ def scan_workspace(
             size_bytes = int(st.st_size)
             mtime_ns = int(st.st_mtime_ns)
             ext = Path(name).suffix.lower()
-
-            # ULTRA-FAST PATH: already-indexed active file with identical (mtime_ns, size_bytes) and no override decision!
             prev = existing_map.get(rel_posix)
             src_rev = f"{size_bytes}:{mtime_ns}"
-            if (
-                prev is not None
-                and prev[4] == 0
-                and prev[1] == mtime_ns
-                and prev[2] == size_bytes
-                and prev[8] == src_rev
-                and prev[7]
-                and prev[12] is not None
-                and prev[0] not in file_decisions_map
-            ):
-                scanned_files += 1
-                total_active_bytes += size_bytes
+
+            # CRITICAL GUARD 3 (runs BEFORE fast-skip so policy tightening immediately quarantines existing rows!):
+            # Privacy-excluded file (NEVER read content!)
+            priv_file, priv_reason = is_privacy_excluded(rel_posix)
+            if priv_file:
+                excluded_files += 1
+                if priv_reason == "secret_exposure":
+                    secret_paths.append((rel_posix, size_bytes))
+                else:
+                    pii_paths.append(rel_posix)
+                    pii_files += 1
+                    pii_bytes += size_bytes
+                fid = make_stable_id(workspace_id, rel_posix)
+                pid = matcher.match(rel_posix)
                 seen_rel_paths.add(rel_posix)
-                if cur_rel == "":
-                    stray_root_paths.append(f"{rel_posix} ({size_bytes / (1024**2):.1f} MiB)")
-                    stray_root_bytes += size_bytes
-                if rel_posix.lower() == "research/diffusion.7z":
-                    stale_archives.append(f"{rel_posix} ({size_bytes / (1024**3):.2f} GiB stale snapshot)")
-                    stale_archive_bytes += size_bytes
-                elif ext in (".zip", ".7z", ".rar") and size_bytes >= 50 * 1024 * 1024:
-                    candidate_archives.append((cur_rel, Path(name).stem.lower(), rel_posix, size_bytes))
+                if prev is None or prev[4] != 1 or prev[1] != mtime_ns or prev[2] != size_bytes or (prev[12] or "") != "":
+                    new_or_updated += 1
+                    mtime_iso = datetime.fromtimestamp(mtime_ns / 1e9, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    file_upserts.append(
+                        (
+                            fid, workspace_id, pid, rel_posix, entry.path, cur_rel, name, ext,
+                            size_bytes, mtime_ns, mtime_iso, None, "other", "doc",
+                            "excluded", 0.0, 0, 0, 1, priv_reason or "pii_excluded", "", "", None, "{}", now_iso,
+                            None, None, None, None, src_rev, "human", "unknown", "current", "withdrawn",
+                        )
+                    )
+                    search_deletes.append(fid)
                 continue
 
-            # Check skip filenames (OS junk, Office locks, Syncthing conflicts)
+            # CRITICAL GUARD 3b (runs BEFORE scratch & fast-skip): OS junk, Office locks, temp files, Syncthing conflicts
             skip_file, skip_f_reason = should_skip_filename(name)
             if skip_file:
                 if skip_f_reason == "os_junk":
@@ -2060,9 +2094,8 @@ def scan_workspace(
                     fid = make_stable_id(workspace_id, rel_posix)
                     pid = matcher.match(rel_posix)
                     seen_rel_paths.add(rel_posix)
-                    prev = existing_map.get(rel_posix)
-                    src_rev = f"{size_bytes}:{mtime_ns}"
                     if prev is None or prev[1] != mtime_ns or prev[2] != size_bytes or prev[4] != 1:
+                        new_or_updated += 1
                         mtime_iso = datetime.fromtimestamp(mtime_ns / 1e9, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                         file_upserts.append(
                             (
@@ -2075,30 +2108,48 @@ def scan_workspace(
                         search_deletes.append(fid)
                     continue
 
-            # CRITICAL GUARD 3: Privacy-excluded file (NEVER read content!)
-            priv_file, priv_reason = is_privacy_excluded(rel_posix)
-            if priv_file:
+            # CRITICAL GUARD 4 (runs BEFORE fast-skip!): Workspace-root scratch dumps & general-workspace *.log files
+            if is_workspace_scratch_dump(rel_posix, name, ext, ws_domain):
                 excluded_files += 1
-                if priv_reason == "secret_exposure":
-                    secret_paths.append((rel_posix, size_bytes))
-                else:
-                    pii_paths.append(rel_posix)
-                    pii_files += 1
-                    pii_bytes += size_bytes
                 fid = make_stable_id(workspace_id, rel_posix)
                 pid = matcher.match(rel_posix)
                 seen_rel_paths.add(rel_posix)
-                src_rev = f"{size_bytes}:{mtime_ns}"
-                mtime_iso = datetime.fromtimestamp(mtime_ns / 1e9, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                file_upserts.append(
-                    (
-                        fid, workspace_id, pid, rel_posix, entry.path, cur_rel, name, ext,
-                        size_bytes, mtime_ns, mtime_iso, None, "other", "doc",
-                        "excluded", 0.0, 0, 0, 1, priv_reason or "pii_excluded", "", "", None, "{}", now_iso,
-                        None, None, None, None, src_rev, "human", "unknown", "current", "withdrawn",
+                if prev is None or prev[4] != 1 or prev[1] != mtime_ns or prev[2] != size_bytes or (prev[12] or "") != "":
+                    new_or_updated += 1
+                    mtime_iso = datetime.fromtimestamp(mtime_ns / 1e9, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    file_upserts.append(
+                        (
+                            fid, workspace_id, pid, rel_posix, entry.path, cur_rel, name, ext,
+                            size_bytes, mtime_ns, mtime_iso, None, "ai_dump", "doc",
+                            "excluded", 0.0, 0, 1, 1, "scratch_dump", "", "", None, "{}", now_iso,
+                            None, None, None, None, src_rev, "unknown", "unreviewed", "current", "withdrawn",
+                        )
                     )
-                )
-                search_deletes.append(fid)
+                    search_deletes.append(fid)
+                continue
+
+            # ULTRA-FAST PATH: already-indexed active file with identical (mtime_ns, size_bytes) and no override decision!
+            if (
+                prev is not None
+                and prev[4] == 0
+                and prev[1] == mtime_ns
+                and prev[2] == size_bytes
+                and prev[8] == src_rev
+                and prev[7]
+                and prev[12] is not None
+                and prev[0] not in file_decisions_map
+            ):
+                scanned_files += 1
+                total_active_bytes += size_bytes
+                seen_rel_paths.add(rel_posix)
+                if cur_rel == "":
+                    stray_root_paths.append(f"{rel_posix} ({size_bytes / (1024**2):.1f} MiB)")
+                    stray_root_bytes += size_bytes
+                if ext in (".zip", ".7z", ".rar") and size_bytes >= 500 * 1024 * 1024:
+                    stale_archives.append(f"{rel_posix} ({size_bytes / (1024**3):.2f} GiB stale snapshot)")
+                    stale_archive_bytes += size_bytes
+                elif ext in (".zip", ".7z", ".rar") and size_bytes >= 50 * 1024 * 1024:
+                    candidate_archives.append((cur_rel, Path(name).stem.lower(), rel_posix, size_bytes))
                 continue
 
             # Active file
@@ -2110,7 +2161,7 @@ def scan_workspace(
             if cur_rel == "":
                 stray_root_paths.append(f"{rel_posix} ({size_bytes / (1024**2):.1f} MiB)")
                 stray_root_bytes += size_bytes
-            if rel_posix.lower() == "research/diffusion.7z":
+            if ext in (".zip", ".7z", ".rar") and size_bytes >= 500 * 1024 * 1024:
                 stale_archives.append(f"{rel_posix} ({size_bytes / (1024**3):.2f} GiB stale snapshot)")
                 stale_archive_bytes += size_bytes
             elif ext in (".zip", ".7z", ".rar") and size_bytes >= 50 * 1024 * 1024:
@@ -2428,6 +2479,66 @@ def scan_workspace(
             stale_archives.append(f"{rel_p} ({sz / (1024**2):.1f} MiB archive next to extracted dir)")
             stale_archive_bytes += sz
 
+    # Enforce updated privacy & scratch rules across any remaining active rows in this workspace
+    # (guarantees zero stale secrets/cookies/scratch rows survive even during fast incremental reconcile!)
+    swept_fids: list[str] = []
+    for arow in conn.execute(
+        "SELECT id, rel_path, name, ext FROM files WHERE workspace_id = ? AND is_excluded = 0;",
+        (workspace_id,),
+    ).fetchall():
+        arp = str(arow["rel_path"] or "")
+        anm = str(arow["name"] or "")
+        aext = str(arow["ext"] or "")
+        afid = str(arow["id"])
+        p_hit, p_rsn = is_privacy_excluded(arp)
+        if p_hit:
+            conn.execute(
+                """
+                UPDATE files
+                SET is_excluded = 1, exclude_reason = ?, verification_tier = 'excluded',
+                    verify_weight = 0.0, is_canonical = 0, one_line_abstract = '',
+                    extracted_text_preview = '', adoption_state = 'withdrawn'
+                WHERE id = ?;
+                """,
+                (p_rsn or "secret_exposure", afid),
+            )
+            swept_fids.append(afid)
+        elif is_workspace_scratch_dump(arp, anm, aext, ws_domain):
+            conn.execute(
+                """
+                UPDATE files
+                SET is_excluded = 1, exclude_reason = 'scratch_dump', archetype = 'ai_dump',
+                    verification_tier = 'excluded', verify_weight = 0.0, is_canonical = 0,
+                    is_regenerable = 1, one_line_abstract = '', extracted_text_preview = '',
+                    adoption_state = 'withdrawn'
+                WHERE id = ?;
+                """,
+                (afid,),
+            )
+            swept_fids.append(afid)
+    # Also purge any lingering search_docs / media_assets / text previews on already-excluded rows
+    for erow in conn.execute(
+        """
+        SELECT f.id
+        FROM files f
+        WHERE f.workspace_id = ? AND f.is_excluded = 1
+          AND (
+              COALESCE(f.extracted_text_preview, '') != ''
+              OR EXISTS (SELECT 1 FROM search_docs sd WHERE sd.entity_kind = 'file' AND sd.entity_id = f.id)
+              OR EXISTS (SELECT 1 FROM media_assets ma WHERE ma.file_id = f.id)
+          );
+        """,
+        (workspace_id,),
+    ).fetchall():
+        efid = str(erow["id"])
+        conn.execute("UPDATE files SET one_line_abstract = '', extracted_text_preview = '' WHERE id = ?;", (efid,))
+        swept_fids.append(efid)
+    if swept_fids:
+        for sfid in dict.fromkeys(swept_fids):
+            delete_search_doc(conn, "file", sfid)
+            conn.execute("DELETE FROM media_assets WHERE file_id = ?;", (sfid,))
+        new_or_updated += len(swept_fids)
+
     conn.commit()
 
     # Fast no-op exit when 0 files were added, updated, or deleted (avoid full-table lineage, SHA-256 dup & rollup churn!)
@@ -2517,7 +2628,7 @@ def scan_workspace(
             conn,
             finding_id=make_stable_id(workspace_id, "secret_exposure"),
             workspace_id=workspace_id,
-            project_id="comsol-mcp-infra",
+            project_id=None,
             finding_type="secret_exposure",
             severity="critical",
             title="Plaintext Credentials / Recovery Codes Detected (Hard-Excluded)",
@@ -2535,7 +2646,7 @@ def scan_workspace(
             conn,
             finding_id=make_stable_id(workspace_id, "pii_excluded"),
             workspace_id=workspace_id,
-            project_id="admin-personal-and-stray",
+            project_id=None,
             finding_type="pii_excluded",
             severity="warning",
             title="Personal Identity, Visa & Crack Directories Hard-Excluded",
@@ -2612,7 +2723,7 @@ def scan_workspace(
             conn,
             finding_id=make_stable_id(workspace_id, "version_clutter"),
             workspace_id=workspace_id,
-            project_id="msc-thesis-writing-seminar",
+            project_id=None,
             finding_type="version_clutter",
             severity="info",
             title=f"{cluster_count} Multi-Round Version Iteration Chains Collapsed",
@@ -2630,7 +2741,7 @@ def scan_workspace(
             conn,
             finding_id=make_stable_id(workspace_id, "stale_archive"),
             workspace_id=workspace_id,
-            project_id="admin-personal-and-stray",
+            project_id=None,
             finding_type="stale_archive",
             severity="warning",
             title=f"Large Stale / Redundant Archives ({stale_archive_bytes / (1024**3):.2f} GiB)",

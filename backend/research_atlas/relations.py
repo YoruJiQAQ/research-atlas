@@ -20,11 +20,14 @@ Key Guarantees:
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
+from .config import get_workspace_groups, strip_win_extended_prefix
 from .schema import ensure_migrations, utc_now_iso
 
 CURATED_ORIGINS: frozenset[str] = frozenset({"human", "agent"})
@@ -679,15 +682,83 @@ def list_project_relations(
     ]
 
 
+def _load_project_isolation_context(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], bool]:
+    """Return `(proj_group_map, proj_ws_map, proj_domain_map, is_grouped_mode)` for strict cross-group isolation."""
+    wgroups = get_workspace_groups()
+    is_grouped_mode = str(wgroups.get("mode") or "unified").strip().lower() == "grouped"
+
+    # Build normalized path -> group_id mapping from settings.json `workspace_groups`
+    path_to_gid: list[tuple[str, str]] = []
+    for g in wgroups.get("groups") or []:
+        gid = str(g.get("id") or "").strip()
+        if not gid:
+            continue
+        for gp in g.get("paths") or []:
+            raw_gp = str(gp or "").strip()
+            if not raw_gp:
+                continue
+            norm_gp = (
+                str(Path(strip_win_extended_prefix(raw_gp)).resolve(strict=False))
+                .replace("\\", "/")
+                .rstrip("/")
+            )
+            if os.name == "nt":
+                norm_gp = norm_gp.lower()
+            path_to_gid.append((norm_gp, gid))
+
+    ws_group_map: dict[str, str] = {}
+    ws_cols = _table_columns(conn, "workspaces")
+    has_ws_gid = "group_id" in ws_cols
+    ws_sql = "SELECT id, root_path" + (", group_id" if has_ws_gid else "") + " FROM workspaces;"
+    for wr in conn.execute(ws_sql).fetchall():
+        wid = str(wr["id"])
+        wgid = str(wr["group_id"] or "").strip() if has_ws_gid else ""
+        if not wgid and path_to_gid:
+            raw_r = str(wr["root_path"] or "").strip()
+            if raw_r:
+                wroot = (
+                    str(Path(strip_win_extended_prefix(raw_r)).resolve(strict=False))
+                    .replace("\\", "/")
+                    .rstrip("/")
+                )
+                if os.name == "nt":
+                    wroot = wroot.lower()
+                for gp, gid in path_to_gid:
+                    if wroot == gp or wroot.startswith(gp + "/") or gp.startswith(wroot + "/"):
+                        wgid = gid
+                        break
+        ws_group_map[wid] = wgid
+
+    proj_cols = _table_columns(conn, "projects")
+    has_p_gid = "group_id" in proj_cols
+    p_sql = "SELECT id, workspace_id, domain" + (", group_id" if has_p_gid else "") + " FROM projects;"
+    proj_group_map: dict[str, str] = {}
+    proj_ws_map: dict[str, str] = {}
+    proj_domain_map: dict[str, str] = {}
+    for pr in conn.execute(p_sql).fetchall():
+        pid = str(pr["id"])
+        wid = str(pr["workspace_id"] or "")
+        dom = str(pr["domain"] or "research").strip().lower()
+        pgid = str(pr["group_id"] or "").strip() if has_p_gid else ""
+        eff_gid = pgid or ws_group_map.get(wid, "")
+        proj_group_map[pid] = eff_gid
+        proj_ws_map[pid] = wid
+        proj_domain_map[pid] = dom
+
+    return proj_group_map, proj_ws_map, proj_domain_map, is_grouped_mode
+
+
 def build_autonomous_relations(conn: sqlite3.Connection) -> dict[str, Any]:
     """Discover directional cross-project knowledge edges strictly from verified independent evidence.
 
     Sources (ZERO keyword-only manufacturing, multi-domain across `research` AND `general`):
     1. Cross-project `conversation -> file` (`discusses`) citations where `c.project_id != f.project_id`
        (both in `domain IN ('research', 'general')`, excluding fork/branch copies, noise/vendored files,
-       and trivial parent-child pairs).
-    2. Cross-project shared verified `full_sha256` files (`>= 4 KiB`, non-regenerable, non-noise).
-    3. Cross-project `project_entries` shared-session linkages (when `project_entries` table exists).
+       trivial parent-child pairs, AND strictly NEVER crossing distinct workspace groups!).
+    2. Cross-project shared verified `full_sha256` files (`>= 4 KiB`, non-regenerable, non-noise, same group).
+    3. Cross-project `project_entries` shared-session linkages (same group, when `project_entries` exists).
 
     Preserves ALL `origin IN ('human', 'agent')` curated edges AND respects ALL dismissed tombstones
     (`human_dismissed` / `agent_dismissed` / `dismissed`) permanently!
@@ -696,7 +767,7 @@ def build_autonomous_relations(conn: sqlite3.Connection) -> dict[str, Any]:
     ensure_migrations(conn)
     now_iso = utc_now_iso()
 
-    # Load project metadata (domain + parent_id) — multi-domain (`research` + `general`)
+    # Load project metadata (domain + parent_id + strict workspace-group isolation context)
     proj_rows = conn.execute(
         "SELECT id, parent_id, domain, short_label FROM projects;"
     ).fetchall()
@@ -706,6 +777,30 @@ def build_autonomous_relations(conn: sqlite3.Connection) -> dict[str, Any]:
         if str(r["domain"] or "research").lower() in ELIGIBLE_AUTO_DOMAINS
     }
     parent_map: dict[str, str | None] = {str(r["id"]): r["parent_id"] for r in proj_rows}
+    proj_group_map, proj_ws_map, proj_domain_map, is_grouped_mode = _load_project_isolation_context(conn)
+
+    def _can_auto_relate(pid_a: str, pid_b: str) -> bool:
+        """Strictly forbid auto-inferred links across distinct workspace groups or research<->general workspaces."""
+        if pid_a not in eligible_pids or pid_b not in eligible_pids:
+            return False
+        if _is_parent_child(pid_a, pid_b, parent_map):
+            return False
+        ga = proj_group_map.get(pid_a, "")
+        gb = proj_group_map.get(pid_b, "")
+        wa = proj_ws_map.get(pid_a, "")
+        wb = proj_ws_map.get(pid_b, "")
+        da = proj_domain_map.get(pid_a, "research")
+        db = proj_domain_map.get(pid_b, "research")
+        # Any mismatch in assigned workspace group strictly blocks auto-inference
+        if ga != gb:
+            return False
+        # In grouped mode, ungrouped projects in different physical workspaces do not cross-link automatically
+        if is_grouped_mode and not ga and wa != wb:
+            return False
+        # Even in unified mode, never auto-link a research workspace project with a general workspace project
+        if wa != wb and da != db:
+            return False
+        return True
 
     ke_cols = _table_columns(conn, "knowledge_edges")
     has_status_col = "status" in ke_cols
@@ -802,9 +897,7 @@ def build_autonomous_relations(conn: sqlite3.Connection) -> dict[str, Any]:
     for r in conv_file_rows:
         src_pid = str(r["src_pid"])
         dst_pid = str(r["dst_pid"])
-        if src_pid not in eligible_pids or dst_pid not in eligible_pids:
-            continue
-        if _is_parent_child(src_pid, dst_pid, parent_map):
+        if not _can_auto_relate(src_pid, dst_pid):
             continue
         if _is_noise_file_row(str(r["rel_path"] or ""), str(r["deliverable_role"] or "")):
             continue
@@ -1010,7 +1103,7 @@ def build_autonomous_relations(conn: sqlite3.Connection) -> dict[str, Any]:
         for i in range(len(pids)):
             for j in range(i + 1, len(pids)):
                 p1, p2 = pids[i], pids[j]
-                if _is_parent_child(p1, p2, parent_map):
+                if not _can_auto_relate(p1, p2):
                     continue
                 sha_pairs[(p1, p2)].append((sha, by_proj[p1], by_proj[p2]))
 
@@ -1181,7 +1274,7 @@ def build_autonomous_relations(conn: sqlite3.Connection) -> dict[str, Any]:
             for i in range(len(pids)):
                 for j in range(i + 1, len(pids)):
                     p1, p2 = pids[i], pids[j]
-                    if not _is_parent_child(p1, p2, parent_map):
+                    if _can_auto_relate(p1, p2):
                         ent_sess_pairs[(p1, p2)].append((sid, by_p[p1], by_p[p2]))
 
         for (p1, p2), sp_items in ent_sess_pairs.items():

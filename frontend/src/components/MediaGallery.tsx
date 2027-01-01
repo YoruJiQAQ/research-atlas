@@ -1091,6 +1091,8 @@ export function MediaLightboxModal({
 interface MediaGalleryProps {
   allProjects: ProjectSummary[];
   initialProjectId?: string;
+  activeGroupId?: string;
+  domain?: "research" | "general" | "all";
   theme?: ThemeMode;
   onOpenProject: (projectId: string) => void;
   onOpenAction: (kind: OpenActionKind, payload: { path?: string }) => void;
@@ -1101,6 +1103,8 @@ interface MediaGalleryProps {
 export function MediaGallery({
   allProjects,
   initialProjectId = "",
+  activeGroupId = "all",
+  domain = "all",
   theme = "light",
   onOpenProject,
   onOpenAction,
@@ -1170,12 +1174,20 @@ export function MediaGallery({
     }
   }, [initialProjectId]);
 
+  useEffect(() => {
+    if (projectId && !allProjects.some((p) => p.id === projectId)) {
+      setProjectId("");
+    }
+  }, [activeGroupId, allProjects, projectId]);
+
   // Preload organic PPT count badge cleanly on mount so `PPT幻灯片 N` always displays a real count
   useEffect(() => {
     let cancelled = false;
     atlasApi
       .getOrganicSlides({
         project_id: projectId || undefined,
+        domain: activeGroupId !== "all" ? domain : undefined,
+        group_id: activeGroupId !== "all" ? activeGroupId : undefined,
         include_children: true,
         include_scratch: false,
         limit: 1,
@@ -1194,7 +1206,7 @@ export function MediaGallery({
     return () => {
       cancelled = true;
     };
-  }, [projectId]);
+  }, [projectId, activeGroupId, domain]);
 
   // Slide-page level FTS5 search hits when user types a query in PPT mode
   const fetchSlideHits = useCallback(async () => {
@@ -1212,7 +1224,8 @@ export function MediaGallery({
           q: qTrim,
           modality: "slide",
           project_id: projectId || undefined,
-          domain: "all",
+          domain: activeGroupId !== "all" ? domain : "all",
+          group_id: activeGroupId !== "all" ? activeGroupId : undefined,
           limit: 24,
         },
         ctrl.signal
@@ -1221,7 +1234,7 @@ export function MediaGallery({
     } catch {
       // Ignore abort
     }
-  }, [section, slideQuery, projectId]);
+  }, [section, slideQuery, projectId, activeGroupId, domain]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void fetchSlideHits(), 150);
@@ -1299,7 +1312,7 @@ export function MediaGallery({
               items={[
                 "在多张同位置电镜图卡片上左右移动鼠标可快速切换信号",
                 "点击图片卡片打开大图与并排对比窗口",
-                "停留 PPT 卡片（或按住 Ctrl）呼出侧边逐页预览条",
+                "鼠标停留 PPT 卡片即可呼出侧边逐页预览条",
               ]}
             />
           </div>

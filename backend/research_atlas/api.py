@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import io
 import json
 import math
+import mimetypes
 import os
 import re
 import sqlite3
@@ -16,6 +18,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote as _url_quote, unquote as _url_unquote
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -157,6 +160,7 @@ from .search_engine import (
     preload_search_accelerator,
     unified_search,
 )
+from . import thumb_engine as _thumb_engine_mod
 from .thumb_engine import (
     OFFICE_PAGED_DOC_EXTS,
     ROLE_BADGE_MAP,
@@ -292,6 +296,7 @@ class OnboardingDirItem(BaseModel):
     source: str = "custom"
     group_id: str | None = None
     domain: str | None = None
+    workspace_id: str | None = None
 
 
 class OnboardingGroupItem(BaseModel):
@@ -306,6 +311,8 @@ class OnboardingConfigureRequest(BaseModel):
     selected_dirs: list[OnboardingDirItem] = Field(default_factory=list)
     mode: Literal["unified", "grouped"] = "unified"
     groups: list[OnboardingGroupItem] = Field(default_factory=list)
+    active_group_id: str | None = None
+    replace_groups: bool = False
     optional_modules: dict[str, bool] = Field(default_factory=dict)
     optional_skills: dict[str, bool] = Field(default_factory=dict)
     language: Literal["zh", "en"] | None = None
@@ -351,11 +358,13 @@ class WebAppSyncRequest(BaseModel):
 class WebAppPatchRequest(BaseModel):
     custom_title: str | None = None
     custom_project_id: str | None = None
+    custom_stack_key: str | None = None
     user_tags: list[str] | None = None
     user_note: str | None = None
     is_pinned: bool | None = None
     is_canonical: bool | None = None
     is_hidden: bool | None = None
+    origin: Literal["human", "agent", "auto"] = "human"
 
 
 class ComputeRecommendRequest(BaseModel):
@@ -957,6 +966,64 @@ def _resolve_group_scope(
     return ws_ids, proj_ids
 
 
+def _resolve_group_domain(
+    conn: sqlite3.Connection,
+    group_id: str | None,
+    ws_ids: set[str],
+) -> str:
+    """Resolve the configured primary domain (`research` | `general` | ...) of a workspace group."""
+    gid = str(group_id or "").strip()
+    if gid:
+        wgroups = get_workspace_groups()
+        target_group = next((g for g in wgroups.get("groups", []) if str(g.get("id")) == gid), None)
+        if target_group and str(target_group.get("domain") or "").strip():
+            return str(target_group["domain"]).strip().lower()
+    if ws_ids:
+        ph = ",".join("?" for _ in ws_ids)
+        doms = {
+            str(r[0] or "general").strip().lower()
+            for r in conn.execute(f"SELECT domain FROM workspaces WHERE id IN ({ph});", sorted(ws_ids)).fetchall()
+        }
+        if "research" in doms and len(doms) == 1:
+            return "research"
+        if doms:
+            return next(iter(sorted(doms)))
+    return "general"
+
+
+def _resolve_effective_domain(
+    conn: sqlite3.Connection,
+    requested_domain: str | None,
+    group_id: str | None,
+    group_scope: tuple[set[str], set[str]] | None,
+    *,
+    default_domain: str = "research",
+) -> str:
+    """Honor explicit `domain="research"` inside a research group while avoiding empty views on general groups.
+
+    Contract:
+    - No `group_id`: honor `requested_domain` directly (falling back to `default_domain`).
+    - `group_id` targets a `research` group: omitted -> `default_domain`; `"research"` -> `"research"` (exact research nodes);
+      `"all"` -> `"all"` (all projects in that group, including coursework/personal).
+    - `group_id` targets a non-research (`general`/etc.) group: omitted, `"all"`, or stale default `"research"` -> `"all"`
+      so the group's independent projects render immediately with zero cross-group leakage.
+    """
+    def_dom = (default_domain or "research").strip().lower() or "research"
+    if group_scope is None:
+        return (requested_domain or def_dom).strip().lower() or def_dom
+    gdom = _resolve_group_domain(conn, group_id, group_scope[0])
+    if requested_domain is None or not str(requested_domain).strip():
+        if def_dom == "all":
+            return "all"
+        return "research" if gdom == "research" else "all"
+    req_l = str(requested_domain).strip().lower()
+    if req_l == "all":
+        return "all"
+    if req_l == "research" and gdom != "research":
+        return "all"
+    return req_l
+
+
 def _resolve_active_corpus_workspace_id(conn: sqlite3.Connection, requested: str | None) -> str:
     req = str(requested or "").strip()
     if req:
@@ -977,7 +1044,7 @@ def query_projects(
     *,
     workspace_id: str | None = None,
     status: str | None = None,
-    domain: str = "research",
+    domain: str | None = "research",
     group_id: str | None = None,
     parent_id: str | None = None,
     sort: str = "s_main",
@@ -992,7 +1059,7 @@ def query_projects(
         params.append(status)
 
     group_scope = _resolve_group_scope(conn, group_id)
-    eff_domain = "all" if group_scope is not None else (domain or "research").lower()
+    eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope)
     if eff_domain != "all":
         where.append("p.domain = ?")
         params.append(eff_domain)
@@ -2262,6 +2329,10 @@ def query_organic_slides(
     *,
     project_id: str | None = None,
     include_children: bool = True,
+    workspace_id: str | None = None,
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
+    domain: str | None = None,
     q: str | None = None,
     include_scratch: bool = False,
     limit: int = 60,
@@ -2289,6 +2360,27 @@ def query_organic_slides(
         ph_p = ",".join("?" for _ in included_project_ids)
         where_parts.append(f"f.project_id IN ({ph_p})")
         params.extend(included_project_ids)
+    if workspace_id:
+        where_parts.append("f.workspace_id = ?")
+        params.append(workspace_id)
+    if workspace_ids is not None or project_ids is not None:
+        g_parts: list[str] = []
+        if workspace_ids:
+            ph_w = ",".join("?" for _ in workspace_ids)
+            g_parts.append(f"f.workspace_id IN ({ph_w})")
+            params.extend(sorted(workspace_ids))
+        if project_ids:
+            ph_gp = ",".join("?" for _ in project_ids)
+            g_parts.append(f"f.project_id IN ({ph_gp})")
+            params.extend(sorted(project_ids))
+        where_parts.append(f"({' OR '.join(g_parts)})" if g_parts else "1=0")
+    dom_l = (domain or "all").strip().lower()
+    if dom_l != "all":
+        if dom_l == "research":
+            where_parts.append("COALESCE(p.domain, w.domain, 'research') IN ('research', 'coursework', 'personal')")
+        else:
+            where_parts.append("COALESCE(p.domain, w.domain, 'research') = ?")
+            params.append(dom_l)
 
     raw_rows = conn.execute(
         f"""
@@ -2297,6 +2389,8 @@ def query_organic_slides(
                f.verification_tier, f.page_count, f.source_revision,
                COALESCE(agg.indexed_slides, 0) AS indexed_slides
         FROM files f
+        LEFT JOIN projects p ON p.id = f.project_id
+        LEFT JOIN workspaces w ON w.id = f.workspace_id
         LEFT JOIN (
             SELECT file_id, COUNT(*) AS indexed_slides
             FROM ppt_slides
@@ -2642,6 +2736,10 @@ def query_media_list(
     q: str | None = None,
     modality: str = "all",
     project_id: str | None = None,
+    workspace_id: str | None = None,
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
+    domain: str | None = None,
     has_caption: bool | None = None,
     limit: int = 40,
     offset: int = 0,
@@ -2651,6 +2749,27 @@ def query_media_list(
     if project_id:
         where.append("m.project_id = ?")
         params.append(project_id)
+    if workspace_id:
+        where.append("m.workspace_id = ?")
+        params.append(workspace_id)
+    if workspace_ids is not None or project_ids is not None:
+        g_parts: list[str] = []
+        if workspace_ids:
+            ph_w = ",".join("?" for _ in workspace_ids)
+            g_parts.append(f"m.workspace_id IN ({ph_w})")
+            params.extend(sorted(workspace_ids))
+        if project_ids:
+            ph_p = ",".join("?" for _ in project_ids)
+            g_parts.append(f"m.project_id IN ({ph_p})")
+            params.extend(sorted(project_ids))
+        where.append(f"({' OR '.join(g_parts)})" if g_parts else "1=0")
+    dom_l = (domain or "all").strip().lower()
+    if dom_l != "all":
+        if dom_l == "research":
+            where.append("COALESCE(p.domain, w.domain, 'research') IN ('research', 'coursework', 'personal')")
+        else:
+            where.append("COALESCE(p.domain, w.domain, 'research') = ?")
+            params.append(dom_l)
     if has_caption is True:
         where.append("(m.inherited_caption != '' OR m.vlm_caption != '' OR m.ocr_text != '')")
     elif has_caption is False:
@@ -2666,13 +2785,13 @@ def query_media_list(
         params.extend([like_p] * 9)
 
     base_where = " AND ".join(where)
+    join_sql = "FROM media_assets m JOIN files f ON f.id = m.file_id LEFT JOIN projects p ON p.id = m.project_id LEFT JOIN workspaces w ON w.id = m.workspace_id"
 
     # Modality counts across the current filter (excluding modality filter itself so UI tabs show totals)
     count_rows = conn.execute(
         f"""
         SELECT m.modality, COUNT(*) AS c
-        FROM media_assets m
-        JOIN files f ON f.id = m.file_id
+        {join_sql}
         WHERE {base_where}
         GROUP BY m.modality;
         """,
@@ -2688,7 +2807,7 @@ def query_media_list(
 
     total = int(
         conn.execute(
-            f"SELECT COUNT(*) AS c FROM media_assets m JOIN files f ON f.id = m.file_id WHERE {mod_where};",
+            f"SELECT COUNT(*) AS c {join_sql} WHERE {mod_where};",
             mod_params,
         ).fetchone()["c"]
     )
@@ -2696,8 +2815,7 @@ def query_media_list(
     rows = conn.execute(
         f"""
         SELECT m.*, f.rel_path, f.abs_path, f.name, f.size_bytes
-        FROM media_assets m
-        JOIN files f ON f.id = m.file_id
+        {join_sql}
         WHERE {mod_where}
         ORDER BY
             CASE WHEN m.inherited_caption != '' THEN 0 ELSE 1 END ASC,
@@ -6582,14 +6700,44 @@ def query_file_peek(
     slide_thumbs: list[dict[str, Any]] = []
     if ext_l == ".pptx":
         srows = conn.execute(
-            "SELECT slide_no, title FROM ppt_slides WHERE file_id = ? ORDER BY slide_no ASC LIMIT 8;",
+            "SELECT slide_no, title FROM ppt_slides WHERE file_id = ? ORDER BY slide_no ASC;",
             (file_id,),
         ).fetchall()
+        by_sno: dict[int, str] = {}
         for sr in srows:
             sno = int(sr["slide_no"])
             st = clean_inline_text(str(sr["title"] or ""), 90)
             if not st or re.match(r"^\d{1,3}$", st):
                 st = f"Slide #{sno}"
+            by_sno[sno] = st
+
+        pptx_cnt_fn = getattr(_thumb_engine_mod, "get_pptx_slide_count", None)
+        disk_pptx_cnt = 0
+        if callable(pptx_cnt_fn) and abs_p.is_file():
+            try:
+                disk_pptx_cnt = int(pptx_cnt_fn(abs_p) or 0)
+            except Exception:
+                disk_pptx_cnt = 0
+        elif abs_p.is_file():
+            try:
+                import zipfile
+
+                with zipfile.ZipFile(str(abs_p), "r") as zf:
+                    disk_pptx_cnt = sum(
+                        1 for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")
+                    )
+            except Exception:
+                disk_pptx_cnt = 0
+
+        total_slides = max(
+            len(by_sno),
+            max(by_sno.keys(), default=0),
+            disk_pptx_cnt,
+            int(frow["page_count"] or 0),
+            1,
+        )
+        for sno in range(1, total_slides + 1):
+            st = by_sno.get(sno) or (clean_inline_text(Path(name).stem, 90) if sno == 1 and not by_sno else f"Slide #{sno}")
             slide_thumbs.append(
                 {
                     "slide_no": sno,
@@ -6597,31 +6745,25 @@ def query_file_peek(
                     "thumb_url": f"/api/slides/{file_id}/{sno}/thumb",
                 }
             )
-        if not slide_thumbs:
-            slide_thumbs.append(
-                {
-                    "slide_no": 1,
-                    "title": clean_inline_text(Path(name).stem, 90) or "Slide #1",
-                    "thumb_url": f"/api/slides/{file_id}/1/thumb",
-                }
-            )
         if "(已索引" in human_sum or human_sum.startswith("Presentation ("):
             titles_clean = [s["title"] for s in slide_thumbs if not s["title"].startswith("Slide #")]
             if titles_clean:
-                sc = int(frow["page_count"] or len(slide_thumbs))
-                human_sum = f"学术汇报 PPT（共 {sc} 页）：涵盖 {'；'.join(titles_clean[:3])}"[:240]
+                human_sum = f"学术汇报 PPT（共 {total_slides} 页）：涵盖 {'；'.join(titles_clean[:3])}"[:240]
     elif ext_l == ".ppt":
         # Route `.ppt` slide_thumbs through universal `/api/files/{id}/thumb?page=N` so both OOXML & OLE2 `.ppt` render 200 WebP!
-        ppt_cnt = 1
+        ppt_cnt = int(frow["page_count"] or 0) or 1
         try:
             import zipfile
 
             if abs_p.is_file() and abs_p.open("rb").read(4) == b"PK\x03\x04":
                 with zipfile.ZipFile(str(abs_p), "r") as zf:
-                    ppt_cnt = max(1, sum(1 for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")))
+                    ppt_cnt = max(
+                        ppt_cnt,
+                        sum(1 for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")),
+                    )
         except Exception:
-            ppt_cnt = 1
-        for sno in range(1, min(ppt_cnt, 8) + 1):
+            pass
+        for sno in range(1, max(1, ppt_cnt) + 1):
             slide_thumbs.append(
                 {
                     "slide_no": sno,
@@ -6766,16 +6908,24 @@ def query_file_peek(
 
     # Strict `page_count` vs `line_count` invariant (#172): NEVER report CSV row count as `page_count`!
     db_pc = int(frow["page_count"]) if (frow["page_count"] is not None and int(frow["page_count"]) > 0) else None
+    doc_pc_fn = getattr(_thumb_engine_mod, "get_document_page_count", None)
     resolved_page_count: int | None = None
     if ext_l == ".pdf":
-        resolved_page_count = db_pc or get_pdf_page_count(abs_p_str)
+        resolved_page_count = (
+            doc_pc_fn(conn, file_id, abs_p, ext_l, db_page_count=db_pc)
+            if callable(doc_pc_fn)
+            else (db_pc or get_pdf_page_count(abs_p_str))
+        )
     elif ext_l in OFFICE_PAGED_DOC_EXTS:
         p_kind = "word_paged"
-        resolved_page_count = get_office_doc_page_count(abs_p, file_id=file_id) or db_pc or 1
+        resolved_page_count = (
+            doc_pc_fn(conn, file_id, abs_p, ext_l, db_page_count=db_pc)
+            if callable(doc_pc_fn)
+            else (get_office_doc_page_count(abs_p, file_id=file_id) or db_pc or 1)
+        )
         thumb_url = f"/api/files/{file_id}/thumb?w=420&page={matched_page or 1}&v={THUMB_CACHE_GEN}"
     elif ext_l == ".pptx":
-        s_cnt = conn.execute("SELECT COUNT(*) FROM ppt_slides WHERE file_id = ?;", (file_id,)).fetchone()[0]
-        resolved_page_count = int(s_cnt) if int(s_cnt or 0) > 0 else (db_pc or len(slide_thumbs) or None)
+        resolved_page_count = len(slide_thumbs) if slide_thumbs else db_pc
     elif ext_l == ".ppt":
         resolved_page_count = len(slide_thumbs) if slide_thumbs else db_pc
     elif ext_l in (".xlsx", ".xlsm", ".xls", ".ods", ".opju", ".oggu", ".opj", ".ipynb"):
@@ -6796,7 +6946,16 @@ def query_file_peek(
                 "label": f"P{p_i:02d}",
                 "thumb_url": f"/api/files/{file_id}/thumb?w=420&page={p_i}&v={THUMB_CACHE_GEN}",
             }
-            for p_i in range(1, min(int(resolved_page_count), 60) + 1)
+            for p_i in range(1, int(resolved_page_count) + 1)
+        ]
+    elif ext_l in (".pptx", ".ppt") and slide_thumbs:
+        page_thumbs_out = [
+            {
+                "page_no": int(st_item["slide_no"]),
+                "label": f"P{int(st_item['slide_no']):02d}",
+                "thumb_url": str(st_item["thumb_url"]),
+            }
+            for st_item in slide_thumbs
         ]
     elif ext_l in (".xlsx", ".xlsm", ".xls", ".ods") and sheet_names:
         page_thumbs_out = [
@@ -6805,7 +6964,7 @@ def query_file_peek(
                 "label": sh_nm[:18],
                 "thumb_url": f"/api/files/{file_id}/thumb?w=480&page={s_i}&v={THUMB_CACHE_GEN}",
             }
-            for s_i, sh_nm in enumerate(sheet_names[:24], start=1)
+            for s_i, sh_nm in enumerate(sheet_names[:48], start=1)
         ]
     elif ext_l in (".opju", ".oggu", ".opj", ".ipynb", ".tif", ".tiff") and resolved_page_count and resolved_page_count > 1:
         page_thumbs_out = [
@@ -6814,8 +6973,29 @@ def query_file_peek(
                 "label": f"#{p_i}",
                 "thumb_url": f"/api/files/{file_id}/thumb?w=480&page={p_i}&v={THUMB_CACHE_GEN}",
             }
-            for p_i in range(1, min(int(resolved_page_count), 24) + 1)
+            for p_i in range(1, min(int(resolved_page_count), 64) + 1)
         ]
+
+    # Attach live HTML serving metadata for `.html`/`.htm` files so UniversalFilePeek can render real screenshots + sandboxed preview
+    web_app_id: str | None = None
+    web_app_preview_url: str | None = None
+    serve_url: str | None = None
+    if ext_l in (".html", ".htm"):
+        try:
+            wa_row = conn.execute(
+                "SELECT id, preview_status FROM web_apps WHERE COALESCE(is_missing, 0) = 0 AND (file_id = ? OR LOWER(abs_path) = LOWER(?)) LIMIT 1;",
+                (file_id, abs_p_str),
+            ).fetchone()
+            if wa_row is not None and wa_row["id"]:
+                web_app_id = str(wa_row["id"])
+                serve_url = f"/api/apps/serve/{web_app_id}"
+                p_st = str(wa_row["preview_status"] or "").lower()
+                if p_st == "ready":
+                    web_app_preview_url = f"/api/apps/web/preview/{web_app_id}"
+            else:
+                serve_url = f"/api/files/{file_id}/html"
+        except sqlite3.OperationalError:
+            serve_url = f"/api/files/{file_id}/html"
 
     if not text_outline:
         text_outline = [f"{fmt_info['description_cn']} · {size_b:,} B"]
@@ -6892,6 +7072,10 @@ def query_file_peek(
         "text_outline": text_outline[:6],
         "version_peers": version_peers,
         "match_locations": match_locations,
+        "web_app_id": web_app_id,
+        "web_app_preview_url": web_app_preview_url,
+        "web_app_serve_url": serve_url,
+        "serve_url": serve_url,
     }
 
 
@@ -10967,7 +11151,7 @@ def query_constellation_graph(
         )
 
     group_scope = _resolve_group_scope(conn, group_id)
-    eff_domain = "all" if group_scope is not None else (domain or "research").lower()
+    eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope)
     where_parts: list[str] = ["1=1"]
     domain_params: list[Any] = []
     if eff_domain != "all":
@@ -11088,15 +11272,15 @@ def query_constellation_graph(
                     nxt.add(p["parent_id"])
                 if p["parent_id"] in frontier:
                     nxt.add(pid)
-            # Knowledge edges
+            # Knowledge edges (stay strictly inside scoped projects when group/domain scoped)
             for er in all_edges:
                 if not include_concepts and _is_concept_or_zotero_edge(er):
                     continue
                 sid = str(er["source_id"])
                 tid = str(er["target_id"])
-                if sid in frontier:
+                if sid in frontier and tid in projects_by_id:
                     nxt.add(tid)
-                if tid in frontier:
+                if tid in frontier and sid in projects_by_id:
                     nxt.add(sid)
             nxt -= visited
             visited |= nxt
@@ -11194,7 +11378,7 @@ def query_constellation_graph(
                 ORDER BY last_modified_at DESC
                 LIMIT ?;
                 """,
-                [*vis_projs, domain.lower(), domain.lower(), rem],
+                [*vis_projs, eff_domain, eff_domain, rem],
             ).fetchall()
             for sr in sess_rows:
                 cid = str(sr["id"])
@@ -11304,6 +11488,8 @@ def _enrich_overview_projects_visuals_and_resonance(
     conn: sqlite3.Connection,
     active_radar: list[dict[str, Any]],
     resurface_orbit: list[dict[str, Any]],
+    *,
+    allowed_peer_pids: set[str] | None = None,
 ) -> None:
     """Attach `hero_visual_url`, `hero_visual_label`, and concrete entity-level `resonance_evidence` (<12 ms cold / <0.2 ms warm)."""
     all_projs = [*active_radar, *resurface_orbit]
@@ -11312,7 +11498,8 @@ def _enrich_overview_projects_visuals_and_resonance(
 
     pids_ordered = list(dict.fromkeys(str(p["id"]) for p in all_projs if p.get("id")))
     active_set = {str(p["id"]) for p in active_radar if p.get("id")}
-    cache_k = "|".join(pids_ordered)
+    scope_sig = "|".join(sorted(allowed_peer_pids)) if allowed_peer_pids is not None else "*"
+    cache_k = "|".join(pids_ordered) + "::" + scope_sig
     now_m = time.monotonic()
     cached = _OVERVIEW_ENRICH_CACHE.get(cache_k)
     if cached is not None and (now_m - cached[0]) < 20.0:
@@ -11596,6 +11783,8 @@ def _enrich_overview_projects_visuals_and_resonance(
                     continue
                 if (sp in sc_set and tp not in sc_set) or (tp in sc_set and sp not in sc_set):
                     peer_raw = tp if sp in sc_set else sp
+                    if allowed_peer_pids is not None and peer_raw not in allowed_peer_pids:
+                        continue
                     # Prefer peers currently in `active_radar`
                     if best_ast_ce is None or (_family_root(peer_raw) in active_set or peer_raw in active_set):
                         best_ast_ce = ce
@@ -11642,6 +11831,8 @@ def _enrich_overview_projects_visuals_and_resonance(
                 if (sid in sc_set and tid in sc_set) or (sid not in sc_set and tid not in sc_set):
                     continue
                 peer_pid = tid if sid in sc_set else sid
+                if allowed_peer_pids is not None and peer_pid not in allowed_peer_pids:
+                    continue
                 if peer_pid not in proj_lookup or _family_root(peer_pid) == _family_root(pid):
                     continue
                 evs = ev_by_ke.get(int(er["id"]), [])
@@ -12106,7 +12297,7 @@ def create_app(
     # 2. GET /api/overview
     @app.get("/api/overview")
     def api_overview(
-        domain: str = Query("research"),
+        domain: str | None = Query(None),
         group_id: str | None = Query(None),
         limit_active: int = Query(8, ge=1, le=50),
         limit_resurf: int = Query(3, ge=1, le=20),
@@ -12114,7 +12305,7 @@ def create_app(
         conn = _open_conn(read_only=False)
         try:
             group_scope = _resolve_group_scope(conn, group_id)
-            eff_domain = "all" if group_scope is not None else (domain or "research").lower()
+            eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope)
 
             dom_clauses: list[str] = []
             dom_params: list[Any] = []
@@ -12122,8 +12313,12 @@ def create_app(
                 dom_clauses.append("p.domain = ?")
                 dom_params.append(eff_domain)
             empty_group = False
+            scoped_ws_ids: set[str] | None = None
+            scoped_proj_ids: set[str] | None = None
             if group_scope is not None:
                 ws_ids, proj_ids = group_scope
+                scoped_ws_ids = set(ws_ids)
+                scoped_proj_ids = set(proj_ids)
                 if not ws_ids and not proj_ids:
                     empty_group = True
                 else:
@@ -12173,7 +12368,21 @@ def create_app(
                     [utc_now_iso(), *dom_params, int(limit_resurf)],
                 ).fetchall()
                 resurface_orbit = [serialize_project(r) for r in resurf_rows]
-                _enrich_overview_projects_visuals_and_resonance(conn, active_radar, resurface_orbit)
+                allowed_peers: set[str] | None = None
+                if group_scope is not None or eff_domain != "all":
+                    allowed_peers = {
+                        str(r[0])
+                        for r in conn.execute(
+                            f"SELECT p.id FROM projects p WHERE 1=1 {dom_where};",
+                            dom_params,
+                        ).fetchall()
+                    }
+                _enrich_overview_projects_visuals_and_resonance(
+                    conn,
+                    active_radar,
+                    resurface_orbit,
+                    allowed_peer_pids=allowed_peers,
+                )
 
                 anc_clauses: list[str] = []
                 anc_params: list[Any] = []
@@ -12260,56 +12469,145 @@ def create_app(
                         dom_params,
                     ).fetchone()["c"]
                 )
+                conv_clauses: list[str] = ["1=1"]
+                conv_params: list[Any] = []
+                if eff_domain != "all":
+                    conv_clauses.append("domain = ?")
+                    conv_params.append(eff_domain)
+                if group_scope is not None:
+                    ws_ids, proj_ids = group_scope
+                    cc_parts: list[str] = []
+                    if proj_ids:
+                        cc_parts.append(f"project_id IN ({','.join('?' for _ in proj_ids)})")
+                        conv_params.extend(sorted(proj_ids))
+                    if ws_ids:
+                        cc_parts.append(f"workspace_id IN ({','.join('?' for _ in ws_ids)})")
+                        conv_params.extend(sorted(ws_ids))
+                    conv_clauses.append(f"({' OR '.join(cc_parts)})" if cc_parts else "1=0")
                 c_cnt = int(
                     conn.execute(
-                        "SELECT COUNT(*) AS c FROM conversations WHERE ? = 'all' OR domain = ?;",
-                        (eff_domain, eff_domain),
+                        f"SELECT COUNT(*) AS c FROM conversations WHERE {' AND '.join(conv_clauses)};",
+                        conv_params,
                     ).fetchone()["c"]
                 )
                 a_cnt = int(
                     conn.execute(
-                        "SELECT COUNT(*) AS c FROM conversation_anchors WHERE is_duplicate_branch = 0 AND (? = 'all' OR domain = ?);",
-                        (eff_domain, eff_domain),
+                        f"SELECT COUNT(*) AS c FROM conversation_anchors a WHERE a.is_duplicate_branch = 0 {anc_where};",
+                        anc_params,
                     ).fetchone()["c"]
                 )
 
-            hyg_rows = conn.execute(
-                """
-                SELECT * FROM hygiene_findings
-                WHERE is_dismissed = 0 AND severity IN ('critical', 'warning')
-                ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END ASC, wasted_bytes DESC
-                LIMIT 8;
-                """
-            ).fetchall()
-            critical_hygiene = [serialize_hygiene(r) for r in hyg_rows]
-
-            # Totals — read precomputed corpus workspace counters (<0.1ms) instead of full-table scan
-            ws_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM workspaces WHERE enabled = 1;").fetchone()["c"])
-            ws_agg = conn.execute(
-                """
-                SELECT COALESCE(SUM(file_count), 0) AS c, COALESCE(SUM(total_bytes), 0) AS b
-                FROM workspaces
-                WHERE enabled = 1 AND kind IN ('corpus', 'external_corpus');
-                """
-            ).fetchone()
-            active_files_total = int(ws_agg["c"] or 0)
-            active_bytes_total = int(ws_agg["b"] or 0)
-            if active_files_total == 0:
-                f_agg = conn.execute(
-                    "SELECT COUNT(*) AS c, COALESCE(SUM(size_bytes), 0) AS b FROM files WHERE is_excluded = 0;"
+            # Scope hygiene & totals strictly by group_scope when a group is selected
+            if group_scope is not None:
+                ws_list = sorted(scoped_ws_ids or set())
+                proj_list = sorted(scoped_proj_ids or set())
+                if ws_list:
+                    ph_ws = ",".join("?" for _ in ws_list)
+                    hyg_rows = conn.execute(
+                        f"""
+                        SELECT * FROM hygiene_findings
+                        WHERE is_dismissed = 0 AND severity IN ('critical', 'warning')
+                          AND workspace_id IN ({ph_ws})
+                        ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END ASC, wasted_bytes DESC
+                        LIMIT 8;
+                        """,
+                        ws_list,
+                    ).fetchall()
+                    ws_cnt = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) AS c FROM workspaces WHERE enabled = 1 AND id IN ({ph_ws});",
+                            ws_list,
+                        ).fetchone()["c"]
+                    )
+                    ws_agg = conn.execute(
+                        f"""
+                        SELECT COALESCE(SUM(file_count), 0) AS c, COALESCE(SUM(total_bytes), 0) AS b
+                        FROM workspaces
+                        WHERE enabled = 1 AND kind IN ('corpus', 'external_corpus') AND id IN ({ph_ws});
+                        """,
+                        ws_list,
+                    ).fetchone()
+                    active_files_total = int(ws_agg["c"] or 0)
+                    active_bytes_total = int(ws_agg["b"] or 0)
+                    if active_files_total == 0:
+                        f_agg = conn.execute(
+                            f"SELECT COUNT(*) AS c, COALESCE(SUM(size_bytes), 0) AS b FROM files WHERE is_excluded = 0 AND workspace_id IN ({ph_ws});",
+                            ws_list,
+                        ).fetchone()
+                        active_files_total = int(f_agg["c"] or 0)
+                        active_bytes_total = int(f_agg["b"] or 0)
+                    m_cnt = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) AS c FROM media_assets WHERE workspace_id IN ({ph_ws});",
+                            ws_list,
+                        ).fetchone()["c"]
+                    )
+                    s_cnt = int(
+                        conn.execute(
+                            f"""
+                            SELECT COUNT(*) AS c
+                            FROM ppt_slides s
+                            JOIN files f ON f.id = s.file_id
+                            WHERE f.workspace_id IN ({ph_ws});
+                            """,
+                            ws_list,
+                        ).fetchone()["c"]
+                    )
+                    h_agg = conn.execute(
+                        f"SELECT COUNT(*) AS c, COALESCE(SUM(wasted_bytes), 0) AS b FROM hygiene_findings WHERE is_dismissed = 0 AND workspace_id IN ({ph_ws});",
+                        ws_list,
+                    ).fetchone()
+                else:
+                    hyg_rows = []
+                    ws_cnt = 0
+                    active_files_total = 0
+                    active_bytes_total = 0
+                    m_cnt = 0
+                    s_cnt = 0
+                    h_agg = {"c": 0, "b": 0}
+                try:
+                    raw_guides = list_archive_guides(conn, include_content=False, limit=30)
+                    proj_set_g = set(proj_list)
+                    archive_guides_items = [
+                        g for g in raw_guides if not g.get("project_id") or str(g.get("project_id")) in proj_set_g
+                    ][:12]
+                except Exception:
+                    archive_guides_items = []
+            else:
+                hyg_rows = conn.execute(
+                    """
+                    SELECT * FROM hygiene_findings
+                    WHERE is_dismissed = 0 AND severity IN ('critical', 'warning')
+                    ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END ASC, wasted_bytes DESC
+                    LIMIT 8;
+                    """
+                ).fetchall()
+                ws_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM workspaces WHERE enabled = 1;").fetchone()["c"])
+                ws_agg = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(file_count), 0) AS c, COALESCE(SUM(total_bytes), 0) AS b
+                    FROM workspaces
+                    WHERE enabled = 1 AND kind IN ('corpus', 'external_corpus');
+                    """
                 ).fetchone()
-                active_files_total = int(f_agg["c"] or 0)
-                active_bytes_total = int(f_agg["b"] or 0)
-            m_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM media_assets;").fetchone()["c"])
-            s_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM ppt_slides;").fetchone()["c"])
-            h_agg = conn.execute(
-                "SELECT COUNT(*) AS c, COALESCE(SUM(wasted_bytes), 0) AS b FROM hygiene_findings WHERE is_dismissed = 0;"
-            ).fetchone()
-
-            try:
-                archive_guides_items = list_archive_guides(conn, include_content=False, limit=12)
-            except Exception:
-                archive_guides_items = []
+                active_files_total = int(ws_agg["c"] or 0)
+                active_bytes_total = int(ws_agg["b"] or 0)
+                if active_files_total == 0:
+                    f_agg = conn.execute(
+                        "SELECT COUNT(*) AS c, COALESCE(SUM(size_bytes), 0) AS b FROM files WHERE is_excluded = 0;"
+                    ).fetchone()
+                    active_files_total = int(f_agg["c"] or 0)
+                    active_bytes_total = int(f_agg["b"] or 0)
+                m_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM media_assets;").fetchone()["c"])
+                s_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM ppt_slides;").fetchone()["c"])
+                h_agg = conn.execute(
+                    "SELECT COUNT(*) AS c, COALESCE(SUM(wasted_bytes), 0) AS b FROM hygiene_findings WHERE is_dismissed = 0;"
+                ).fetchone()
+                try:
+                    archive_guides_items = list_archive_guides(conn, include_content=False, limit=12)
+                except Exception:
+                    archive_guides_items = []
+            critical_hygiene = [serialize_hygiene(r) for r in hyg_rows]
 
             return {
                 "generated_at": utc_now_iso(),
@@ -12341,7 +12639,7 @@ def create_app(
     def api_projects(
         workspace_id: str | None = Query(None),
         status: str | None = Query(None),
-        domain: str = Query("research"),
+        domain: str | None = Query(None),
         group_id: str | None = Query(None),
         parent_id: str | None = Query(None),
         sort: str = Query("s_main"),
@@ -12602,8 +12900,9 @@ def create_app(
         finally:
             conn.close()
 
-    # 4c-0. GET /api/files/{file_id}/thumb (Universal Open-Source WebP thumbnail engine for ALL 78,247 files!)
+    # 4c-0. GET /api/files/{file_id}/thumb (+ alias /api/thumb/file/{file_id})
     @app.get("/api/files/{file_id}/thumb")
+    @app.get("/api/thumb/file/{file_id}")
     def api_file_thumb(
         file_id: str,
         w: int = Query(480, ge=64, le=2400),
@@ -12684,6 +12983,173 @@ def create_app(
             )
         finally:
             conn.close()
+
+    # 4c-0c. GET /api/files/{file_id}/html + /ws-asset/{rel_path:path}
+    # (Strictly read-only workspace-confined HTML & relative-asset serving for UniversalFilePeek live iframe!)
+    _HTML_WS_ASSET_EXTS: dict[str, str] = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+        ".svg": "image/svg+xml",
+        ".ico": "image/x-icon",
+        ".tif": "image/tiff",
+        ".tiff": "image/tiff",
+        ".css": "text/css; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".mjs": "application/javascript; charset=utf-8",
+        ".cjs": "application/javascript; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".html": "text/html; charset=utf-8",
+        ".htm": "text/html; charset=utf-8",
+        ".txt": "text/plain; charset=utf-8",
+        ".csv": "text/csv; charset=utf-8",
+        ".tsv": "text/tab-separated-values; charset=utf-8",
+        ".woff": "font/woff",
+        ".woff2": "font/woff2",
+        ".ttf": "font/ttf",
+        ".otf": "font/otf",
+        ".eot": "application/vnd.ms-fontobject",
+        ".map": "application/json",
+        ".pdf": "application/pdf",
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+    }
+
+    @app.get("/api/files/{file_id}/html")
+    def api_file_html_readonly(file_id: str) -> Response:
+        conn = _open_conn(read_only=resolved_db.exists())
+        try:
+            row = conn.execute(
+                "SELECT id, workspace_id, abs_path, rel_path, ext, size_bytes, is_excluded FROM files WHERE id = ?;",
+                (file_id,),
+            ).fetchone()
+            if row is None or int(row["is_excluded"] or 0) == 1:
+                raise HTTPException(status_code=404, detail=f"File not found: {file_id}")
+            rel_p = str(row["rel_path"] or "")
+            if is_privacy_excluded(rel_p)[0]:
+                raise HTTPException(status_code=403, detail="File excluded by privacy policy.")
+            abs_p = Path(strip_win_extended_prefix(str(row["abs_path"] or "")))
+            ext_l = (str(row["ext"] or "") or abs_p.suffix).lower()
+            if ext_l not in (".html", ".htm"):
+                raise HTTPException(status_code=415, detail=f"Not an HTML document: {ext_l}")
+            if not abs_p.exists() or not abs_p.is_file():
+                raise HTTPException(status_code=404, detail="HTML file missing on disk.")
+            if abs_p.stat().st_size > 30 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="HTML file exceeds preview size limit.")
+            html_text = abs_p.read_text(encoding="utf-8", errors="replace")
+
+            # Inject `<base href="/api/files/{file_id}/ws-asset/{parent_dir}/">` if absent so relative assets
+            # (`./assets/*`, `../comparison_plots/*.png`, `../../figures/*.png`) resolve cleanly inside workspace_root!
+            if not re.search(r"<base\b", html_text, re.IGNORECASE):
+                norm_rel = rel_p.replace("\\", "/").strip("/")
+                parent_rel = norm_rel.rsplit("/", 1)[0] if "/" in norm_rel else ""
+                enc_fid = _url_quote(file_id, safe="")
+                if parent_rel:
+                    enc_parent = "/".join(_url_quote(seg, safe="") for seg in parent_rel.split("/") if seg)
+                    base_href = f"/api/files/{enc_fid}/ws-asset/{enc_parent}/"
+                else:
+                    base_href = f"/api/files/{enc_fid}/ws-asset/"
+                base_tag = f'<base href="{base_href}">'
+                if re.search(r"<head\b[^>]*>", html_text, re.IGNORECASE):
+                    html_text = re.sub(
+                        r"(<head\b[^>]*>)",
+                        lambda m: f"{m.group(1)}\n{base_tag}",
+                        html_text,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                elif re.search(r"<html\b[^>]*>", html_text, re.IGNORECASE):
+                    html_text = re.sub(
+                        r"(<html\b[^>]*>)",
+                        lambda m: f"{m.group(1)}\n<head>{base_tag}</head>",
+                        html_text,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                else:
+                    html_text = f"{base_tag}\n{html_text}"
+
+            return HTMLResponse(
+                content=html_text,
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "frame-ancestors 'self'",
+                    "Cache-Control": "public, max-age=120",
+                },
+            )
+        finally:
+            conn.close()
+
+    @app.get("/api/files/{file_id}/ws-asset/{rel_path:path}")
+    def api_file_html_ws_asset(file_id: str, rel_path: str) -> Response:
+        if not rel_path or "\x00" in rel_path:
+            raise HTTPException(status_code=400, detail="Invalid asset path.")
+        decoded_rel = _url_unquote(rel_path).replace("\\", "/")
+        if "\x00" in decoded_rel or ":" in decoded_rel:
+            raise HTTPException(status_code=403, detail="Invalid asset path.")
+        raw_parts = [p for p in decoded_rel.split("/") if p not in ("", ".")]
+        if not raw_parts or any(p == ".." for p in raw_parts):
+            raise HTTPException(status_code=403, detail="Path traversal is not permitted.")
+
+        conn = _open_conn(read_only=resolved_db.exists())
+        try:
+            row = conn.execute(
+                """
+                SELECT f.id, f.workspace_id, f.abs_path, f.rel_path, f.ext, f.is_excluded,
+                       w.root_path AS ws_root_path
+                FROM files f
+                LEFT JOIN workspaces w ON w.id = f.workspace_id
+                WHERE f.id = ?;
+                """,
+                (file_id,),
+            ).fetchone()
+            if row is None or int(row["is_excluded"] or 0) == 1:
+                raise HTTPException(status_code=404, detail=f"File not found: {file_id}")
+            owner_rel = str(row["rel_path"] or "")
+            if is_privacy_excluded(owner_rel)[0]:
+                raise HTTPException(status_code=403, detail="File excluded by privacy policy.")
+            owner_abs = Path(strip_win_extended_prefix(str(row["abs_path"] or "")))
+            owner_ext = (str(row["ext"] or "") or owner_abs.suffix).lower()
+            if owner_ext not in (".html", ".htm"):
+                raise HTTPException(status_code=415, detail="Parent file is not an HTML document.")
+
+            ws_root_raw = str(row["ws_root_path"] or "").strip()
+            if ws_root_raw:
+                ws_root = Path(strip_win_extended_prefix(ws_root_raw)).resolve(strict=False)
+            else:
+                ws_root = owner_abs.parent.resolve(strict=False)
+        finally:
+            conn.close()
+
+        candidate = (ws_root.joinpath(*raw_parts)).resolve(strict=False)
+        try:
+            confined_rel = candidate.relative_to(ws_root).as_posix()
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail="Asset path escapes workspace boundary.") from exc
+
+        if is_privacy_excluded(confined_rel)[0]:
+            raise HTTPException(status_code=403, detail="Asset excluded by privacy policy.")
+
+        ext_l = candidate.suffix.lower()
+        mime = _HTML_WS_ASSET_EXTS.get(ext_l)
+        if mime is None:
+            raise HTTPException(status_code=403, detail=f"Unsupported static asset type: {ext_l}")
+        if not candidate.exists() or not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Workspace asset not found.")
+        if candidate.stat().st_size > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Workspace asset exceeds preview limit.")
+
+        return FileResponse(
+            str(candidate),
+            media_type=mime or (mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"),
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "public, max-age=300",
+            },
+        )
 
     # 4c-1. GET /api/files/{file_id}/peek (Zero-lag <15ms hover peek with preview, vernacular summary & match_locations)
     @app.get("/api/files/{file_id}/peek")
@@ -12769,8 +13235,9 @@ def create_app(
         finally:
             conn.close()
 
-    # 6. GET /api/folders/tree
+    # 6. GET /api/folders/tree (+ alias /api/folder-tree)
     @app.get("/api/folders/tree")
+    @app.get("/api/folder-tree")
     def api_folders_tree(
         workspace_id: str | None = Query(None),
         path: str = Query(""),
@@ -12819,7 +13286,7 @@ def create_app(
         include_files: bool = Query(False),
         include_sessions: bool = Query(True),
         include_concepts: bool = Query(False),
-        domain: str = Query("research"),
+        domain: str | None = Query(None),
         group_id: str | None = Query(None),
         limit_nodes: int = Query(120, ge=5, le=400),
     ) -> dict[str, Any]:
@@ -12847,7 +13314,7 @@ def create_app(
         modality: str = Query("all"),
         project_id: str | None = Query(None),
         workspace_id: str | None = Query(None),
-        domain: str = Query("research"),
+        domain: str | None = Query(None),
         group_id: str | None = Query(None),
         limit: int = Query(20, ge=1, le=100),
         everything: bool = Query(False),
@@ -12855,11 +13322,14 @@ def create_app(
         conn = _open_conn(read_only=resolved_db.exists())
         try:
             group_scope = _resolve_group_scope(conn, group_id)
-            eff_domain = "all" if group_scope is not None else domain
+            eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope, default_domain="all")
             eff_ws = workspace_id
-            fetch_limit = limit
+            scoped_ws_ids: set[str] | None = None
+            scoped_proj_ids: set[str] | None = None
             if group_scope is not None:
                 ws_ids, proj_ids = group_scope
+                scoped_ws_ids = set(ws_ids)
+                scoped_proj_ids = set(proj_ids)
                 if not ws_ids and not proj_ids:
                     return {
                         "query": q,
@@ -12871,14 +13341,10 @@ def create_app(
                         "channels_used": [],
                         "vector_status": get_vector_status(conn),
                         "hits": [],
-                        "project_network": {"projects": [], "edges": []},
+                        "project_network": {"projects": [], "edges": [], "causal_edges": []},
                         "deepseek": None,
                         "everything_hits": [],
                     }
-                if eff_ws is None and len(ws_ids) == 1 and not proj_ids:
-                    eff_ws = next(iter(ws_ids))
-                else:
-                    fetch_limit = min(100, max(limit * 3, 60))
 
             res = unified_search(
                 conn,
@@ -12887,8 +13353,10 @@ def create_app(
                 modality=modality,
                 project_id=project_id,
                 workspace_id=eff_ws,
+                workspace_ids=scoped_ws_ids,
+                project_ids=scoped_proj_ids,
                 domain=eff_domain,
-                limit=fetch_limit,
+                limit=limit,
                 everything=False,
             )
             if group_scope is not None:
@@ -12900,7 +13368,29 @@ def create_app(
                 ]
                 res["hits"] = filtered_hits[: int(limit)]
                 res["total_hits"] = len(filtered_hits)
+                pnet = res.get("project_network")
+                if isinstance(pnet, dict):
+                    kept_projs = [
+                        p for p in (pnet.get("projects") or []) if str(p.get("project_id") or p.get("id") or "") in proj_ids
+                    ]
+                    kept_pids = {str(p.get("project_id") or p.get("id") or "") for p in kept_projs}
+                    pnet["projects"] = kept_projs
+                    pnet["edges"] = [
+                        e
+                        for e in (pnet.get("edges") or [])
+                        if str(e.get("source") or e.get("source_id") or "") in kept_pids
+                        and str(e.get("target") or e.get("target_id") or "") in kept_pids
+                    ]
             _attach_causal_edges_to_project_network(conn, res.get("project_network"), res.get("hits") or [])
+            if group_scope is not None and isinstance(res.get("project_network"), dict):
+                _, proj_ids = group_scope
+                c_edges = res["project_network"].get("causal_edges") or []
+                res["project_network"]["causal_edges"] = [
+                    ce
+                    for ce in c_edges
+                    if (not ce.get("source_project_id") or str(ce.get("source_project_id")) in proj_ids)
+                    and (not ce.get("target_project_id") or str(ce.get("target_project_id")) in proj_ids)
+                ]
             return res
         finally:
             conn.close()
@@ -12911,17 +13401,27 @@ def create_app(
         q: str | None = Query(None),
         modality: str = Query("all"),
         project_id: str | None = Query(None),
+        workspace_id: str | None = Query(None),
+        group_id: str | None = Query(None),
+        domain: str | None = Query(None),
         has_caption: bool | None = Query(None),
         limit: int = Query(40, ge=1, le=200),
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
         conn = _open_conn(read_only=False)
         try:
+            group_scope = _resolve_group_scope(conn, group_id)
+            ws_ids, proj_ids = group_scope if group_scope is not None else (None, None)
+            eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope, default_domain="all")
             return query_media_list(
                 conn,
                 q=q,
                 modality=modality,
                 project_id=project_id,
+                workspace_id=workspace_id,
+                workspace_ids=ws_ids,
+                project_ids=proj_ids,
+                domain=eff_domain,
                 has_caption=has_caption,
                 limit=limit,
                 offset=offset,
@@ -12934,6 +13434,9 @@ def create_app(
     def api_media_organic(
         project_id: str | None = Query(None),
         include_children: bool = Query(True),
+        workspace_id: str | None = Query(None),
+        group_id: str | None = Query(None),
+        domain: str | None = Query(None),
         q: str | None = Query(None),
         signal: str = Query("all"),
         modality: str = Query("all"),
@@ -12943,10 +13446,17 @@ def create_app(
     ) -> dict[str, Any]:
         conn = _open_conn(read_only=resolved_db.exists())
         try:
+            group_scope = _resolve_group_scope(conn, group_id)
+            ws_ids, proj_ids = group_scope if group_scope is not None else (None, None)
+            eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope, default_domain="all")
             return build_organic_media_view(
                 conn,
                 project_id=project_id,
                 include_children=include_children,
+                workspace_id=workspace_id,
+                workspace_ids=ws_ids,
+                project_ids=proj_ids,
+                domain=eff_domain,
                 q=q,
                 signal=signal,
                 modality=modality,
@@ -12991,16 +13501,26 @@ def create_app(
     def api_slides_organic(
         project_id: str | None = Query(None),
         include_children: bool = Query(True),
+        workspace_id: str | None = Query(None),
+        group_id: str | None = Query(None),
+        domain: str | None = Query(None),
         q: str | None = Query(None),
         include_scratch: bool = Query(False),
         limit: int = Query(60, ge=1, le=200),
     ) -> dict[str, Any]:
         conn = _open_conn(read_only=resolved_db.exists())
         try:
+            group_scope = _resolve_group_scope(conn, group_id)
+            ws_ids, proj_ids = group_scope if group_scope is not None else (None, None)
+            eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope, default_domain="all")
             return query_organic_slides(
                 conn,
                 project_id=project_id,
                 include_children=include_children,
+                workspace_id=workspace_id,
+                workspace_ids=ws_ids,
+                project_ids=proj_ids,
+                domain=eff_domain,
                 q=q,
                 include_scratch=include_scratch,
                 limit=limit,
@@ -13221,13 +13741,16 @@ def create_app(
     def api_sessions(
         agent: str = Query("all"),
         project_id: str | None = Query(None),
-        domain: str = Query("research"),
+        domain: str | None = Query(None),
+        group_id: str | None = Query(None),
         q: str | None = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
         conn = _open_conn(read_only=False)
         try:
+            group_scope = _resolve_group_scope(conn, group_id)
+            eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope, default_domain="all")
             where: list[str] = ["1=1"]
             params: list[Any] = []
             if agent and agent.lower() != "all":
@@ -13236,9 +13759,19 @@ def create_app(
             if project_id:
                 where.append("c.project_id = ?")
                 params.append(project_id)
-            if domain and domain.lower() != "all":
+            if eff_domain != "all":
                 where.append("c.domain = ?")
-                params.append(domain.lower())
+                params.append(eff_domain)
+            if group_scope is not None:
+                ws_ids, proj_ids = group_scope
+                g_parts: list[str] = []
+                if proj_ids:
+                    g_parts.append(f"c.project_id IN ({','.join('?' for _ in proj_ids)})")
+                    params.extend(sorted(proj_ids))
+                if ws_ids:
+                    g_parts.append(f"c.workspace_id IN ({','.join('?' for _ in ws_ids)})")
+                    params.extend(sorted(ws_ids))
+                where.append(f"({' OR '.join(g_parts)})" if g_parts else "1=0")
             if q and q.strip():
                 lp = f"%{q.strip()}%"
                 where.append("(c.title LIKE ? OR c.preview LIKE ? OR c.cwd LIKE ?)")
@@ -13273,17 +13806,22 @@ def create_app(
         q: str = Query(..., min_length=1),
         agent: str = Query("all"),
         project_id: str | None = Query(None),
-        domain: str = Query("research"),
+        domain: str | None = Query(None),
+        group_id: str | None = Query(None),
         limit: int = Query(15, ge=1, le=50),
     ) -> dict[str, Any]:
         conn = _open_conn(read_only=False)
         try:
+            group_scope = _resolve_group_scope(conn, group_id)
+            eff_domain = _resolve_effective_domain(conn, domain, group_id, group_scope, default_domain="all")
+            proj_ids = group_scope[1] if group_scope is not None else None
             return locate_sessions(
                 conn,
                 q,
                 agent=agent,
                 project_id=project_id,
-                domain=domain,
+                project_ids=proj_ids,
+                domain=eff_domain,
                 limit=limit,
             )
         finally:
@@ -13315,21 +13853,31 @@ def create_app(
         finally:
             conn.close()
 
-    # 16. GET /api/hygiene (invariant unfiltered summary + real item_count totals)
+    # 16. GET /api/hygiene (invariant unfiltered summary + real item_count totals + strict group_id scoping)
     @app.get("/api/hygiene")
     def api_hygiene(
         workspace_id: str | None = Query(None),
+        group_id: str | None = Query(None),
         severity: str = Query("all"),
         finding_type: str | None = Query(None),
         include_dismissed: bool = Query(False),
     ) -> dict[str, Any]:
         conn = _open_conn(read_only=False)
         try:
+            group_scope = _resolve_group_scope(conn, group_id)
             base_where: list[str] = ["1=1"]
             base_params: list[Any] = []
             if workspace_id:
                 base_where.append("workspace_id = ?")
                 base_params.append(workspace_id)
+            if group_scope is not None:
+                ws_ids, _ = group_scope
+                if ws_ids:
+                    ph_ws = ",".join("?" for _ in ws_ids)
+                    base_where.append(f"workspace_id IN ({ph_ws})")
+                    base_params.extend(sorted(ws_ids))
+                else:
+                    base_where.append("1=0")
             if not include_dismissed:
                 base_where.append("is_dismissed = 0")
 
@@ -13592,18 +14140,18 @@ def create_app(
         return {"path": selected}
 
     @app.post("/api/onboarding/configure")
+    @app.post("/api/onboarding/apply")
     def api_onboarding_configure(req: OnboardingConfigureRequest) -> dict[str, Any]:
         conn = _open_conn(read_only=False)
         try:
             res = configure_onboarding(conn, req.model_dump())
-            _PROJECT_DETAIL_CACHE.clear()
-            _OVERVIEW_ENRICH_CACHE.clear()
-            invalidate_search_accelerator()
+            invalidate_all_caches()
             return res
         finally:
             conn.close()
 
     @app.post("/api/onboarding/generate-prompt")
+    @app.post("/api/onboarding/prompt")
     def api_onboarding_generate_prompt(req: OnboardingConfigureRequest) -> dict[str, Any]:
         return generate_agent_init_prompt(req.model_dump())
 
@@ -13870,16 +14418,44 @@ def create_app(
     @app.get("/api/apps/overview")
     def api_apps_overview(
         include_hidden: bool = Query(False),
+        group_id: str | None = Query(None),
+        workspace_id: str | None = Query(None),
     ) -> dict[str, Any]:
         conn = _open_conn(read_only=False)
         try:
-            return get_apps_hub_overview(conn, include_hidden=include_hidden, db_path=resolved_db)
+            sig_params = inspect.signature(get_apps_hub_overview).parameters
+            ov_kwargs: dict[str, Any] = {"include_hidden": include_hidden, "db_path": resolved_db}
+            if "group_id" in sig_params:
+                ov_kwargs["group_id"] = group_id
+            if "workspace_id" in sig_params:
+                ov_kwargs["workspace_id"] = workspace_id
+            res = get_apps_hub_overview(conn, **ov_kwargs)
+            if (group_id or workspace_id) and ("group_id" not in sig_params or "workspace_id" not in sig_params):
+                # Enforce strict group/workspace isolation on web_apps inside overview when caller filters by group_id/workspace_id
+                wa_sig = inspect.signature(list_project_web_apps).parameters
+                wa_kw: dict[str, Any] = {"include_hidden": include_hidden, "limit": 200, "db_path": resolved_db}
+                if "group_id" in wa_sig:
+                    wa_kw["group_id"] = group_id
+                if "workspace_id" in wa_sig:
+                    wa_kw["workspace_id"] = workspace_id
+                scoped_web = list_project_web_apps(conn, **wa_kw)
+                res["web_apps"] = scoped_web
+                if isinstance(res.get("counts"), dict) and isinstance(scoped_web, dict):
+                    res["counts"]["web_apps"] = int(scoped_web.get("total") or 0)
+                    res["counts"]["web_app_stacks"] = int(scoped_web.get("total_stacks") or 0)
+                    st_w = scoped_web.get("stats") or {}
+                    res["counts"]["collapsed_duplicates"] = int(st_w.get("collapsed_duplicates") or 0)
+                    res["counts"]["previews_ready"] = int(st_w.get("previews_ready") or 0)
+            return res
         finally:
             conn.close()
 
     @app.get("/api/apps/web")
+    @app.get("/api/webapps")
     def api_apps_web(
         project_id: str | None = Query(None),
+        workspace_id: str | None = Query(None),
+        group_id: str | None = Query(None),
         q: str | None = Query(None),
         tag: str | None = Query(None),
         source_origin: str | None = Query(None),
@@ -13888,16 +14464,64 @@ def create_app(
     ) -> dict[str, Any]:
         conn = _open_conn(read_only=False)
         try:
-            return list_project_web_apps(
-                conn,
-                project_id=project_id,
-                query=q,
-                tag=tag,
-                source_origin=source_origin,
-                include_hidden=include_hidden,
-                limit=limit,
-                db_path=resolved_db,
-            )
+            group_scope = _resolve_group_scope(conn, group_id)
+            sig_params = inspect.signature(list_project_web_apps).parameters
+            call_kwargs: dict[str, Any] = {
+                "project_id": project_id,
+                "query": q,
+                "tag": tag,
+                "source_origin": source_origin,
+                "include_hidden": include_hidden,
+                "limit": limit,
+                "db_path": resolved_db,
+            }
+            if "workspace_id" in sig_params:
+                call_kwargs["workspace_id"] = workspace_id
+            if "group_id" in sig_params:
+                call_kwargs["group_id"] = group_id
+            res = list_project_web_apps(conn, **call_kwargs)
+            if group_scope is not None or workspace_id:
+                ws_ids, proj_ids = group_scope if group_scope is not None else ({workspace_id} if workspace_id else set(), set())
+                if workspace_id and group_scope is None:
+                    proj_ids = {
+                        str(r[0])
+                        for r in conn.execute("SELECT id FROM projects WHERE workspace_id = ?;", (workspace_id,)).fetchall()
+                    }
+                # Defensive filtering if list_project_web_apps didn't natively filter by group_id/workspace_id
+                file_ws_by_fid: dict[str, str] = {}
+                if ws_ids:
+                    for fr_w in conn.execute("SELECT id, workspace_id FROM files WHERE LOWER(ext) IN ('.html', '.htm');").fetchall():
+                        file_ws_by_fid[str(fr_w[0])] = str(fr_w[1])
+
+                def _wa_in_scope(wa: dict[str, Any]) -> bool:
+                    pid_w = str(wa.get("project_id") or "")
+                    fid_w = str(wa.get("file_id") or "")
+                    wid_w = str(wa.get("workspace_id") or file_ws_by_fid.get(fid_w) or "")
+                    if pid_w and pid_w in proj_ids:
+                        return True
+                    if wid_w and wid_w in ws_ids:
+                        return True
+                    return False
+
+                if isinstance(res, dict):
+                    if isinstance(res.get("items"), list):
+                        res["items"] = [it for it in res["items"] if _wa_in_scope(it)]
+                        res["total"] = len(res["items"])
+                    if isinstance(res.get("groups"), list):
+                        kept_groups: list[dict[str, Any]] = []
+                        for grp in res["groups"]:
+                            vers = [v for v in (grp.get("versions") or []) if _wa_in_scope(v)]
+                            if vers:
+                                grp_copy = dict(grp)
+                                grp_copy["versions"] = vers
+                                grp_copy["version_count"] = len(vers)
+                                kept_groups.append(grp_copy)
+                            elif _wa_in_scope(grp):
+                                kept_groups.append(grp)
+                        res["groups"] = kept_groups
+                        if "total_groups" in res:
+                            res["total_groups"] = len(kept_groups)
+            return res
         finally:
             conn.close()
 
@@ -13962,20 +14586,24 @@ def create_app(
     def api_apps_web_patch(app_id: str, req: WebAppPatchRequest) -> dict[str, Any]:
         conn = _open_conn(read_only=False)
         try:
-            res = patch_web_app(
-                conn,
-                app_id,
-                custom_title=req.custom_title,
-                custom_project_id=req.custom_project_id,
-                user_tags=req.user_tags,
-                user_note=req.user_note,
-                is_pinned=req.is_pinned,
-                is_canonical=req.is_canonical,
-                is_hidden=req.is_hidden,
-                fields_set=set(req.model_fields_set),
-                db_path=resolved_db,
-            )
-            invalidate_search_accelerator()
+            sig_params = inspect.signature(patch_web_app).parameters
+            patch_kwargs: dict[str, Any] = {
+                "custom_title": req.custom_title,
+                "custom_project_id": req.custom_project_id,
+                "user_tags": req.user_tags,
+                "user_note": req.user_note,
+                "is_pinned": req.is_pinned,
+                "is_canonical": req.is_canonical,
+                "is_hidden": req.is_hidden,
+                "fields_set": set(req.model_fields_set),
+                "db_path": resolved_db,
+            }
+            if "custom_stack_key" in sig_params:
+                patch_kwargs["custom_stack_key"] = req.custom_stack_key
+            if "origin" in sig_params:
+                patch_kwargs["origin"] = req.origin
+            res = patch_web_app(conn, app_id, **patch_kwargs)
+            invalidate_all_caches()
             return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -171,7 +171,7 @@ export function WebAppPeekPopover({
       {/* Enlarged 16:10 Preview Screenshot */}
       <div
         onClick={() => onOpenViewer(stack, app)}
-        className="rounded-[9px] overflow-hidden cursor-pointer ring-1 ring-black/8 dark:ring-white/10"
+        className="rounded-[9px] overflow-hidden cursor-pointer ring-1 ring-black/8 [.dark_&]:ring-white/10"
       >
         <WebAppPreview app={app} revisionNonce={previewNonce} eager />
       </div>
@@ -434,6 +434,7 @@ export function WebAppCuratePopover({
         is_canonical: isCanonical,
         is_pinned: isPinned,
         is_hidden: isHidden,
+        origin: "human",
       };
       await atlasApi.patchAppWeb(app.id, body);
       onNotify("success", "已保存网页整理设置", customTitle.trim() || app.title);
@@ -474,7 +475,7 @@ export function WebAppCuratePopover({
               onClick={() => setIsCanonical((v) => !v)}
               className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-[8px] border text-[11px] font-medium transition-colors ${
                 isCanonical
-                  ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 [.dark_&]:text-emerald-300"
                   : "border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-secondary)]"
               }`}
             >
@@ -492,7 +493,7 @@ export function WebAppCuratePopover({
               }`}
             >
               <Pin className="w-3.5 h-3.5" />
-              <span>置顶</span>
+              <span>置顶应用</span>
             </button>
 
             <button
@@ -500,12 +501,12 @@ export function WebAppCuratePopover({
               onClick={() => setIsHidden((v) => !v)}
               className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-[8px] border text-[11px] font-medium transition-colors ${
                 isHidden
-                  ? "border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                  ? "border-amber-500/60 bg-amber-500/15 text-amber-700 [.dark_&]:text-amber-300"
                   : "border-[var(--atlas-border)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink-secondary)]"
               }`}
             >
               {isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-              <span>{isHidden ? "已收起" : "收起草稿"}</span>
+              <span>{isHidden ? "已移出" : "移出应用页"}</span>
             </button>
           </div>
 

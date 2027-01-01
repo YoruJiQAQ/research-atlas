@@ -43,6 +43,7 @@ import {
 
 interface HygienePanelProps {
   allProjects: ProjectSummary[];
+  activeGroupId?: string;
   onOpenProject: (projectId: string) => void;
   onOpenAction: (kind: OpenActionKind, payload: { path?: string }) => void;
 }
@@ -225,6 +226,7 @@ function renderInlineCode(text: string): React.ReactNode {
 
 export function HygienePanel({
   allProjects,
+  activeGroupId = "all",
   onOpenProject,
   onOpenAction: _onOpenAction,
 }: HygienePanelProps) {
@@ -265,17 +267,20 @@ export function HygienePanel({
     [allProjects]
   );
 
+  const effectiveGroupId = activeGroupId && activeGroupId !== "all" ? activeGroupId : undefined;
+
   // Always capture unfiltered baseline once so KPI cards & category pills NEVER zero out on filter
   const loadBaseline = useCallback(async () => {
     try {
       const res = (await atlasApi.getHygiene({
+        group_id: effectiveGroupId,
         severity: "all",
       })) as HygieneExtendedResponse;
       setBaseline(res);
     } catch {
       // Handled by main loadHygiene error state
     }
-  }, []);
+  }, [effectiveGroupId]);
 
   useEffect(() => {
     void loadBaseline();
@@ -286,6 +291,7 @@ export function HygienePanel({
     setError(null);
     try {
       const res = (await atlasApi.getHygiene({
+        group_id: effectiveGroupId,
         severity,
         finding_type: findingType || undefined,
       })) as HygieneExtendedResponse;
@@ -298,7 +304,7 @@ export function HygienePanel({
     } finally {
       setLoading(false);
     }
-  }, [severity, findingType]);
+  }, [effectiveGroupId, severity, findingType]);
 
   useEffect(() => {
     void loadHygiene();

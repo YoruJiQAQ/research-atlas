@@ -62,13 +62,14 @@ DOC_LINEAGE_EXTS: frozenset[str] = frozenset(
 
 # Same-directory cross-format document export groups (never mark editable sources as superseded!)
 CROSS_FORMAT_DOC_EXTS: frozenset[str] = frozenset(
-    {".docx", ".doc", ".rtf", ".odt", ".pptx", ".ppt", ".pdf", ".md", ".markdown", ".html", ".htm", ".tex", ".xlsx", ".xls", ".ods"}
+    {".docx", ".doc", ".rtf", ".odt", ".pptx", ".ppt", ".pdf", ".md", ".markdown", ".html", ".htm", ".tex", ".xlsx", ".xls", ".ods", ".ai"}
 )
 CROSS_FORMAT_EXPORT_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({".docx", ".doc", ".rtf", ".odt", ".pdf"}),
     frozenset({".pptx", ".ppt", ".pdf"}),
     frozenset({".md", ".markdown", ".html", ".htm", ".pdf", ".tex"}),
     frozenset({".xlsx", ".xls", ".ods", ".pdf"}),
+    frozenset({".ai", ".pdf"}),
 )
 
 # Cross-format figure/plot export extensions
@@ -342,7 +343,25 @@ MEDIA_SPAM_PATH_MARKERS: tuple[str, ...] = (
     "/b_render/",
     "/reference_render/",
 )
-_RE_WORK_SCRATCH_DIR = re.compile(r"/(?:\.?[a-z0-9_-]*_work|[^/]*_audit_\d{6,8})/", re.IGNORECASE)
+_RE_WORK_SCRATCH_DIR = re.compile(
+    r"/(?:\.?[a-z0-9_-]*_work|[^/]*_audit_\d{6,8}|[^/]*-(?:cleanup-)?backup[^/]*|mineru[-_]?test[-_]?out|android-sdk|gradle-home|smali(?:_classes\d+)?|captures)/",
+    re.IGNORECASE,
+)
+_RE_MEDIA_SCRATCH_FILENAME = re.compile(
+    r"(?:^|/)(?:_pg\d+\.(?:png|jpe?g|webp|bmp)|_bs_[^/]+\.(?:png|jpe?g|webp|bmp))$",
+    re.IGNORECASE,
+)
+_RE_ANDROID_DRAWABLE_PATH = re.compile(
+    r"/(?:res/)?(?:drawable|mipmap)(?:-[a-z0-9]+)*/",
+    re.IGNORECASE,
+)
+_RE_ROOT_SCRATCH_FILENAME = re.compile(
+    r"^(?:_[^/]+\.(?:json|log|tmp|ps1|bat|cmd|sh|py|txt|out|err|bak|png|jpe?g|webp|bmp|html?|xml|csv|db)"
+    r"|_pg\d+\.(?:png|jpe?g|webp|bmp)"
+    r"|_bs_[^/]+\.(?:png|jpe?g|webp|bmp)"
+    r"|.*\.(?:db|sqlite|sqlite3)-(?:wal|shm|journal))$",
+    re.IGNORECASE,
+)
 
 # Lineage exclusion dirs (intermediate render/build folders where siblings are not user document revisions)
 LINEAGE_SKIP_DIR_MARKERS: tuple[str, ...] = (
@@ -861,8 +880,10 @@ def extract_version_rank(name: str) -> tuple[int, int, int, int, int, int]:
 
 
 def is_media_spam_path(rel_path: str) -> bool:
-    """Return True if a media path lies inside hidden dot-dirs, vendored packages, QA audits, or sync-conflict junk."""
-    norm = "/" + str(rel_path or "").replace("\\", "/").strip("/").lower() + "/"
+    """Return True if a media path lies inside hidden dot-dirs, vendored packages, QA audits, scratch screenshots, or sync-conflict junk."""
+    raw_norm = str(rel_path or "").replace("\\", "/").strip("/")
+    norm_low = raw_norm.lower()
+    norm = "/" + norm_low + "/"
     if ".sync-conflict-" in norm:
         return True
     if _RE_HIDDEN_DOT_DIR.search(norm):
@@ -873,6 +894,13 @@ def is_media_spam_path(rel_path: str) -> bool:
         if marker in norm:
             return True
     if _RE_WORK_SCRATCH_DIR.search(norm):
+        return True
+    if _RE_MEDIA_SCRATCH_FILENAME.search(norm_low):
+        return True
+    if _RE_ANDROID_DRAWABLE_PATH.search(norm):
+        return True
+    # Workspace-root leading-underscore scratch screenshots (`_shot.png`, `_pg1.png`, `_ui.png`)
+    if "/" not in norm_low and norm_low.startswith("_"):
         return True
     return False
 
@@ -948,7 +976,7 @@ def classify_artifact_hygiene(
     ):
         return ArtifactHygiene("vendored", True, True, True, False, "vendored_or_compiled_binary", fold_parent)
 
-    # 2. Pure AI/build process junk, hidden dot-directories (e.g. `.mse-plot/`), & QA renders
+    # 2. Pure AI/build process junk, hidden dot-directories (e.g. `.mse-plot/`), root scratch dumps, & QA renders
     if not is_human_protected and (
         meta_role == "ai_process_junk"
         or arch_l == "qa_render"
@@ -957,6 +985,9 @@ def classify_artifact_hygiene(
         or bool(_RE_HIDDEN_DOT_DIR.search(parent_l))
         or any(jm in rel_l or jm in nm_l for jm in AI_JUNK_MARKERS)
         or bool(_RE_WORK_SCRATCH_DIR.search(parent_l))
+        or bool(_RE_MEDIA_SCRATCH_FILENAME.search(norm_rel.lower()))
+        or ("/" not in norm_rel and bool(_RE_ROOT_SCRATCH_FILENAME.match(nm_l)))
+        or nm_l.endswith((".db-wal", ".db-shm", ".db-journal", ".sqlite-wal", ".sqlite-shm"))
         or ((vtier_l == "ai_draft" or orig_l == "agent" or arch_l == "ai_dump") and 0 < int(size_bytes or 0) < 380)
     ):
         return ArtifactHygiene("ai_process_junk", True, True, False, False, "ai_or_build_intermediate", fold_parent)

@@ -23,6 +23,7 @@ import {
   Hexagon,
   Layers,
   Loader2,
+  Plus,
 } from "lucide-react";
 import {
   IconActionBtn,
@@ -239,6 +240,7 @@ function areCrossFormatCompatible(extA: string, extB: string): boolean {
   if (!extA || !extB || extA === extB) return false;
   const pair = [extA, extB].sort().join("|");
   const compatiblePairs = new Set<string>([
+    ".ai|.pdf",
     ".doc|.docx",
     ".doc|.pdf",
     ".docx|.pdf",
@@ -1917,7 +1919,7 @@ export function FolderExplorer({
   workspaces,
   allProjects,
   workspaceGroups,
-  activeGroupId = "all",
+  activeGroupId: _activeGroupId = "all",
   reclaimableBytes,
   jumpTarget,
   onOpenOnboarding,
@@ -1925,11 +1927,19 @@ export function FolderExplorer({
   onOpenAction,
   onOpenSlides,
 }: FolderExplorerProps) {
-  const [groupFilterId, setGroupFilterId] = useState<string>(activeGroupId);
+  void _activeGroupId;
+  // Default to "all" so the Physical Workspace dropdown ALWAYS exposes every registered workspace immediately
+  const [groupFilterId, setGroupFilterId] = useState<string>("all");
 
   useEffect(() => {
-    setGroupFilterId(activeGroupId);
-  }, [activeGroupId]);
+    if (
+      groupFilterId !== "all" &&
+      (workspaceGroups?.mode !== "grouped" ||
+        !workspaceGroups.groups.some((g) => g.id === groupFilterId))
+    ) {
+      setGroupFilterId("all");
+    }
+  }, [groupFilterId, workspaceGroups]);
 
   const allCorpusWorkspaces = useMemo(() => {
     const corp = workspaces.filter(
@@ -1952,7 +1962,7 @@ export function FolderExplorer({
         p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
       )
     );
-    const filtered = allCorpusWorkspaces.filter((w) => {
+    return allCorpusWorkspaces.filter((w) => {
       if (w.group_id && w.group_id === groupFilterId) return true;
       const normRoot = (w.root_path || "")
         .trim()
@@ -1961,12 +1971,12 @@ export function FolderExplorer({
         .toLowerCase();
       return normPaths.has(normRoot);
     });
-    return filtered.length > 0 ? filtered : allCorpusWorkspaces;
   }, [allCorpusWorkspaces, groupFilterId, workspaceGroups]);
 
   const [workspaceId, setWorkspaceId] = useState<string>(
     () => corpusWorkspaces[0]?.id ?? ""
   );
+  const [workspaceProjects, setWorkspaceProjects] = useState<ProjectSummary[]>([]);
   const [currentPath, setCurrentPath] = useState<string>("");
   const [rootPath, setRootPath] = useState<string>(
     () => corpusWorkspaces[0]?.root_path ?? ""
@@ -1995,11 +2005,33 @@ export function FolderExplorer({
   const [expandedDraftIds, setExpandedDraftIds] = useState<Record<string, boolean>>({});
   const pendingJumpNonceRef = useRef<number | null>(null);
   const folderReqSeqRef = useRef<number>(0);
+  const activeWorkspaceIdRef = useRef<string>(workspaceId);
+  activeWorkspaceIdRef.current = workspaceId;
   const currentPathRef = useRef<string>(currentPath);
   currentPathRef.current = currentPath;
   const jumpTargetRef = useRef(jumpTarget);
   jumpTargetRef.current = jumpTarget;
   const rowElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const resetWorkspaceSurface = useCallback((nextRootPath = "") => {
+    dismissUniversalPeekImmediate();
+    folderReqSeqRef.current += 1;
+    currentPathRef.current = "";
+    setCurrentPath("");
+    setRootPath(nextRootPath);
+    setTreeNodes([]);
+    setChildrenCache({});
+    setExpandedDirs({});
+    setFiles([]);
+    setFolderBackendSuites([]);
+    setTotalFiles(0);
+    setHighlightedFileId(null);
+    setSelectedRowIdx(-1);
+    setExpandedClusters({});
+    setExpandedDraftIds({});
+    setFootprint(null);
+    setError(null);
+  }, []);
 
   const registerRowEl = useCallback((fileId: string, el: HTMLDivElement | null) => {
     if (el) rowElsRef.current.set(fileId, el);
@@ -2015,17 +2047,49 @@ export function FolderExplorer({
   }, []);
 
   useEffect(() => {
-    if (corpusWorkspaces.length === 0) return;
-    if (!corpusWorkspaces.some((w) => w.id === workspaceId)) {
-      setWorkspaceId(corpusWorkspaces[0].id);
-      setCurrentPath("");
+    if (corpusWorkspaces.length === 0) {
+      if (workspaceId !== "") {
+        activeWorkspaceIdRef.current = "";
+        setWorkspaceId("");
+        resetWorkspaceSurface("");
+      }
+      return;
     }
-  }, [corpusWorkspaces, workspaceId]);
+    if (!corpusWorkspaces.some((w) => w.id === workspaceId)) {
+      const nextWs = corpusWorkspaces[0];
+      activeWorkspaceIdRef.current = nextWs.id;
+      resetWorkspaceSurface(nextWs.root_path);
+      setWorkspaceId(nextWs.id);
+    }
+  }, [corpusWorkspaces, workspaceId, resetWorkspaceSurface]);
 
-  const projectMap = useMemo(
-    () => new Map(allProjects.map((p) => [p.id, p])),
-    [allProjects]
-  );
+  // Fetch all projects belonging to the currently selected physical workspace so `打开项目条目` & badges
+  // resolve accurately even when OverviewDeck is strictly isolated to another workspace group.
+  useEffect(() => {
+    if (!workspaceId) {
+      setWorkspaceProjects([]);
+      return;
+    }
+    let cancelled = false;
+    atlasApi
+      .getProjects({ workspace_id: workspaceId, domain: "all", sort: "s_main" })
+      .then((res) => {
+        if (!cancelled) setWorkspaceProjects(res.items);
+      })
+      .catch(() => {
+        if (!cancelled) setWorkspaceProjects([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId]);
+
+  const projectMap = useMemo(() => {
+    const map = new Map<string, ProjectSummary>();
+    for (const p of allProjects) map.set(p.id, p);
+    for (const p of workspaceProjects) map.set(p.id, p);
+    return map;
+  }, [allProjects, workspaceProjects]);
 
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.id === workspaceId) ?? null,
@@ -2044,6 +2108,7 @@ export function FolderExplorer({
           atlasApi.getFolderTree({ workspace_id: wsId, path: "", depth: 2 }),
           atlasApi.getFolderFootprint({ workspace_id: wsId, max_depth: 3 }).catch(() => null),
         ]);
+        if (activeWorkspaceIdRef.current !== wsId) return;
         const effectiveRootNodes: FolderTreeNode[] =
           treeRes.nodes.length > 0
             ? treeRes.nodes
@@ -2070,7 +2135,7 @@ export function FolderExplorer({
           }
         };
         collect(effectiveRootNodes);
-        // Merge without clobbering deeper folder nodes already fetched by selectFolder(jumpTarget)!
+        // Merge without clobbering deeper folder nodes fetched within THIS same workspace!
         setChildrenCache((prev) => ({ ...cache, ...prev, "": effectiveRootNodes }));
         setFootprint(fpRes);
 
@@ -2085,11 +2150,19 @@ export function FolderExplorer({
           setSelectedRowIdx(-1);
         }
       } catch (err) {
-        if (!skipRootFileList && folderReqSeqRef.current === reqSeq) {
+        if (
+          !skipRootFileList &&
+          activeWorkspaceIdRef.current === wsId &&
+          folderReqSeqRef.current === reqSeq
+        ) {
           setError(err instanceof Error ? err.message : "加载物理目录树失败");
         }
       } finally {
-        if (!skipRootFileList && folderReqSeqRef.current === reqSeq) {
+        if (
+          !skipRootFileList &&
+          activeWorkspaceIdRef.current === wsId &&
+          folderReqSeqRef.current === reqSeq
+        ) {
           setLoadingTree(false);
         }
       }
@@ -2099,27 +2172,33 @@ export function FolderExplorer({
 
   useEffect(() => {
     if (!workspaceId) {
-      setTreeNodes([]);
-      setFiles([]);
-      setFootprint(null);
+      resetWorkspaceSurface("");
       return;
     }
     const activeJump = jumpTargetRef.current;
+    const isUnconsumedJump = Boolean(
+      activeJump && activeJump.nonce !== pendingJumpNonceRef.current
+    );
     const normJumpPath = (activeJump?.relPath || "")
       .replace(/\\/g, "/")
       .replace(/^\/+|\/+$/g, "");
     const hasActiveSubfolderJump = Boolean(
-      activeJump &&
+      isUnconsumedJump &&
+        activeJump &&
         (!activeJump.workspaceId || activeJump.workspaceId === workspaceId) &&
         normJumpPath !== ""
     );
     if (!hasActiveSubfolderJump) {
-      currentPathRef.current = "";
-      setCurrentPath("");
+      const wsMeta = workspaces.find((w) => w.id === workspaceId);
+      resetWorkspaceSurface(wsMeta?.root_path ?? "");
+    } else {
+      setTreeNodes([]);
+      setChildrenCache({});
       setExpandedDirs({});
+      setFootprint(null);
     }
     void loadRootAndFootprint(workspaceId, hasActiveSubfolderJump);
-  }, [workspaceId, loadRootAndFootprint]);
+  }, [workspaceId, loadRootAndFootprint, resetWorkspaceSurface, workspaces]);
 
   const selectFolder = useCallback(
     async (
@@ -2129,6 +2208,7 @@ export function FolderExplorer({
     ) => {
       dismissUniversalPeekImmediate();
       const ws = overrideWorkspaceId || workspaceId;
+      if (!ws) return;
       const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
       if (opts?.recordHistory && (normalized !== currentPathRef.current || ws !== workspaceId)) {
         pushAtlasHistorySnapshot(undefined, { crossView: false });
@@ -2147,7 +2227,7 @@ export function FolderExplorer({
           files_offset: 0,
           files_limit: 300,
         });
-        if (folderReqSeqRef.current !== reqSeq) return;
+        if (activeWorkspaceIdRef.current !== ws || folderReqSeqRef.current !== reqSeq) return;
         setRootPath(res.root_path);
         if (normalized === "") {
           setTreeNodes(res.nodes);
@@ -2173,11 +2253,11 @@ export function FolderExplorer({
           setExpandedDirs((prev) => ({ ...prev, ...toExpand }));
         }
       } catch (err) {
-        if (folderReqSeqRef.current === reqSeq) {
+        if (activeWorkspaceIdRef.current === ws && folderReqSeqRef.current === reqSeq) {
           setError(err instanceof Error ? err.message : "读取目录失败");
         }
       } finally {
-        if (folderReqSeqRef.current === reqSeq) {
+        if (activeWorkspaceIdRef.current === ws && folderReqSeqRef.current === reqSeq) {
           setLoadingTree(false);
         }
       }
@@ -2215,7 +2295,11 @@ export function FolderExplorer({
     if (!jumpTarget || jumpTarget.nonce === pendingJumpNonceRef.current) return;
     pendingJumpNonceRef.current = jumpTarget.nonce;
     const targetWs = jumpTarget.workspaceId || workspaceId;
-    if (targetWs !== workspaceId) {
+    if (targetWs && targetWs !== workspaceId) {
+      if (groupFilterId !== "all" && !corpusWorkspaces.some((w) => w.id === targetWs)) {
+        setGroupFilterId("all");
+      }
+      activeWorkspaceIdRef.current = targetWs;
       setWorkspaceId(targetWs);
     }
     if (jumpTarget.highlightFileId || jumpTarget.highlightFileName) {
@@ -2231,7 +2315,7 @@ export function FolderExplorer({
     }
     setHighlightedFileId(jumpTarget.highlightFileId ?? null);
     void selectFolder(jumpTarget.relPath || "", targetWs);
-  }, [jumpTarget, workspaceId, selectFolder]);
+  }, [jumpTarget, workspaceId, selectFolder, groupFilterId, corpusWorkspaces]);
 
   // Register FolderExplorer slice with Full-Fidelity UI State History
   const folderSliceRef = useRef({
@@ -2601,7 +2685,7 @@ export function FolderExplorer({
                   onOpenProject(linkedProject.id);
                 }}
                 className="hidden xl:inline-flex items-center px-1.5 py-0.5 rounded text-[9.5px] bg-[var(--atlas-surface)] border border-[var(--atlas-border)] text-[var(--atlas-accent)] hover:border-[var(--atlas-accent)] shrink-0 max-w-[104px] truncate"
-                title={`跳转逻辑课题: ${linkedProject.name}`}
+                title={`打开项目：${linkedProject.name}`}
               >
                 <span className="truncate">
                   {linkedProject.short_label || linkedProject.name}
@@ -2631,25 +2715,43 @@ export function FolderExplorer({
             <HardDrive className="w-4 h-4 text-[var(--atlas-accent)]" />
             <span className="font-medium text-[var(--atlas-ink)]">物理工作区</span>
           </div>
-          <select
-            value={workspaceId}
-            onChange={(e) => {
-              pushAtlasHistorySnapshot(undefined, { crossView: false });
-              setWorkspaceId(e.target.value);
-            }}
-            aria-label="选择物理工作区"
-            className="text-xs rounded-[var(--atlas-radius-sm)] px-2.5 py-1.5 border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink)] focus:outline-none focus:border-[var(--atlas-accent)]"
-          >
-            {corpusWorkspaces.length === 0 ? (
-              <option value="">暂无已添加的工作区</option>
-            ) : (
-              corpusWorkspaces.map((ws) => (
-                <option key={ws.id} value={ws.id}>
-                  {ws.label} ({formatNumber(ws.file_count)} 文件 · {formatBytes(ws.total_bytes)})
+          <div className="flex items-center gap-1.5">
+            <select
+              value={workspaceId}
+              onChange={(e) => {
+                const nextWsId = e.target.value;
+                if (nextWsId === workspaceId) return;
+                pushAtlasHistorySnapshot(undefined, { crossView: false });
+                const nextWs = corpusWorkspaces.find((w) => w.id === nextWsId);
+                activeWorkspaceIdRef.current = nextWsId;
+                resetWorkspaceSurface(nextWs?.root_path ?? "");
+                setWorkspaceId(nextWsId);
+              }}
+              aria-label="选择物理工作区"
+              className="text-xs rounded-[var(--atlas-radius-sm)] px-2.5 py-1.5 border border-[var(--atlas-border-strong)] bg-[var(--atlas-surface-elevated)] text-[var(--atlas-ink)] focus:outline-none focus:border-[var(--atlas-accent)]"
+            >
+              {corpusWorkspaces.length === 0 ? (
+                <option value="">
+                  {groupFilterId !== "all" ? "该分组暂无物理工作区" : "暂无已添加的工作区"}
                 </option>
-              ))
+              ) : (
+                corpusWorkspaces.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.label} ({formatNumber(ws.file_count)} 文件 · {formatBytes(ws.total_bytes)})
+                  </option>
+                ))
+              )}
+            </select>
+            {onOpenOnboarding && (
+              <IconActionBtn
+                icon={<Plus className="w-3.5 h-3.5" />}
+                label="添加或管理物理工作区"
+                tooltipSide="bottom"
+                onClick={onOpenOnboarding}
+                className="!w-7 !h-7 !rounded-[var(--atlas-radius-sm)] shrink-0"
+              />
             )}
-          </select>
+          </div>
           {workspaceGroups?.mode === "grouped" && workspaceGroups.groups.length > 0 && (
             <div className="inline-flex flex-wrap items-center gap-0.5 rounded-full p-0.5 bg-[var(--atlas-surface-elevated)] border border-[var(--atlas-border)] text-[11px]">
               <button
@@ -2657,12 +2759,16 @@ export function FolderExplorer({
                 onClick={() => setGroupFilterId("all")}
                 className={`px-2 py-0.5 rounded-full transition-colors ${
                   groupFilterId === "all"
-                    ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-medium shadow-2xs"
+                    ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-semibold shadow-2xs"
                     : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
                 }`}
               >
-                全部分组
+                全部工作区
               </button>
+              <span
+                className="h-3 w-px bg-[var(--atlas-border-strong)] mx-0.5"
+                aria-hidden="true"
+              />
               {workspaceGroups.groups.map((grp) => (
                 <button
                   key={grp.id}
@@ -2670,7 +2776,7 @@ export function FolderExplorer({
                   onClick={() => setGroupFilterId(grp.id)}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full transition-colors ${
                     groupFilterId === grp.id
-                      ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-medium shadow-2xs"
+                      ? "bg-[var(--atlas-surface)] text-[var(--atlas-ink)] font-semibold shadow-2xs"
                       : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
                   }`}
                 >

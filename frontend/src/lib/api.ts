@@ -408,6 +408,8 @@ export const atlasApi = {
       q?: string;
       modality?: string;
       project_id?: string;
+      domain?: "research" | "general" | "all";
+      group_id?: string;
       has_caption?: boolean;
       limit?: number;
       offset?: number;
@@ -419,6 +421,8 @@ export const atlasApi = {
         q: params?.q,
         modality: params?.modality ?? "all",
         project_id: params?.project_id,
+        domain: params?.domain,
+        group_id: params?.group_id && params.group_id !== "all" ? params.group_id : undefined,
         has_caption: params?.has_caption ? true : undefined,
         limit: params?.limit ?? 48,
         offset: params?.offset ?? 0,
@@ -433,6 +437,8 @@ export const atlasApi = {
       q?: string;
       signal?: OrganicSignalId;
       modality?: string;
+      domain?: "research" | "general" | "all";
+      group_id?: string;
       has_caption?: boolean;
       limit_fovs?: number;
       offset?: number;
@@ -446,6 +452,8 @@ export const atlasApi = {
         q: params?.q,
         signal: params?.signal ?? "all",
         modality: params?.modality ?? "all",
+        domain: params?.domain,
+        group_id: params?.group_id && params.group_id !== "all" ? params.group_id : undefined,
         has_caption: params?.has_caption ? true : undefined,
         limit_fovs: params?.limit_fovs ?? 90,
         offset: params?.offset ?? 0,
@@ -461,6 +469,8 @@ export const atlasApi = {
       project_id?: string;
       include_children?: boolean;
       q?: string;
+      domain?: "research" | "general" | "all";
+      group_id?: string;
       include_scratch?: boolean;
       limit?: number;
     },
@@ -471,6 +481,8 @@ export const atlasApi = {
         project_id: params?.project_id,
         include_children: params?.include_children ?? true,
         q: params?.q,
+        domain: params?.domain,
+        group_id: params?.group_id && params.group_id !== "all" ? params.group_id : undefined,
         include_scratch: params?.include_scratch ?? false,
         limit: params?.limit ?? 60,
       })}`,
@@ -481,6 +493,7 @@ export const atlasApi = {
     agent?: "all" | "antigravity" | "antigravity_cli" | "codex";
     project_id?: string;
     domain?: "research" | "general" | "all";
+    group_id?: string;
     q?: string;
     limit?: number;
     offset?: number;
@@ -490,6 +503,7 @@ export const atlasApi = {
         agent: params?.agent ?? "all",
         project_id: params?.project_id,
         domain: params?.domain ?? "research",
+        group_id: params?.group_id && params.group_id !== "all" ? params.group_id : undefined,
         q: params?.q,
         limit: params?.limit ?? 60,
         offset: params?.offset ?? 0,
@@ -518,6 +532,7 @@ export const atlasApi = {
       agent?: "all" | "antigravity" | "codex";
       project_id?: string;
       domain?: "research" | "general" | "all";
+      group_id?: string;
       limit?: number;
     },
     signal?: AbortSignal
@@ -528,6 +543,7 @@ export const atlasApi = {
         agent: params.agent ?? "all",
         project_id: params.project_id,
         domain: params.domain ?? "research",
+        group_id: params.group_id && params.group_id !== "all" ? params.group_id : undefined,
         limit: params.limit ?? 15,
       })}`,
       { signal }
@@ -535,6 +551,7 @@ export const atlasApi = {
 
   getHygiene: (params?: {
     workspace_id?: string;
+    group_id?: string;
     severity?: "all" | HygieneSeverity;
     finding_type?: string;
     include_dismissed?: boolean;
@@ -542,6 +559,7 @@ export const atlasApi = {
     requestJson<HygieneResponse>(
       `/api/hygiene${buildQuery({
         workspace_id: params?.workspace_id,
+        group_id: params?.group_id && params.group_id !== "all" ? params.group_id : undefined,
         severity: params?.severity ?? "all",
         finding_type: params?.finding_type,
         include_dismissed: params?.include_dismissed ?? false,
@@ -655,15 +673,18 @@ export const atlasApi = {
       { method: "DELETE" }
     ),
 
-  getAppsOverview: (params?: { include_hidden?: boolean }) =>
+  getAppsOverview: (params?: { include_hidden?: boolean; group_id?: string }) =>
     requestJson<AppsHubOverviewResponse>(
       `/api/apps/overview${buildQuery({
         include_hidden: params?.include_hidden ? true : undefined,
+        group_id: params?.group_id && params.group_id !== "all" ? params.group_id : undefined,
       })}`
     ),
 
   getAppsWeb: (params?: {
     project_id?: string;
+    workspace_id?: string;
+    group_id?: string;
     q?: string;
     tag?: string;
     source_origin?: string;
@@ -673,6 +694,8 @@ export const atlasApi = {
     requestJson<ProjectWebAppsResponse>(
       `/api/apps/web${buildQuery({
         project_id: params?.project_id,
+        workspace_id: params?.workspace_id,
+        group_id: params?.group_id && params.group_id !== "all" ? params.group_id : undefined,
         q: params?.q,
         tag: params?.tag,
         source_origin: params?.source_origin,

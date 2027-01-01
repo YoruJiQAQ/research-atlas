@@ -408,7 +408,14 @@ def _classify_path_project_and_domain(
         if ws_hit is not None:
             ws_id, rel, ws_domain = ws_hit
             if not rel:
-                if umbrella_id and umbrella_id in proj_domains:
+                get_ws_id = getattr(_cfg, "get_default_corpus_workspace_id", None)
+                default_ws_id = get_ws_id() if callable(get_ws_id) else DEFAULT_CORPUS_WORKSPACE_ID
+                if (
+                    umbrella_id
+                    and umbrella_id in proj_domains
+                    and ws_id == default_ws_id
+                    and proj_domains.get(umbrella_id) == ws_domain
+                ):
                     return umbrella_id, proj_domains[umbrella_id]
                 return None, ws_domain
             ws_matcher = (matchers_by_ws or {}).get(ws_id) or matcher

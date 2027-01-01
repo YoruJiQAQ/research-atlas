@@ -330,6 +330,8 @@ def _build_scope_where(
     project_id: str | None,
     workspace_id: str | None,
     alias: str = "s",
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
 ) -> tuple[str, list[Any]]:
     clauses: list[str] = [f"{alias}.is_excluded = 0"]
     params: list[Any] = []
@@ -337,10 +339,10 @@ def _build_scope_where(
     dom_l = (domain or "all").lower().strip()
     if dom_l != "all":
         if dom_l == "research":
-            # Keep external hobby/infra AI chat sessions isolated while keeping indexed research & general workspace files searchable
+            # Strictly isolate `research` from `general` workspaces while keeping research-workspace coursework/personal files searchable
             clauses.append(
-                f"(({alias}.entity_kind IN ('file', 'slide', 'media', 'project') AND {alias}.domain IN ('research', 'general', 'coursework', 'personal')) "
-                f"OR ({alias}.entity_kind NOT IN ('file', 'slide', 'media', 'project') AND {alias}.domain IN ('research', 'general')))"
+                f"(({alias}.entity_kind IN ('file', 'slide', 'media', 'project') AND {alias}.domain IN ('research', 'coursework', 'personal')) "
+                f"OR ({alias}.entity_kind NOT IN ('file', 'slide', 'media', 'project') AND {alias}.domain = 'research'))"
             )
         else:
             clauses.append(f"{alias}.domain = ?")
@@ -358,6 +360,18 @@ def _build_scope_where(
     if workspace_id:
         clauses.append(f"{alias}.workspace_id = ?")
         params.append(workspace_id)
+
+    if workspace_ids is not None or project_ids is not None:
+        g_parts: list[str] = []
+        if workspace_ids:
+            ph_w = ",".join("?" for _ in workspace_ids)
+            g_parts.append(f"{alias}.workspace_id IN ({ph_w})")
+            params.extend(sorted(workspace_ids))
+        if project_ids:
+            ph_p = ",".join("?" for _ in project_ids)
+            g_parts.append(f"{alias}.project_id IN ({ph_p})")
+            params.extend(sorted(project_ids))
+        clauses.append(f"({' OR '.join(g_parts)})" if g_parts else "1=0")
 
     return " AND ".join(clauses), params
 
@@ -1768,6 +1782,7 @@ def _mem_entry_channel_ranks(
     domain: str,
     modality: str,
     project_id: str | None,
+    project_ids: set[str] | None = None,
     limit: int = 40,
     extra_phrases: list[str] | None = None,
 ) -> tuple[dict[int, int], dict[int, str]]:
@@ -1785,7 +1800,7 @@ def _mem_entry_channel_ranks(
 
     dom_l = (domain or "all").lower().strip()
     check_dom = dom_l != "all"
-    allowed_doms = ("research", "general", "coursework", "personal") if dom_l == "research" else (dom_l,)
+    allowed_doms = ("research", "coursework", "personal") if dom_l == "research" else (dom_l,)
 
     terms = [
         t.strip().lower()
@@ -1805,6 +1820,8 @@ def _mem_entry_channel_ranks(
         if check_dom and er["domain"] not in allowed_doms:
             continue
         if project_id and er["project_id"] != project_id:
+            continue
+        if project_ids is not None and er["project_id"] not in project_ids:
             continue
         if er["is_archived"]:
             continue
@@ -1876,6 +1893,8 @@ def _mem_filename_channel_ranks(
     modality: str,
     project_id: str | None,
     workspace_id: str | None,
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
     limit: int = 80,
     extra_phrases: list[str] | None = None,
 ) -> tuple[dict[int, int], bool]:
@@ -1894,7 +1913,10 @@ def _mem_filename_channel_ranks(
 
     dom_l = (domain or "all").lower().strip()
     check_dom = dom_l != "all"
-    allowed_doms = ("research", "general", "coursework", "personal") if dom_l == "research" else (dom_l,)
+    allowed_doms = ("research", "coursework", "personal") if dom_l == "research" else (dom_l,)
+    has_group_filter = workspace_ids is not None or project_ids is not None
+    ws_id_set = workspace_ids or set()
+    proj_id_set = project_ids or set()
     scopes = accel["scopes"]
     doc_ids = accel["doc_ids"]
     flags = accel["flags"]
@@ -1920,6 +1942,8 @@ def _mem_filename_channel_ranks(
         if project_id and s_pid != project_id:
             return False
         if workspace_id and s_wid != workspace_id:
+            return False
+        if has_group_filter and not ((s_wid in ws_id_set) or (s_pid in proj_id_set)):
             return False
         if mod_l != "all":
             if mod_l == "slide":
@@ -2341,6 +2365,8 @@ def _media_channel_ranks(
     modality: str,
     project_id: str | None,
     workspace_id: str | None,
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
     limit: int = 50,
 ) -> dict[int, int]:
     """Fast (<0.6 ms) preloaded in-memory Channel-4 media recall over `media_assets` + `media_occurrences`."""
@@ -2368,7 +2394,10 @@ def _media_channel_ranks(
 
     dom_l = (domain or "all").lower().strip()
     check_dom = dom_l != "all"
-    allowed_mdoms = ("research", "general", "coursework", "personal") if dom_l == "research" else (dom_l,)
+    allowed_mdoms = ("research", "coursework", "personal") if dom_l == "research" else (dom_l,)
+    has_group_filter = workspace_ids is not None or project_ids is not None
+    ws_id_set = workspace_ids or set()
+    proj_id_set = project_ids or set()
 
     scored_docs: list[tuple[float, int]] = []
     for mdid, mdom, mpid, mwid, mod_r, det_l, inst_l, cap_l, name_l, kv_f, mag_l, has_prov in entries:
@@ -2377,6 +2406,8 @@ def _media_channel_ranks(
         if project_id and mpid != project_id:
             continue
         if workspace_id and mwid != workspace_id:
+            continue
+        if has_group_filter and not ((mwid in ws_id_set) or (mpid in proj_id_set)):
             continue
 
         sc = 0.0
@@ -2863,6 +2894,8 @@ def stage1_local_search(
     modality: str = "all",
     project_id: str | None = None,
     workspace_id: str | None = None,
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
     domain: str = "all",
     limit: int = 20,
     extra_tokens: list[str] | None = None,
@@ -2890,13 +2923,21 @@ def stage1_local_search(
         modality=modality,
         project_id=project_id,
         workspace_id=workspace_id,
+        workspace_ids=workspace_ids,
+        project_ids=project_ids,
     )
 
     accel_main = preload_search_accelerator(conn)
     channels_used: list[str] = []
     # Widen pre-collapse candidate pool so collapsing duplicates/versions/entries still fills `limit` cleanly
     cand_limit = max(50, int(limit) * 4)
-    has_narrow_scope = bool(project_id or workspace_id or (modality and modality.lower() not in ("all", "")))
+    has_narrow_scope = bool(
+        project_id
+        or workspace_id
+        or workspace_ids is not None
+        or project_ids is not None
+        or (modality and modality.lower() not in ("all", ""))
+    )
 
     # Channel 0: Everything-class (<1 ms) in-memory filename & relative-path accelerator
     r_fname, is_pure_ext_q = _mem_filename_channel_ranks(
@@ -2907,6 +2948,8 @@ def stage1_local_search(
         modality=modality,
         project_id=project_id,
         workspace_id=workspace_id,
+        workspace_ids=workspace_ids,
+        project_ids=project_ids,
         limit=cand_limit,
         extra_phrases=extra_tokens,
     )
@@ -2924,6 +2967,7 @@ def stage1_local_search(
             domain=domain,
             modality=modality,
             project_id=project_id,
+            project_ids=project_ids,
             limit=max(40, int(limit) * 2),
             extra_phrases=extra_tokens,
         )
@@ -3056,6 +3100,8 @@ def stage1_local_search(
             modality=modality,
             project_id=project_id,
             workspace_id=workspace_id,
+            workspace_ids=workspace_ids,
+            project_ids=project_ids,
             limit=max(40, int(limit) * 2),
         )
     )
@@ -4689,6 +4735,8 @@ def _run_stage2_deepseek(
     modality: str,
     project_id: str | None,
     workspace_id: str | None,
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
     domain: str,
     limit: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], float]:
@@ -4768,6 +4816,8 @@ def _run_stage2_deepseek(
                         modality=modality,
                         project_id=project_id,
                         workspace_id=workspace_id,
+                        workspace_ids=workspace_ids,
+                        project_ids=project_ids,
                         domain=domain,
                         limit=max(limit, 15),
                         extra_tokens=expanded_terms,
@@ -4904,6 +4954,8 @@ def unified_search(
     modality: str = "all",
     project_id: str | None = None,
     workspace_id: str | None = None,
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
     domain: str = "all",
     limit: int = 20,
     everything: bool = False,
@@ -4918,6 +4970,8 @@ def unified_search(
         modality=mod_norm,
         project_id=project_id,
         workspace_id=workspace_id,
+        workspace_ids=workspace_ids,
+        project_ids=project_ids,
         domain=domain,
         limit=limit,
     )
@@ -4935,6 +4989,8 @@ def unified_search(
             modality=mod_norm,
             project_id=project_id,
             workspace_id=workspace_id,
+            workspace_ids=workspace_ids,
+            project_ids=project_ids,
             domain=domain,
             limit=limit,
         )
@@ -4974,6 +5030,7 @@ def locate_sessions(
     *,
     agent: str = "all",
     project_id: str | None = None,
+    project_ids: set[str] | None = None,
     domain: str = "research",
     limit: int = 15,
 ) -> dict[str, Any]:
@@ -4993,6 +5050,17 @@ def locate_sessions(
     if project_id:
         where_parts.append("s.project_id = ?")
         params.append(project_id)
+    if project_ids is not None:
+        if not project_ids:
+            return {
+                "query": query,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "total": 0,
+                "hits": [],
+            }
+        ph_gp = ",".join("?" for _ in project_ids)
+        where_parts.append(f"s.project_id IN ({ph_gp})")
+        params.extend(sorted(project_ids))
     where_sql = " AND ".join(where_parts)
 
     r_uni: dict[int, int] = {}
@@ -5070,6 +5138,10 @@ def locate_sessions(
         if project_id:
             a_where.append("a.project_id = ?")
             a_params.append(project_id)
+        if project_ids is not None:
+            ph_gp2 = ",".join("?" for _ in project_ids)
+            a_where.append(f"a.project_id IN ({ph_gp2})")
+            a_params.extend(sorted(project_ids))
         if agent and agent != "all":
             if agent == "antigravity":
                 a_where.append("a.agent IN ('antigravity', 'antigravity_cli')")
@@ -5123,6 +5195,10 @@ def locate_sessions(
     if project_id:
         proj_filter = "AND a.project_id = ?"
         extra_params.append(project_id)
+    if project_ids is not None:
+        ph_gp3 = ",".join("?" for _ in project_ids)
+        proj_filter += f" AND a.project_id IN ({ph_gp3})"
+        extra_params.extend(sorted(project_ids))
 
     try:
         rows = conn.execute(

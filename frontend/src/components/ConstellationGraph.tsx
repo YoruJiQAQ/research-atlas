@@ -729,8 +729,8 @@ function renderOffscreenNebulaCanvas(
     }
   }
 
-  // Sweeping warm amber-gold / copper-teal outer belt mist across Tier-3 independent projects
-  if (outerRimCluster.length > 0) {
+  // Sweeping warm amber-gold / copper-teal outer belt mist across Tier-3 independent projects (only when multi-tier umbrellas exist)
+  if (outerRimCluster.length > 0 && (mscCluster.length > 0 || phdCluster.length > 0)) {
     drawEllipticalNebulaCloud(
       ctx,
       width * 0.25,
@@ -1227,6 +1227,18 @@ export function ConstellationGraph({
   const [expanded, setExpanded] = useState(false);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [inspectorSide, setInspectorSide] = useState<"left" | "right">("left");
+
+  const activeGroup = useMemo(
+    () =>
+      workspaceGroups?.mode === "grouped" && activeGroupId !== "all"
+        ? workspaceGroups.groups.find((g) => g.id === activeGroupId) ?? null
+        : null,
+    [workspaceGroups, activeGroupId]
+  );
+  const isResearchScope = activeGroup
+    ? activeGroup.domain === "research"
+    : domain === "research";
+  const unitNoun = isResearchScope ? "课题" : "项目";
 
   // Ctrl Interstellar Wayfinding Mode state (hold Ctrl OR click header latch!)
   const [ctrlHeld, setCtrlHeld] = useState(false);
@@ -1731,6 +1743,16 @@ export function ConstellationGraph({
     markInteraction();
   }, [theme, rebuildNebulaLayer, markInteraction]);
 
+  // Reset camera & hover cleanly when switching workspace groups or domains
+  useEffect(() => {
+    targetTransformRef.current = { x: 0, y: 0, k: 1 };
+    panVelocityRef.current = { vx: 0, vy: 0 };
+    setHoveredId(null);
+    setWayfindingTarget(null);
+    rawHoverIdRef.current = null;
+    markInteraction();
+  }, [activeGroupId, domain, markInteraction]);
+
   // Wake idle-throttled canvas immediately when graph data, theme, selection, size, active visibility, or wayfinding changes
   useEffect(() => {
     if (isActive) {
@@ -1943,69 +1965,127 @@ export function ConstellationGraph({
       }
     }
 
-    // Tier 3 — Outer Sweeping Crescent Rim (y ≈ 74%–84%) sorted by 2-pass barycenter to Tier 1/2!
-    const t3Pass1 = new Map<string, number>();
-    for (const n of tier3Projects) {
-      const nbs = adj.get(n.id) ?? new Set<string>();
-      const xs: number[] = [];
-      for (const nb of nbs) {
-        const p = canonicalPos.get(nb);
-        if (p) xs.push(p.x);
-      }
-      t3Pass1.set(
-        n.id,
-        xs.length > 0
-          ? xs.reduce((acc, v) => acc + v, 0) / xs.length
-          : width * (0.18 + 0.64 * deterministicUnitHash(n.id))
-      );
-    }
+    // Flat umbrella-less project collection (e.g. independent general workspace group):
+    // Spread projects evenly across 1–3 staggered celestial rows instead of squashing everything onto the bottom rim!
+    if (umbrellas.length === 0 && bridges.length === 0 && tier3Projects.length > 0) {
+      const flatSorted = [...tier3Projects].sort((a, b) => {
+        const degDiff = (adj.get(b.id)?.size ?? 0) - (adj.get(a.id)?.size ?? 0);
+        if (degDiff !== 0) return degDiff;
+        const sDiff = (b.s_main ?? 0) - (a.s_main ?? 0);
+        if (Math.abs(sDiff) > 0.001) return sDiff;
+        return a.id.localeCompare(b.id);
+      });
+      const nTotal = flatSorted.length;
+      const rowCount = nTotal <= 5 ? 1 : nTotal <= 12 ? 2 : 3;
+      const rowYs =
+        rowCount === 1 ? [0.49] : rowCount === 2 ? [0.31, 0.69] : [0.21, 0.51, 0.80];
+      const rowTiers: Array<1 | 2 | 3> =
+        rowCount === 1 ? [1] : rowCount === 2 ? [1, 2] : [1, 2, 3];
+      const rowTerritories: PlanetTerritory[] =
+        rowCount === 1
+          ? ["msc"]
+          : rowCount === 2
+            ? ["phd", "msc"]
+            : ["phd", "msc", "independent"];
 
-    const t3Pass2 = new Map<string, number>();
-    for (const n of tier3Projects) {
-      const nbs = adj.get(n.id) ?? new Set<string>();
-      let weightedSum = 0;
-      let weightTotal = 0;
-      for (const nb of nbs) {
-        const p = canonicalPos.get(nb);
-        if (p) {
-          weightedSum += p.x * 3;
-          weightTotal += 3;
-        } else if (t3Pass1.has(nb)) {
-          weightedSum += t3Pass1.get(nb)!;
-          weightTotal += 1;
+      // Balanced row capacities (slightly smaller top row for clean visual pyramid)
+      const basePerRow = Math.floor(nTotal / rowCount);
+      const remainder = nTotal % rowCount;
+      const rowCounts: number[] = [];
+      for (let r = 0; r < rowCount; r += 1) {
+        const extra = r >= rowCount - remainder ? 1 : 0;
+        rowCounts.push(basePerRow + extra);
+      }
+
+      let cursor = 0;
+      for (let r = 0; r < rowCount; r += 1) {
+        const countInRow = rowCounts[r];
+        const rowItems = flatSorted.slice(cursor, cursor + countInRow);
+        cursor += countInRow;
+        const padX = countInRow <= 3 ? 0.22 : countInRow <= 5 ? 0.13 : 0.088;
+        const staggerShift = rowCount > 1 && r % 2 === 1 && countInRow > 1 ? 0.024 : 0;
+        rowItems.forEach((n, cIdx) => {
+          const t = countInRow > 1 ? cIdx / (countInRow - 1) : 0.5;
+          const fx = clamp(padX + t * (1 - padX * 2) + staggerShift * (cIdx % 2 === 0 ? 1 : -0.6), 0.08, 0.92);
+          const arcU = t * 2 - 1;
+          const jitterY =
+            (cIdx % 2 === 0 ? 1 : -1) *
+            0.018 *
+            (0.55 + 0.45 * deterministicUnitHash(n.id));
+          const fy = clamp(rowYs[r] - 0.028 * (arcU * arcU) + jitterY, 0.14, 0.86);
+          canonicalPos.set(n.id, { x: width * fx, y: height * fy });
+          tierByNode.set(n.id, rowTiers[r]);
+          territoryByNode.set(
+            n.id,
+            n.status === "reference" ? "reference" : rowTerritories[r]
+          );
+        });
+      }
+    } else {
+      // Tier 3 — Outer Sweeping Crescent Rim (y ≈ 74%–84%) sorted by 2-pass barycenter to Tier 1/2!
+      const t3Pass1 = new Map<string, number>();
+      for (const n of tier3Projects) {
+        const nbs = adj.get(n.id) ?? new Set<string>();
+        const xs: number[] = [];
+        for (const nb of nbs) {
+          const p = canonicalPos.get(nb);
+          if (p) xs.push(p.x);
         }
+        t3Pass1.set(
+          n.id,
+          xs.length > 0
+            ? xs.reduce((acc, v) => acc + v, 0) / xs.length
+            : width * (0.18 + 0.64 * deterministicUnitHash(n.id))
+        );
       }
-      t3Pass2.set(
-        n.id,
-        weightTotal > 0 ? weightedSum / weightTotal : (t3Pass1.get(n.id) ?? width * 0.5)
-      );
+
+      const t3Pass2 = new Map<string, number>();
+      for (const n of tier3Projects) {
+        const nbs = adj.get(n.id) ?? new Set<string>();
+        let weightedSum = 0;
+        let weightTotal = 0;
+        for (const nb of nbs) {
+          const p = canonicalPos.get(nb);
+          if (p) {
+            weightedSum += p.x * 3;
+            weightTotal += 3;
+          } else if (t3Pass1.has(nb)) {
+            weightedSum += t3Pass1.get(nb)!;
+            weightTotal += 1;
+          }
+        }
+        t3Pass2.set(
+          n.id,
+          weightTotal > 0 ? weightedSum / weightTotal : (t3Pass1.get(n.id) ?? width * 0.5)
+        );
+      }
+
+      tier3Projects.sort((a, b) => {
+        const ba = t3Pass2.get(a.id) ?? 0;
+        const bb = t3Pass2.get(b.id) ?? 0;
+        if (Math.abs(ba - bb) > 2) return ba - bb;
+        const da = adj.get(a.id)?.size ?? 0;
+        const db = adj.get(b.id)?.size ?? 0;
+        return da !== db ? da - db : a.id.localeCompare(b.id);
+      });
+
+      tier3Projects.forEach((n, idx) => {
+        const t = tier3Projects.length > 1 ? idx / (tier3Projects.length - 1) : 0.5;
+        const fx = 0.082 + t * (0.918 - 0.082);
+        const arcU = t * 2 - 1;
+        const jitterY =
+          (idx % 2 === 0 ? 1 : -1) *
+          0.017 *
+          (0.6 + 0.4 * deterministicUnitHash(n.id));
+        const fy = 0.822 - 0.082 * (arcU * arcU) + jitterY;
+        canonicalPos.set(n.id, { x: width * fx, y: height * fy });
+        tierByNode.set(n.id, 3);
+        territoryByNode.set(
+          n.id,
+          n.status === "reference" ? "reference" : "independent"
+        );
+      });
     }
-
-    tier3Projects.sort((a, b) => {
-      const ba = t3Pass2.get(a.id) ?? 0;
-      const bb = t3Pass2.get(b.id) ?? 0;
-      if (Math.abs(ba - bb) > 2) return ba - bb;
-      const da = adj.get(a.id)?.size ?? 0;
-      const db = adj.get(b.id)?.size ?? 0;
-      return da !== db ? da - db : a.id.localeCompare(b.id);
-    });
-
-    tier3Projects.forEach((n, idx) => {
-      const t = tier3Projects.length > 1 ? idx / (tier3Projects.length - 1) : 0.5;
-      const fx = 0.082 + t * (0.918 - 0.082);
-      const arcU = t * 2 - 1;
-      const jitterY =
-        (idx % 2 === 0 ? 1 : -1) *
-        0.017 *
-        (0.6 + 0.4 * deterministicUnitHash(n.id));
-      const fy = 0.822 - 0.082 * (arcU * arcU) + jitterY;
-      canonicalPos.set(n.id, { x: width * fx, y: height * fy });
-      tierByNode.set(n.id, 3);
-      territoryByNode.set(
-        n.id,
-        n.status === "reference" ? "reference" : "independent"
-      );
-    });
 
     // Conversation Satellite Moons (when filterMode === "sessions"): tight deterministic lunar halos around host planet
     const moonsByHost = new Map<string, GraphNodeExtended[]>();
@@ -4274,7 +4354,7 @@ export function ConstellationGraph({
         const rawLbl = (e.label || "").trim();
         const mechLabel =
           !rawLbl || rawLbl.toLowerCase() === "umbrella" || rawLbl.toLowerCase() === "parent_child"
-            ? EDGE_TYPE_LABELS[e.edge_type] || "子课题"
+            ? EDGE_TYPE_LABELS[e.edge_type] || `子${unitNoun}`
             : rawLbl;
         return {
           id: e.id,
@@ -4446,7 +4526,7 @@ export function ConstellationGraph({
     const rawLbl = (edge.label || "").trim();
     const edgeTitle =
       !rawLbl || rawLbl.toLowerCase() === "umbrella" || rawLbl.toLowerCase() === "parent_child"
-        ? EDGE_TYPE_LABELS[edge.edge_type] || "子课题"
+        ? EDGE_TYPE_LABELS[edge.edge_type] || `子${unitNoun}`
         : rawLbl;
 
     const estH = clamp(
@@ -4508,46 +4588,61 @@ export function ConstellationGraph({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold tracking-tight text-[var(--atlas-ink)]">
-              {domain === "research" && activeGroupId === "all" ? "课题关系" : "项目关系"}
+              {isResearchScope ? "课题关系" : "项目关系"}
             </span>
             <span className="text-[11px] font-mono tabular-nums text-[var(--atlas-ink-muted)]">
-              {filteredData.projectCount} {domain === "research" && activeGroupId === "all" ? "课题" : "项目"} · {filteredData.edges.length} 关联
+              {filteredData.projectCount} {unitNoun} · {filteredData.edges.length} 关联
             </span>
             {workspaceGroups?.mode === "grouped" &&
               workspaceGroups.groups.length > 0 &&
               onGroupChange && (
-                <div className="inline-flex items-center gap-0.5 rounded-full p-0.5 bg-[var(--atlas-surface)] border border-[var(--atlas-border)]">
+                <div
+                  role="tablist"
+                  aria-label="工作区分组切换"
+                  className="inline-flex flex-wrap items-center gap-0.5 rounded-full p-0.5 bg-[var(--atlas-surface)] border border-[var(--atlas-border)]"
+                >
+                  {workspaceGroups.groups.map((grp) => {
+                    const active = activeGroupId === grp.id;
+                    return (
+                      <button
+                        key={grp.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => onGroupChange(grp.id)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] transition-colors ${
+                          active
+                            ? "bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] font-semibold shadow-2xs"
+                            : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
+                        }`}
+                      >
+                        {grp.color && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{ backgroundColor: grp.color }}
+                          />
+                        )}
+                        <span>{grp.name}</span>
+                      </button>
+                    );
+                  })}
+                  <span
+                    className="h-3 w-px bg-[var(--atlas-border-strong)] mx-0.5"
+                    aria-hidden="true"
+                  />
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={activeGroupId === "all"}
                     onClick={() => onGroupChange("all")}
-                    className={`px-2 py-0.5 rounded-full text-[10.5px] transition-colors ${
+                    className={`px-2 py-0.5 rounded-full text-[11px] transition-colors ${
                       activeGroupId === "all"
-                        ? "bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] font-medium"
+                        ? "bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] font-semibold shadow-2xs"
                         : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
                     }`}
                   >
                     全部
                   </button>
-                  {workspaceGroups.groups.map((grp) => (
-                    <button
-                      key={grp.id}
-                      type="button"
-                      onClick={() => onGroupChange(grp.id)}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] transition-colors ${
-                        activeGroupId === grp.id
-                          ? "bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] font-medium"
-                          : "text-[var(--atlas-ink-muted)] hover:text-[var(--atlas-ink)]"
-                      }`}
-                    >
-                      {grp.color && (
-                        <span
-                          className="w-1.5 h-1.5 rounded-full shrink-0"
-                          style={{ backgroundColor: grp.color }}
-                        />
-                      )}
-                      <span>{grp.name}</span>
-                    </button>
-                  ))}
                 </div>
               )}
             <div className="flex items-center gap-1 ml-1">
@@ -4583,7 +4678,7 @@ export function ConstellationGraph({
               tone="accent"
               active={wayfindingActive}
               icon={<Compass className={`w-3.5 h-3.5 ${wayfindingActive ? "animate-pulse" : ""}`} />}
-              label={wayfindingActive ? "退出关联线索" : "查看关联线索 (按住 Ctrl)"}
+              label={wayfindingActive ? "退出关联线索" : "查看关联线索"}
               onClick={() => setWayfindingLatched((v) => !v)}
             />
 
@@ -4615,8 +4710,8 @@ export function ConstellationGraph({
             <UsageHelpPopover
               items={[
                 "背景色块提示所属大项目与每个图标原本的位置",
-                "拖拽项目图标可自定义常驻位置 · 点击重置恢复默认三层布局",
-                "按住 Ctrl 或点击罗盘图标锁定并查看关联线索",
+                "拖拽项目图标可自定义常驻位置 · 点击重置恢复默认布局",
+                "点击罗盘图标锁定并查看关联线索，也可长按控制键临时呼出",
                 "滚轮缩放画布 · 拖拽空白平移 · 点击项目图标展开内部结构",
               ]}
             />
@@ -4657,7 +4752,7 @@ export function ConstellationGraph({
 
         {loading && filteredData.nodes.length === 0 && (
           <div className="absolute inset-0 flex items-center justify-center bg-[var(--atlas-surface)]/75 text-xs text-[var(--atlas-ink-muted)]">
-            正在加载课题关系图…
+            正在加载{unitNoun}关系图…
           </div>
         )}
 
@@ -4904,7 +4999,7 @@ export function ConstellationGraph({
                     {sideInspectMenu.children.length > 0 && (
                       <div className="space-y-1">
                         <div className="text-[10px] font-mono font-semibold text-[var(--atlas-ink-muted)] uppercase tracking-wide">
-                          下辖子课题 ({sideInspectMenu.children.length})
+                          下辖子{unitNoun} ({sideInspectMenu.children.length})
                         </div>
                         <div className="space-y-1">
                           {sideInspectMenu.children.map((child, idx) => {
@@ -5169,7 +5264,7 @@ export function ConstellationGraph({
                     <div className="space-y-1.5 pb-2 border-b border-[var(--atlas-border)]">
                       <div className="flex items-center justify-between gap-2">
                         <span className="px-1.5 py-0.5 rounded font-mono text-[9.5px] font-semibold bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)]">
-                          课题关联 ({sideInspectMenu.bundledRelations.length})
+                          {unitNoun}关联 ({sideInspectMenu.bundledRelations.length})
                         </span>
                         {sideInspectMenu.clues.length > 0 && (
                           <span className="text-[10px] font-mono text-[var(--atlas-ink-muted)]">
@@ -5363,7 +5458,7 @@ export function ConstellationGraph({
                           onClick={() => onSelectProject(sideInspectMenu.sourceProjectId!)}
                           className="flex-1 truncate"
                         >
-                          查看源课题
+                          查看源{unitNoun}
                         </TactileButton>
                       ) : isConversationNode(sideInspectMenu.sourceNode) && onSelectSession ? (
                         <TactileButton
@@ -5385,7 +5480,7 @@ export function ConstellationGraph({
                           onClick={() => onSelectProject(sideInspectMenu.targetProjectId!)}
                           className="flex-1 truncate"
                         >
-                          查看目标课题
+                          查看目标{unitNoun}
                         </TactileButton>
                       ) : isConversationNode(sideInspectMenu.targetNode) && onSelectSession ? (
                         <TactileButton

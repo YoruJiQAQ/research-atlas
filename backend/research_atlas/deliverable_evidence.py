@@ -59,6 +59,7 @@ from .thumb_engine import (
 )
 
 # Extensions eligible to appear as visual/deliverable key results (NEVER raw CSV/JSON/NPZ/TXT/LOG!)
+_DESIGN_DELIVERABLE_EXTS: frozenset[str] = frozenset({".ai", ".psd", ".eps"})
 KEY_RESULT_VISUAL_EXTS: frozenset[str] = frozenset(
     {
         ".pdf",
@@ -76,11 +77,13 @@ KEY_RESULT_VISUAL_EXTS: frozenset[str] = frozenset(
         ".jpeg",
         ".webp",
         ".emd",
+        ".ai",
+        ".psd",
     }
 )
 
-_DOC_CROSS_FORMAT_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".doc", ".pptx", ".ppt"})
-_FIG_CROSS_FORMAT_EXTS: frozenset[str] = frozenset({".pdf", ".svg", ".png", ".tif", ".tiff", ".jpg", ".jpeg", ".webp"})
+_DOC_CROSS_FORMAT_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".doc", ".pptx", ".ppt", ".ai"})
+_FIG_CROSS_FORMAT_EXTS: frozenset[str] = frozenset({".pdf", ".svg", ".png", ".tif", ".tiff", ".jpg", ".jpeg", ".webp", ".ai", ".psd"})
 _UNTITLED_OFFICE_EXTS: frozenset[str] = frozenset({".docx", ".doc", ".pptx", ".ppt"})
 _GENERAL_DOC_EXTS: frozenset[str] = frozenset({".md", ".markdown"})
 _BOILERPLATE_REPO_DOCS: frozenset[str] = frozenset(
@@ -1677,9 +1680,9 @@ def compute_authoritative_key_results(
         ext_l = normalize_ext(str(_rget(r, "ext", "") or ""), str(_rget(r, "name", "") or ""))
         if is_umbrella_scope and pid_r in branch_by_subpid:
             return branch_by_subpid[pid_r]
-        if ext_l in (".png", ".tif", ".tiff", ".svg", ".jpg", ".jpeg", ".webp", ".emd"):
+        if ext_l in (".png", ".tif", ".tiff", ".svg", ".jpg", ".jpeg", ".webp", ".emd", ".ai", ".psd"):
             vis_b = next(
-                (b["branch_id"] for b in branches_out if "图" in b.get("label", "") or "显微" in b.get("label", "")),
+                (b["branch_id"] for b in branches_out if "图" in b.get("label", "") or "显微" in b.get("label", "") or "设计" in b.get("label", "")),
                 None,
             )
             if vis_b:
@@ -1692,6 +1695,36 @@ def compute_authoritative_key_results(
             if doc_b:
                 return str(doc_b)
         return default_branch_id
+
+    # Companion thumbnail lookup for vector/design sources (e.g. `.ai` paired with same-dir `.pdf`/`.png`/`.svg`)
+    companion_thumb_by_dir_stem: dict[tuple[str, str], str] = {}
+    has_design_files = any(
+        normalize_ext(str(_rget(r, "ext", "") or ""), str(_rget(r, "name", "") or "")) in _DESIGN_DELIVERABLE_EXTS
+        for r in pool_rows
+    )
+    if has_design_files:
+        try:
+            for cr in conn.execute(
+                f"""
+                SELECT id, parent_dir, name, ext
+                FROM files
+                WHERE ({scope_sql}) AND is_excluded = 0
+                  AND LOWER(ext) IN ('.pdf', '.png', '.svg', '.jpg', '.jpeg', '.webp')
+                ORDER BY CASE LOWER(ext) WHEN '.pdf' THEN 0 WHEN '.png' THEN 1 WHEN '.svg' THEN 2 ELSE 3 END ASC, mtime_ns DESC
+                LIMIT 200;
+                """,
+                scope_params,
+            ).fetchall():
+                c_pdir = str(cr["parent_dir"] or "").replace("\\", "/").strip("/").lower()
+                c_nm = str(cr["name"] or "")
+                c_ext = normalize_ext(str(cr["ext"] or ""), c_nm)
+                c_stem = Path(c_nm).stem.strip().lower()
+                if c_stem and (c_pdir, c_stem) not in companion_thumb_by_dir_stem:
+                    c_tu = make_file_thumb_url(str(cr["id"]), c_ext, fallback_name=c_nm, width=960)
+                    if c_tu:
+                        companion_thumb_by_dir_stem[(c_pdir, c_stem)] = c_tu
+        except sqlite3.OperationalError:
+            pass
 
     # 5. Evaluate & score every candidate under `human > agent > verified_entry > provenance > auto`
     scope_pid_set = set(scope_pids)
@@ -1861,7 +1894,15 @@ def compute_authoritative_key_results(
                 continue
 
         thumb_u = make_file_thumb_url(fid, ext_l, fallback_name=name, width=960)
-        if not thumb_u and ext_l not in _GENERAL_DOC_EXTS:
+        if not thumb_u and ext_l in _DESIGN_DELIVERABLE_EXTS:
+            d_pdir = (
+                str(_rget(r, "parent_dir", "") or (rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""))
+                .replace("\\", "/")
+                .strip("/")
+                .lower()
+            )
+            thumb_u = companion_thumb_by_dir_stem.get((d_pdir, stem_l)) or ""
+        if not thumb_u and ext_l not in _GENERAL_DOC_EXTS and ext_l not in _DESIGN_DELIVERABLE_EXTS:
             continue
         thumb_u = thumb_u or ""
 
@@ -2001,6 +2042,8 @@ def compute_authoritative_key_results(
             ext_bonus = 19.0 if is_formal_doc_name else 13.0
         elif ext_l in (".html", ".htm"):
             ext_bonus = 19.0
+        elif ext_l in _DESIGN_DELIVERABLE_EXTS:
+            ext_bonus = 19.5 if (deliv_role == "core_deliverable" or size_b >= 100_000) else 15.0
         elif ext_l in (".png", ".tif", ".tiff", ".svg", ".emd"):
             ext_bonus = 18.5 if (deliv_role == "curated_figure" or is_report_cited or is_graph_discussed) else 10.5
         elif ext_l in (".pptx", ".ppt"):
@@ -2262,6 +2305,147 @@ def compute_authoritative_key_results(
         mode = "confirmed_only"
     else:
         mode = "evidence_candidates"
+
+    # 7C. General-project substantive document fallback (`domain IN ('general', 'infra')` with <2 KRs):
+    # Ensures real non-empty general projects (e.g. study guides, technical handbooks, PDF collections) never show 0 KRs
+    # even when individual files were classified as `ai_useful_draft` or `reference_literature`, while strictly honoring
+    # human/agent reject/hide decisions, privacy exclusions, and non-junk invariants.
+    if allow_markdown_docs and not confirmed_only and mode != "confirmed_only" and len(results_out) < min(max_results, 2):
+        existing_kr_fids = {str(it.get("file_id") or "") for it in results_out}
+        existing_kr_stems = {
+            normalize_deliverable_stem_family(str(it.get("name") or ""), str(it.get("ext") or ""))
+            for it in results_out
+        }
+        fb_doc_target = min(max_results, 3)
+        try:
+            fb_rows = conn.execute(
+                f"""
+                SELECT {_FILE_SELECT_COLS}
+                FROM files
+                WHERE ({scope_sql}) AND is_excluded = 0
+                  AND COALESCE(is_regenerable, 0) = 0
+                  AND LOWER(ext) IN ('.md', '.markdown', '.pdf', '.docx', '.doc', '.pptx', '.ppt', '.ai', '.psd', '.html', '.htm')
+                  AND COALESCE(deliverable_role, '') NOT IN ('ai_process_junk', 'vendored_env', 'version_history')
+                  AND COALESCE(archetype, '') != 'qa_render'
+                  AND size_bytes >= 512
+                ORDER BY
+                    CASE LOWER(ext)
+                        WHEN '.ai' THEN 0
+                        WHEN '.pptx' THEN 1
+                        WHEN '.docx' THEN 1
+                        WHEN '.md' THEN 2
+                        WHEN '.markdown' THEN 2
+                        WHEN '.pdf' THEN 3
+                        ELSE 4
+                    END ASC,
+                    size_bytes DESC,
+                    mtime_ns DESC
+                LIMIT 60;
+                """,
+                scope_params,
+            ).fetchall()
+        except sqlite3.OperationalError:
+            fb_rows = []
+        for fr in fb_rows:
+            if len(results_out) >= fb_doc_target:
+                break
+            ffid = str(fr["id"])
+            if ffid in existing_kr_fids or ffid in archived_fids:
+                continue
+            fdec = decisions_resolved.get(ffid, (None, None))[0]
+            if fdec in ("human_rejected", "human_hidden", "agent_rejected", "agent_hidden"):
+                continue
+            f_rev = str(_rget(fr, "review_state", "") or "").lower()
+            f_adopt = str(_rget(fr, "adoption_state", "") or "").lower()
+            f_meta = str(_rget(fr, "metadata_json", "") or "").lower()
+            if (
+                f_rev in _REJECT_REVIEW_STATES
+                or f_adopt in _REJECT_ADOPTION_STATES
+                or '"hidden_from_kr": true' in f_meta
+                or '"rejected_noise": true' in f_meta
+            ):
+                continue
+            fnm = str(fr["name"] or "")
+            frel = str(fr["rel_path"] or "")
+            fext = normalize_ext(str(fr["ext"] or ""), fnm)
+            fnm_l = fnm.lower()
+            frel_l = "/" + frel.replace("\\", "/").strip("/").lower() + "/"
+            if "%20" in frel_l or is_privacy_excluded(frel)[0]:
+                continue
+            if fnm_l in _BOILERPLATE_REPO_DOCS or _OS_COPY_OR_CONFLICT_RE.search(fnm_l):
+                continue
+            if _HIDDEN_DOT_DIR_RE.search(frel_l) or _HARD_BLOCK_PATH_RE.search(frel_l):
+                continue
+            if any(seg in frel_l for seg in _PROCESS_AND_ARCHIVE_DIR_SEGMENTS):
+                continue
+            if fext == ".pdf" and _BIBLIOGRAPHIC_PDF_RE.search(fnm_l) and not _OWN_DELIVERABLE_NOUN_RE.search(fnm_l):
+                continue
+            fstem = normalize_deliverable_stem_family(fnm, fext)
+            if fstem and fstem in existing_kr_stems:
+                continue
+            fthumb = make_file_thumb_url(ffid, fext, fallback_name=fnm, width=960) or ""
+            if not fthumb and fext in _DESIGN_DELIVERABLE_EXTS:
+                fpdir = (
+                    str(_rget(fr, "parent_dir", "") or (frel.rsplit("/", 1)[0] if "/" in frel else ""))
+                    .replace("\\", "/")
+                    .strip("/")
+                    .lower()
+                )
+                fthumb = companion_thumb_by_dir_stem.get((fpdir, Path(fnm_l).stem.strip())) or ""
+            t_fb = _compute_temporal_fields(_rget(fr, "mtime_iso"), now_utc=ref_now, mtime_ns=int(_rget(fr, "mtime_ns", 0) or 0))
+            inferred_r, base_b, h_sum = infer_file_role_and_summary(fr)
+            if inferred_r in ("ai_process_junk", "vendored_env"):
+                continue
+            fb_ent = file_to_entry.get(ffid)
+            if fb_ent:
+                fb_eid, fb_etitle, fb_eorig = fb_ent["entry_id"], fb_ent["entry_title"], fb_ent["origin"]
+            else:
+                fb_eid, fb_etitle = _resolve_deterministic_entry_link(
+                    project_id=project_id,
+                    is_umbrella=is_umbrella_scope,
+                    row=fr,
+                    roots_by_pid=roots_by_pid,
+                )
+                fb_eorig = "auto"
+            existing_kr_fids.add(ffid)
+            if fstem:
+                existing_kr_stems.add(fstem)
+            results_out.append(
+                {
+                    "result_id": f"kr-{ffid}",
+                    "file_id": ffid,
+                    "media_id": media_id_by_fid.get(ffid),
+                    "source_branch_id": _resolve_branch_id(fr),
+                    "name": fnm,
+                    "rel_path": frel,
+                    "abs_path": str(_rget(fr, "abs_path", "") or ""),
+                    "ext": str(fr["ext"] or fext),
+                    "size_bytes": int(_rget(fr, "size_bytes", 0) or 0),
+                    "mtime_iso": t_fb["mtime_iso"],
+                    "date_ymd": t_fb["date_ymd"],
+                    "days_ago": t_fb["days_ago"],
+                    "is_recent_7d": t_fb["is_recent_7d"],
+                    "is_recent_30d": t_fb["is_recent_30d"],
+                    "human_summary": h_sum,
+                    "thumb_url": fthumb,
+                    "preview_kind": infer_preview_kind(fext, fnm),
+                    "page_count": int(fr["page_count"]) if fr["page_count"] is not None else None,
+                    "slide_count": slide_cnt_by_fid.get(ffid),
+                    "deliverable_role": str(_rget(fr, "deliverable_role", "") or inferred_r or "core_deliverable"),
+                    "role_badge": base_b or "项目核心资料",
+                    "evidence_tier": "auto_candidate",
+                    "evidence_badge": "项目核心资料",
+                    "evidence_reason_zh": "项目主要文档资料（自动识别，可一键确认或移出）",
+                    "authority_layer": "auto",
+                    "entry_id": fb_eid,
+                    "entry_title": fb_etitle,
+                    "entry_origin": fb_eorig,
+                    "is_user_confirmed": False,
+                    "is_confirmed": False,
+                    "decision_note": None,
+                    "collapsed_duplicates": 0,
+                }
+            )
 
     # 8. Fallback: ONLY if zero standalone document/figure candidates exist, allow up to 3 REAL paired-plot suites
     if not results_out and not confirmed_only and mode != "confirmed_only":

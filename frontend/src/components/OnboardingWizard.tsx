@@ -190,6 +190,9 @@ interface WizardDirEntry {
   file_count_est: number;
   detected_markers: string[];
   already_indexed: boolean;
+  isExistingWorkspace?: boolean;
+  coveredByExistingRoot?: boolean;
+  existingDomain?: string;
   suggested_group: string;
   selected: boolean;
   group_id: string;
@@ -326,6 +329,7 @@ export function OnboardingWizard({
   const [groups, setGroups] = useState<WizardGroupDraft[]>(DEFAULT_GROUPS);
   const [newGroupName, setNewGroupName] = useState("");
   const [newGroupDomain, setNewGroupDomain] = useState<string>("general");
+  const userTouchedModeRef = useRef(false);
 
   const [optionalModules, setOptionalModules] = useState<OptionalModulesConfig>({
     ...DEFAULT_OPTIONAL_MODULES,
@@ -388,11 +392,13 @@ export function OnboardingWizard({
         setDiscoverData(res);
 
         const byKey = new Map<string, WizardDirEntry>();
+        const existingRootKeys: string[] = [];
         const hasExisting = (res.existing_workspaces ?? []).length > 0;
 
         for (const ws of res.existing_workspaces ?? []) {
           const normKey = normalizePathKey(ws.root_path);
           if (!normKey || byKey.has(normKey)) continue;
+          existingRootKeys.push(normKey);
           const gid = resolveInitialGroupId(ws.group_id || ws.domain, activeGroups);
           byKey.set(normKey, {
             normKey,
@@ -403,13 +409,16 @@ export function OnboardingWizard({
             file_count_est: ws.file_count ?? 0,
             detected_markers: ws.domain === "research" ? ["research"] : [],
             already_indexed: true,
-            suggested_group: ws.domain || "general",
+            isExistingWorkspace: true,
+            existingDomain: ws.domain || "general",
+            suggested_group: ws.group_id || ws.domain || "general",
             selected: true,
             group_id: gid,
           });
         }
 
         let autoCheckedFresh = 0;
+        const freshSelectedKeys: string[] = [];
         for (const cand of res.candidates ?? []) {
           const normKey = normalizePathKey(cand.path);
           if (!normKey) continue;
@@ -426,11 +435,21 @@ export function OnboardingWizard({
             );
             continue;
           }
+          const coveredByExistingRoot = existingRootKeys.some((rootKey) =>
+            normKey.startsWith(`${rootKey}/`)
+          );
+          const coveredByFreshSelected = freshSelectedKeys.some((selKey) =>
+            normKey.startsWith(`${selKey}/`)
+          );
+          // When workspaces are already registered, pre-check ONLY the registered roots (never nested subdirs or unadded dirs).
           const shouldSelect =
-            cand.already_indexed ||
-            (!hasExisting && cand.exists && autoCheckedFresh < 8);
-          if (shouldSelect && !cand.already_indexed) {
+            !hasExisting &&
+            cand.exists &&
+            !coveredByFreshSelected &&
+            autoCheckedFresh < 8;
+          if (shouldSelect) {
             autoCheckedFresh += 1;
+            freshSelectedKeys.push(normKey);
           }
           const gid = resolveInitialGroupId(cand.suggested_group, activeGroups);
           byKey.set(normKey, {
@@ -442,6 +461,7 @@ export function OnboardingWizard({
             file_count_est: cand.file_count_est ?? 0,
             detected_markers: cand.detected_markers ?? [],
             already_indexed: Boolean(cand.already_indexed),
+            coveredByExistingRoot,
             suggested_group: cand.suggested_group || "general",
             selected: shouldSelect,
             group_id: gid,
@@ -481,13 +501,14 @@ export function OnboardingWizard({
     setSavedResult(null);
     setCopiedPrompt(false);
     lastPromptKeyRef.current = "";
+    userTouchedModeRef.current = false;
 
     let cancelled = false;
     void (async () => {
-      let status = initialStatus ?? null;
-      if (!status) {
-        status = await atlasApi.getOnboardingStatus().catch(() => null);
-      }
+      const status =
+        (await atlasApi.getOnboardingStatus().catch(() => null)) ??
+        initialStatus ??
+        null;
       if (cancelled) return;
       const activeGroups = hydrateFromStatus(status);
       await runDiscover(activeGroups);
@@ -633,12 +654,90 @@ export function OnboardingWizard({
     setSavedResult(null);
   };
 
+  const existingSelectedCount = useMemo(
+    () => selectedEntries.filter((e) => e.isExistingWorkspace || e.already_indexed).length,
+    [selectedEntries]
+  );
+
+  const newlySelectedEntries = useMemo(
+    () => selectedEntries.filter((e) => !e.isExistingWorkspace && !e.already_indexed),
+    [selectedEntries]
+  );
+
+  const existingWorkspacesCount = useMemo(
+    () => entries.filter((e) => e.isExistingWorkspace).length,
+    [entries]
+  );
+
+  const shouldSuggestGrouped = useMemo(() => {
+    if (selectedEntries.length < 2) return false;
+    if (existingSelectedCount > 0 && newlySelectedEntries.length > 0) return true;
+    const domains = new Set(
+      selectedEntries.map((e) => e.existingDomain || e.suggested_group || "general")
+    );
+    return domains.size >= 2;
+  }, [selectedEntries, existingSelectedCount, newlySelectedEntries.length]);
+
+  const prepareStep2Grouping = useCallback(() => {
+    if (userTouchedModeRef.current) return;
+    if (!shouldSuggestGrouped) return;
+
+    // When adding new workspace(s) alongside existing indexed workspace(s),
+    // suggest independent grouped mode and offer a clean dedicated group for new DSH/general dirs.
+    setMode("grouped");
+
+    const hasNewDsh = newlySelectedEntries.some((e) => e.source === "dsh");
+    if (hasNewDsh && !groups.some((g) => g.id === "dsh-workspace" || g.id === "dsh")) {
+      const existingIds = new Set(groups.map((g) => g.id));
+      const dshGroupId = slugifyGroupId("dsh-workspace", existingIds);
+      const nextColor = GROUP_COLORS[groups.length % GROUP_COLORS.length];
+      setGroups((prev) => [
+        ...prev,
+        { id: dshGroupId, name: "DSH 工作区", color: nextColor, domain: "general" },
+      ]);
+      setEntries((prev) =>
+        prev.map((item) =>
+          item.selected && !item.isExistingWorkspace && item.source === "dsh"
+            ? { ...item, group_id: dshGroupId }
+            : item
+        )
+      );
+    }
+  }, [shouldSuggestGrouped, newlySelectedEntries, groups]);
+
+  const handleQuickCreateGroupForNewDirs = () => {
+    if (newlySelectedEntries.length === 0) return;
+    const hasDsh = newlySelectedEntries.some((e) => e.source === "dsh");
+    const baseName = hasDsh
+      ? "DSH 工作区"
+      : newlySelectedEntries.length === 1
+        ? newlySelectedEntries[0].name
+        : "新增项目组";
+    const existingIds = new Set(groups.map((g) => g.id));
+    const newId = slugifyGroupId(hasDsh ? "dsh-workspace" : baseName, existingIds);
+    const color = GROUP_COLORS[groups.length % GROUP_COLORS.length];
+    setGroups((prev) => [...prev, { id: newId, name: baseName, color, domain: "general" }]);
+    const newKeys = new Set(newlySelectedEntries.map((e) => e.normKey));
+    setEntries((prev) =>
+      prev.map((item) =>
+        newKeys.has(item.normKey) ? { ...item, group_id: newId } : item
+      )
+    );
+    setMode("grouped");
+    userTouchedModeRef.current = true;
+    setSavedResult(null);
+    onNotify("success", `已创建独立分组「${baseName}」`, `已将 ${newlySelectedEntries.length} 个新增目录分配到该分组`);
+  };
+
   const handleToggleAllVisible = (checked: boolean) => {
     const visibleKeys = new Set(visibleEntries.map((v) => v.normKey));
     setEntries((prev) =>
-      prev.map((item) =>
-        visibleKeys.has(item.normKey) ? { ...item, selected: checked } : item
-      )
+      prev.map((item) => {
+        if (!visibleKeys.has(item.normKey)) return item;
+        // Preserve already-indexed workspaces when bulk-unchecking candidate dirs
+        if (!checked && item.isExistingWorkspace) return item;
+        return { ...item, selected: checked };
+      })
     );
     setSavedResult(null);
   };
@@ -748,6 +847,7 @@ export function OnboardingWizard({
             : undefined;
         const domain =
           assignedGroup?.domain ||
+          entry.existingDomain ||
           (entry.suggested_group === "research" ? "research" : "general");
         return {
           path: entry.path,
@@ -976,7 +1076,13 @@ export function OnboardingWizard({
                     <button
                       type="button"
                       disabled={!canClick}
-                      onClick={() => canClick && setStep(item.id)}
+                      onClick={() => {
+                        if (!canClick) return;
+                        if (item.id === 2 && step === 1) {
+                          prepareStep2Grouping();
+                        }
+                        setStep(item.id);
+                      }}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors ${
                         isCurrent
                           ? "bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] font-semibold"
@@ -1015,6 +1121,14 @@ export function OnboardingWizard({
               {/* STEP 1: Auto-Discover & Select Directories */}
               {step === 1 && (
                 <div className="space-y-4">
+                  {existingWorkspacesCount > 0 && (
+                    <div className="rounded-[var(--atlas-radius-sm)] border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 [.dark_&]:text-emerald-200 flex items-center justify-between gap-2">
+                      <span>
+                        已保留当前 {existingWorkspacesCount} 个已登记工作区。继续勾选新目录将在原基础上增量添加，不会覆盖既有项目与分类。
+                      </span>
+                    </div>
+                  )}
+
                   {/* Source Filter Strip + Rescan */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -1167,11 +1281,20 @@ export function OnboardingWizard({
                           .map((m) => MARKER_LABELS[m.toLowerCase()] ?? m)
                           .join(" · ");
                         const metaParts = [
+                          entry.isExistingWorkspace
+                            ? "已登记工作区 · 保留原分组"
+                            : entry.coveredByExistingRoot
+                              ? "已包含在已登记工作区"
+                              : null,
                           markerText || null,
                           entry.file_count_est > 0
                             ? `约 ${formatNumber(entry.file_count_est)} 个文件`
                             : null,
-                          entry.already_indexed ? "已索引" : null,
+                          !entry.isExistingWorkspace &&
+                          !entry.coveredByExistingRoot &&
+                          entry.already_indexed
+                            ? "已索引"
+                            : null,
                           !entry.exists ? "目录不存在" : null,
                         ].filter(Boolean);
 
@@ -1243,6 +1366,7 @@ export function OnboardingWizard({
                     <button
                       type="button"
                       onClick={() => {
+                        userTouchedModeRef.current = true;
                         setMode("unified");
                         setSavedResult(null);
                       }}
@@ -1276,6 +1400,7 @@ export function OnboardingWizard({
                     <button
                       type="button"
                       onClick={() => {
+                        userTouchedModeRef.current = true;
                         setMode("grouped");
                         setSavedResult(null);
                       }}
@@ -1289,7 +1414,7 @@ export function OnboardingWizard({
                       <div className="flex items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--atlas-ink)]">
                           <LayoutGrid className="w-4 h-4 text-sky-600 [.dark_&]:text-sky-400" />
-                          按组分别管理
+                          分组独立管理
                         </span>
                         <span
                           className={`w-4 h-4 rounded-full border flex items-center justify-center ${
@@ -1302,7 +1427,7 @@ export function OnboardingWizard({
                         </span>
                       </div>
                       <p className="text-xs text-[var(--atlas-ink-muted)] leading-relaxed">
-                        按用途划分多个分组（如通用开发、科研课题），主界面可按组切换或合并查看。
+                        按用途划分独立分组（如科研课题、DSH 工作区），各分组项目图谱与列表互不混杂，也可按需合并查看。
                       </p>
                     </button>
                   </div>
@@ -1314,8 +1439,20 @@ export function OnboardingWizard({
                         style={{ backgroundColor: cardBg }}
                         className="rounded-[var(--atlas-radius-md)] border border-[var(--atlas-border)] p-4 space-y-3"
                       >
-                        <div className="text-xs font-semibold text-[var(--atlas-ink)]">
-                          管理分组 ({groups.length})
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-xs font-semibold text-[var(--atlas-ink)]">
+                            管理分组 ({groups.length})
+                          </div>
+                          {newlySelectedEntries.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleQuickCreateGroupForNewDirs}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--atlas-radius-sm)] text-[11px] font-medium border border-[var(--atlas-accent)]/60 bg-[var(--atlas-accent-soft)] text-[var(--atlas-accent)] hover:opacity-90"
+                            >
+                              <Plus className="w-3 h-3" />
+                              为新增目录新建独立分组
+                            </button>
+                          )}
                         </div>
 
                         <div className="space-y-2">
@@ -1412,8 +1549,11 @@ export function OnboardingWizard({
                               className="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-[var(--atlas-border)]/60 last:border-b-0"
                             >
                               <div className="min-w-0 flex-1">
-                                <div className="text-xs font-medium text-[var(--atlas-ink)] truncate">
-                                  {entry.name}
+                                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--atlas-ink)] truncate">
+                                  <span className="truncate">{entry.name}</span>
+                                  <span className="text-[10.5px] font-normal text-[var(--atlas-ink-muted)] shrink-0">
+                                    {entry.isExistingWorkspace ? "· 已登记" : "· 新增"}
+                                  </span>
                                 </div>
                                 <div
                                   className="font-mono text-[10.5px] text-[var(--atlas-ink-muted)] truncate"
@@ -1655,7 +1795,7 @@ export function OnboardingWizard({
                         <span className="text-[var(--atlas-ink-muted)]">·</span>
                         <span>
                           {mode === "grouped"
-                            ? `按组管理（${groups.length} 组）`
+                            ? `分组独立管理（${groups.length} 组）`
                             : "全部统一管理"}
                         </span>
                         <span className="text-[var(--atlas-ink-muted)]">·</span>
@@ -1769,6 +1909,7 @@ export function OnboardingWizard({
                   {copiedPrompt && (
                     <div className="rounded-[var(--atlas-radius-sm)] border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 [.dark_&]:text-emerald-200">
                       已复制！直接粘贴给 Antigravity / Codex / DSH 等任意 Agent 即可开始初始化。
+                      {!savedResult && "（如需将上述目录与分组写入本机配置，请点击“保存配置并应用”。）"}
                     </div>
                   )}
 
@@ -1836,9 +1977,12 @@ export function OnboardingWizard({
                   <button
                     type="button"
                     disabled={step === 1 && !canAdvanceFromStep1}
-                    onClick={() =>
-                      setStep((s) => (s < 4 ? ((s + 1) as 1 | 2 | 3 | 4) : 4))
-                    }
+                    onClick={() => {
+                      if (step === 1) {
+                        prepareStep2Grouping();
+                      }
+                      setStep((s) => (s < 4 ? ((s + 1) as 1 | 2 | 3 | 4) : 4));
+                    }}
                     className="inline-flex items-center gap-1 px-4 py-1.5 rounded-[var(--atlas-radius-sm)] text-xs font-semibold bg-[var(--atlas-accent)] text-white hover:opacity-90 disabled:opacity-45"
                   >
                     <span>{step === 3 ? "下一步：生成提示词" : "下一步"}</span>
@@ -1846,24 +1990,34 @@ export function OnboardingWizard({
                   </button>
                 ) : (
                   <>
-                    {!savedResult && (
+                    {!savedResult ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={onClose}
+                          className="px-3.5 py-1.5 rounded-[var(--atlas-radius-sm)] text-xs font-medium border border-[var(--atlas-border-strong)] text-[var(--atlas-ink-secondary)] hover:text-[var(--atlas-ink)] hover:bg-[var(--atlas-surface-subtle)] transition-colors"
+                        >
+                          暂不保存关闭
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingConfig || selectedEntries.length === 0}
+                          onClick={() => void handleSaveAndApply()}
+                          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-[var(--atlas-radius-sm)] text-xs font-semibold bg-[var(--atlas-accent)] text-white hover:opacity-90 disabled:opacity-50"
+                        >
+                          {savingConfig && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          保存配置并应用
+                        </button>
+                      </>
+                    ) : (
                       <button
                         type="button"
-                        disabled={savingConfig || selectedEntries.length === 0}
-                        onClick={() => void handleSaveAndApply()}
-                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-[var(--atlas-radius-sm)] text-xs font-semibold bg-[var(--atlas-accent)] text-white hover:opacity-90 disabled:opacity-50"
+                        onClick={onClose}
+                        className="px-4 py-1.5 rounded-[var(--atlas-radius-sm)] text-xs font-semibold bg-[var(--atlas-accent)] text-white hover:opacity-90 transition-colors"
                       >
-                        {savingConfig && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        保存配置
+                        完成
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={onClose}
-                      className="px-4 py-1.5 rounded-[var(--atlas-radius-sm)] text-xs font-medium border border-[var(--atlas-border-strong)] text-[var(--atlas-ink)] hover:bg-[var(--atlas-surface-subtle)] transition-colors"
-                    >
-                      完成
-                    </button>
                   </>
                 )}
               </div>

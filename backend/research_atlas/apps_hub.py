@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
 import socket
 import sqlite3
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -58,8 +60,11 @@ from .schema import ensure_migrations, upsert_search_doc, utc_now_iso
 from .taxonomy import get_taxonomy_rules
 from .webapp_previews import (
     APP_PREVIEWS_DIR,
+    classify_html_document,
     detect_headless_browser,
     get_preview_worker,
+    is_cached_preview_blank,
+    is_excluded_webapp_path,
     prepare_renderable_html,
     preview_cache_path,
 )
@@ -154,8 +159,57 @@ WEB_APP_KIND_LABELS: dict[str, str] = {
     "interactive_tool": "交互分析工具",
     "animation": "物理动画演示",
     "visual_report": "图文对比报告",
-    "web_app": "项目网页",
+    "web_app": "交互网页应用",
 }
+
+_GENERIC_ENTRY_STEMS: frozenset[str] = frozenset(
+    {
+        "index",
+        "app",
+        "main",
+        "home",
+        "default",
+        "dashboard",
+        "viewer",
+        "demo",
+        "page",
+        "preview",
+        "ui",
+    }
+)
+_GENERIC_PARENT_DIRS: frozenset[str] = frozenset(
+    {
+        "ui",
+        "web",
+        "webapp",
+        "app",
+        "apps",
+        "src",
+        "static",
+        "public",
+        "docs",
+        "doc",
+        "reports",
+        "outputs",
+        "output",
+        "figures",
+        "renderer",
+        "calibrator",
+    }
+)
+_RE_STACK_SUFFIX = re.compile(
+    r"(?:[_\-\s]+(?:"
+    r"v\d+(?:[._]\d+)*|r\d+|rev\d+|"
+    r"final|fixed|draft|copy|new|old|preview|light|dark|daylight|night|"
+    r"offline|portable|standalone|rendered|"
+    r"20\d{6}(?:_\d{6})?"
+    r"))+$",
+    re.IGNORECASE,
+)
+_RE_TITLE_VARIANT_TAIL = re.compile(
+    r"(?:\s*[·\-–—|]\s*(?:v\d+(?:\.\d+)*|r\d+|rev\d+|final|fixed|draft|light|dark|daylight|offline|portable|standalone|rendered))+$",
+    re.IGNORECASE,
+)
 
 SOURCE_ORIGIN_LABELS: dict[str, str] = {
     "workspace": "项目目录",
@@ -242,19 +296,70 @@ def _file_timestamps(abs_path: Path) -> tuple[str, str, int, int]:
 
 
 def _is_noise_html_path(path_str: str) -> bool:
+    if is_excluded_webapp_path(rel_path=path_str, abs_path=path_str)[0]:
+        return True
     norm = "/" + path_str.replace("\\", "/").strip("/").lower()
     return any(mk in norm for mk in _NOISE_HTML_PATH_MARKERS)
+
+
+_OVERRIDE_COLS_READY_DBS: set[str] = set()
+_RO_SCHEMA_CHECKED_DBS: set[str] = set()
+
+
+def _conn_db_key(conn: sqlite3.Connection) -> str:
+    try:
+        row = conn.execute("PRAGMA database_list;").fetchone()
+        if row is not None:
+            p = str(row[2] or "").strip().lower()
+            if p:
+                return p
+    except Exception:
+        pass
+    return f"mem:{id(conn)}"
+
+
+def _ensure_web_app_override_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add `override_origin` and `custom_stack_key` to `web_app_overrides` (non-destructive, memoized)."""
+    db_key = _conn_db_key(conn)
+    if db_key in _OVERRIDE_COLS_READY_DBS and not db_key.startswith("mem:"):
+        return
+    try:
+        cols = {
+            str(r[1]).lower()
+            for r in conn.execute("PRAGMA table_info(web_app_overrides);").fetchall()
+        }
+        if not cols:
+            return
+        added = False
+        if "override_origin" not in cols:
+            conn.execute(
+                "ALTER TABLE web_app_overrides ADD COLUMN override_origin TEXT NOT NULL DEFAULT 'human';"
+            )
+            added = True
+        if "custom_stack_key" not in cols:
+            conn.execute("ALTER TABLE web_app_overrides ADD COLUMN custom_stack_key TEXT;")
+            added = True
+        if added:
+            conn.commit()
+        if not db_key.startswith("mem:"):
+            _OVERRIDE_COLS_READY_DBS.add(db_key)
+    except sqlite3.OperationalError as exc:
+        # Read-only connections or legacy schemas without write lock fall back cleanly
+        if "readonly" in str(exc).lower() and not db_key.startswith("mem:"):
+            _RO_SCHEMA_CHECKED_DBS.add(db_key)
 
 
 def _get_project_identity(
     proj_id: str | None,
     project_rows: dict[str, dict[str, Any]],
+    *,
+    profile_vis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if proj_id and proj_id in project_rows:
         pr = project_rows[proj_id]
-        profile_vis = get_taxonomy_rules().get("project_visual_identity") or {}
+        pvis = profile_vis if profile_vis is not None else (get_taxonomy_rules().get("project_visual_identity") or {})
         vis = (
-            profile_vis.get(proj_id)
+            pvis.get(proj_id)
             or PROJECT_VISUAL_IDENTITY.get(proj_id)
             or _FALLBACK_PALETTE[int(hashlib.sha1(proj_id.encode("utf-8")).hexdigest()[:8], 16) % len(_FALLBACK_PALETTE)]
         )
@@ -304,72 +409,31 @@ def _analyze_html_app(
     source_origin: str,
     project_id: str | None,
 ) -> dict[str, Any]:
-    """Inspect HTML header/body + sidecar `.metadata.json` to extract title, kind, plain-Chinese tags & summary."""
-    try:
-        file_size = abs_path.stat().st_size
-        with open(abs_path, "rb") as fh:
-            head_b = fh.read(48000)
-            tail_b = b""
-            if file_size > 48000:
-                fh.seek(max(0, file_size - 16000))
-                tail_b = fh.read(16000)
-        head = head_b.decode("utf-8", errors="ignore")
-        sample = head + "\n" + tail_b.decode("utf-8", errors="ignore")
-    except OSError:
-        head = ""
-        sample = ""
-
-    low = sample.lower()
+    """Structurally classify HTML candidate and extract title, kind, plain-Chinese tags & summary."""
+    cls = classify_html_document(abs_path, rel_path=rel_path, source_origin=source_origin)
     fname = abs_path.name
     fname_low = fname.lower()
     rel_low = rel_path.replace("\\", "/").lower()
-
-    # Check if this is a scraped third-party web article rather than a local research web app
-    is_scraped = False
-    if source_origin in ("antigravity_brain", "antigravity_cli_brain") and "/scratch/" in ("/" + rel_low):
-        if any(mk in low for mk in _SCRAPED_ARTICLE_MARKERS):
-            is_scraped = True
 
     meta_json_path = abs_path.parent / f"{abs_path.name}.metadata.json"
     sidecar_meta = _read_json_safe(meta_json_path) if meta_json_path.exists() else None
     sidecar_summary = str((sidecar_meta or {}).get("summary") or "").strip() if isinstance(sidecar_meta, dict) else ""
 
-    m_title = _HTML_TITLE_RE.search(head)
-    m_h1 = _HTML_H1_RE.search(head)
-    m_h2 = _HTML_H2_RE.search(head)
-    raw_title = _clean_html_text(m_title.group(1)) if m_title else ""
-    h1_text = _clean_html_text(m_h1.group(1)) if m_h1 else ""
-    h2_text = _clean_html_text(m_h2.group(1)) if m_h2 else ""
-
-    title = raw_title or h1_text or Path(fname).stem.replace("_", " ").replace("-", " ").strip()
+    title = cls["title"] or Path(fname).stem.replace("_", " ").replace("-", " ").strip()
+    headings = cls.get("headings") or []
+    h1_text = headings[0] if len(headings) >= 1 else ""
+    h2_text = headings[1] if len(headings) >= 2 else ""
 
     meta_low = f"{fname_low} {rel_low} {title.lower()} {h1_text.lower()} {h2_text.lower()} {sidecar_summary.lower()}"
 
-    # Detect interactive libraries & rendering engine
-    has_three = any(k in low for k in ("three.min", "three.module", "three.js", "new three.", "webglrenderer"))
-    has_plotly = "plotly" in low
-    has_webgl = "webgl" in low or has_three
-    has_canvas = "<canvas" in low
-    has_svg = "<svg" in low
-    has_anim = "requestanimationframe" in low or "animation" in fname_low or "动画" in title
-    has_chart = any(k in low for k in ("chart.js", "echarts", "d3.select", "d3.scale", "d3.min"))
-    has_math = any(k in low for k in ("katex", "mathjax"))
+    app_kind = str(cls["app_kind"] or "web_app")
+    has_plotly = bool(cls.get("has_plotly"))
+    has_chart = bool(cls.get("has_chart"))
+    has_math = bool(cls.get("has_math"))
+    has_svg = bool(cls.get("has_svg"))
+    is_interactive_app = bool(cls.get("is_interactive_app"))
 
-    # Classify app kind
-    if has_webgl or has_plotly or "3d" in fname_low or "三维" in title:
-        app_kind = "3d_viewer"
-    elif "工具" in title or "tool" in fname_low or "interactive" in fname_low or "dashboard" in fname_low:
-        app_kind = "interactive_tool"
-    elif has_anim or "transient" in fname_low or "boundary" in fname_low:
-        app_kind = "animation"
-    elif any(k in meta_low for k in ("report", "comparison", "gallery", "guide", "explanation", "audit", "slides", "报告", "对比", "图库", "手册", "汇报")):
-        app_kind = "visual_report"
-    elif has_canvas or has_svg or has_chart:
-        app_kind = "interactive_tool"
-    else:
-        app_kind = "web_app"
-
-    # Build clean plain-Chinese auto tags from metadata/headings and detected libraries
+    # Build clean plain-Chinese auto tags from metadata/headings and detected runtimes
     tags: list[str] = []
 
     def _add_tag(t: str) -> None:
@@ -382,23 +446,20 @@ def _analyze_html_app(
         _add_tag("数据可视化")
     if has_math:
         _add_tag("公式渲染")
-    if re.search(r"(?:\bsimulation\b|\bsolver\b|\bfem\b|\bfvm\b|数值模拟|有限元|扩散|仿真)", meta_low):
+    if re.search(r"(?:\bsimulation\b|\bsolver\b|\bfem\b|\bfvm\b|数值模拟|有限元|扩散|仿真|动力学)", meta_low):
         _add_tag("数值模拟")
-    if re.search(r"(?:\barchitecture\b|\bdiagram\b|\bmermaid\b|\bdashboard\b|架构|流程图|仪表盘)", meta_low):
-        _add_tag("架构与看板")
-    if re.search(r"(?:\bfitting\b|\bregression\b|\bstatistics\b|拟合|统计|误差棒)", meta_low):
+    if re.search(r"(?:\barchitecture\b|\bdiagram\b|\bmermaid\b|\bdashboard\b|架构|流程图|仪表盘|看板|控制台)", meta_low):
+        _add_tag("仪表盘与工具")
+    if re.search(r"(?:\bfitting\b|\bregression\b|\bstatistics\b|拟合|统计|误差棒|校准)", meta_low):
         _add_tag("拟合与统计")
     if app_kind == "animation":
         _add_tag("动画演示")
-    elif app_kind == "visual_report":
-        _add_tag("图文报告")
     elif has_svg and app_kind == "interactive_tool":
         _add_tag("交互图表")
 
     if not tags:
-        _add_tag(WEB_APP_KIND_LABELS.get(app_kind, "项目网页"))
+        _add_tag(WEB_APP_KIND_LABELS.get(app_kind, "交互网页应用"))
 
-    # Generate clear 1-sentence plain Chinese summary
     summary = _build_plain_zh_summary(
         fname_low=fname_low,
         rel_low=rel_low,
@@ -414,10 +475,13 @@ def _analyze_html_app(
     return {
         "title": title[:140],
         "app_kind": app_kind,
-        "app_kind_label": WEB_APP_KIND_LABELS.get(app_kind, "项目网页"),
+        "app_kind_label": WEB_APP_KIND_LABELS.get(app_kind, "交互网页应用"),
         "auto_tags": tags[:6],
         "summary": summary,
-        "is_scraped": is_scraped,
+        "is_scraped": bool(cls.get("is_scraped")),
+        "is_interactive_app": is_interactive_app,
+        "rejection_reason": str(cls.get("rejection_reason") or ""),
+        "doc_kind": str(cls.get("doc_kind") or ""),
     }
 
 
@@ -448,6 +512,11 @@ def _build_plain_zh_summary(
     return f"本地交互式项目网页，展示「{title[:48]}」的可视化内容与分析结果。"
 
 
+def _clean_stack_title(title: str) -> str:
+    cleaned = _RE_TITLE_VARIANT_TAIL.sub("", (title or "").strip()).strip()
+    return cleaned or (title or "").strip()
+
+
 def _compute_stack_key_and_title(
     abs_path: Path,
     rel_path: str,
@@ -455,19 +524,31 @@ def _compute_stack_key_and_title(
     project_id: str | None,
     source_session_id: str | None,
 ) -> tuple[str, str]:
-    """Group multi-version iterations of the same interactive app into clean semantic stacks."""
+    """Group multi-version/variant iterations cleanly while preventing generic `index.html` collisions."""
     fn = abs_path.name.lower()
-    # Generic future-proof normalization: strip version/mode suffixes so future v2/v3 iterations auto-stack
     stem = Path(fn).stem
-    norm = re.sub(
-        r"(?:[_\-\s]+(?:v\d+(?:[._]\d+)*|final|fixed|draft|copy|new|old|preview|light|dark|daylight|interactive|real|便携版|新版|修订|20\d{6}))+$",
-        "",
-        stem,
-        flags=re.IGNORECASE,
-    )
-    norm = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", norm).strip("-") or stem
+    norm_raw = _RE_STACK_SUFFIX.sub("", stem).strip("_- .") or stem
+    norm = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", norm_raw).strip("-") or stem
+
+    # Generic entry filenames (`index.html`, `dashboard.html`, `app.html`) MUST include enclosing folder identity!
+    if norm in _GENERIC_ENTRY_STEMS:
+        rel_dirs = [p for p in rel_path.replace("\\", "/").strip("/").split("/")[:-1] if p]
+        if not rel_dirs:
+            rel_dirs = [p for p in abs_path.parent.parts[-2:] if p]
+        meaningful_dirs: list[str] = []
+        for seg in reversed(rel_dirs):
+            sl = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", seg.lower()).strip("-")
+            if not sl:
+                continue
+            meaningful_dirs.append(sl)
+            if sl not in _GENERIC_PARENT_DIRS and len(meaningful_dirs) >= 2:
+                break
+        if meaningful_dirs:
+            folder_slug = "-".join(reversed(meaningful_dirs))
+            norm = f"{folder_slug}-{norm}"
+
     scope = project_id or (source_session_id or "general").replace(":", "-")
-    return f"stack-{scope}-{norm[:42]}", title
+    return f"stack-{scope}-{norm[:48]}", _clean_stack_title(title)
 
 
 # ---------------------------------------------------------------------------
@@ -549,6 +630,7 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
         source_origin: str,
         rel_path: str,
         file_id: str | None = None,
+        workspace_id: str | None = None,
         project_id: str | None = None,
         source_session_id: str | None = None,
         is_verified: bool = False,
@@ -561,6 +643,8 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
             cur = candidates[key]
             if file_id and not cur.get("file_id"):
                 cur["file_id"] = file_id
+            if workspace_id and not cur.get("workspace_id"):
+                cur["workspace_id"] = workspace_id
             if project_id and not cur.get("project_id"):
                 cur["project_id"] = project_id
             if source_session_id and not cur.get("source_session_id"):
@@ -574,10 +658,10 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
             return
         if is_privacy_excluded(str(resolved))[0] or is_privacy_excluded(rel_path)[0]:
             return
-        if _is_noise_html_path(rel_path) or _is_noise_html_path(str(resolved)):
+        if is_excluded_webapp_path(rel_path=rel_path, abs_path=str(resolved))[0]:
             return
         try:
-            if resolved.stat().st_size < 400:
+            if resolved.stat().st_size < 180:
                 return
         except OSError:
             return
@@ -586,6 +670,7 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
             "rel_path": rel_path.replace("\\", "/"),
             "source_origin": source_origin,
             "file_id": file_id,
+            "workspace_id": workspace_id,
             "project_id": project_id,
             "source_session_id": source_session_id,
             "is_verified": is_verified,
@@ -607,7 +692,7 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
 
     file_rows = conn.execute(
         """
-        SELECT f.id, f.name, f.rel_path, f.abs_path, f.project_id,
+        SELECT f.id, f.workspace_id, f.name, f.rel_path, f.abs_path, f.project_id,
                f.is_canonical, f.review_state, f.adoption_state
         FROM files f
         WHERE f.is_excluded = 0 AND LOWER(f.ext) IN ('.html', '.htm');
@@ -627,13 +712,14 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
             source_origin="workspace",
             rel_path=rel_s,
             file_id=str(r["id"]),
+            workspace_id=str(r["workspace_id"] or "").strip() or None,
             project_id=str(r["project_id"]) if r["project_id"] else None,
             is_verified=is_ver,
             is_canonical=bool(r["is_canonical"]),
         )
 
     # 1b. Fast direct read-only disk scan of workspace Research/ dirs for brand-new HTML not yet in `files`
-    for _ws_id, root in ws_roots:
+    for ws_id_root, root in ws_roots:
         scan_sub = root / "Research" if (root / "Research").is_dir() else root
         for dp, dns, fns in os.walk(scan_sub):
             p_dp = Path(dp)
@@ -646,7 +732,17 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
                 dl = d.lower()
                 if dl in SKIP_DIR_NAMES or any(dl.startswith(pref) for pref in SKIP_DIR_PREFIXES):
                     continue
-                if dl in ("software", "browser_sandbox", "chrome_profile", "chrome_prof", "pdf_render", "build", "dist", "site-packages"):
+                if d.startswith((".", "_")) or "backup" in dl:
+                    continue
+                if dl in (
+                    "software", "browser_sandbox", "chrome_profile", "chrome_prof", "pdf_render",
+                    "build", "dist", "site-packages", "packages", "deps", "site", "_site",
+                    "tmp", "temp", "staging", "logs", "mineru-test-out", "android-sdk", "gradle-home",
+                    "examples", "example", "demos", "samples", "scripts", "assets", "androidtest",
+                    "templates", "template", "fixtures", "stub_data", "mockups", "refs",
+                ):
+                    continue
+                if dl.startswith(("release_stage", "release_verify", "portable")) or dl.endswith(("-src-check", "-dl", "_prof")):
                     continue
                 child = p_dp / d
                 if is_reparse_point(child):
@@ -663,6 +759,7 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
                     fp,
                     source_origin="workspace",
                     rel_path=normalize_posix_rel(fp, root),
+                    workspace_id=ws_id_root,
                 )
 
     # 2. Antigravity Desktop & CLI brain artifacts (`~/.gemini/antigravity/brain/<conv-id>/...`)
@@ -760,8 +857,16 @@ def _discover_candidate_html_files(conn: sqlite3.Connection) -> list[dict[str, A
                         dns[:] = [
                             d
                             for d in dns
-                            if d.lower() not in SKIP_DIR_NAMES
-                            and d.lower() not in ("dist", "build", "chrome_profile", "pdf_render", "browser_sandbox", "android-sdk", "doc", "docs", "public")
+                            if not d.startswith((".", "_"))
+                            and "backup" not in d.lower()
+                            and d.lower() not in SKIP_DIR_NAMES
+                            and d.lower() not in (
+                                "dist", "build", "chrome_profile", "pdf_render", "browser_sandbox",
+                                "android-sdk", "doc", "docs", "public", "packages", "deps", "site",
+                                "tmp", "temp", "staging", "logs", "mineru-test-out", "tests", "fixtures",
+                                "examples", "example", "demos", "samples", "scripts", "assets",
+                                "androidtest", "templates", "template", "stub_data", "mockups", "refs",
+                            )
                         ]
                         if len(rel_parts) >= 3:
                             dns[:] = []
@@ -789,14 +894,134 @@ def sync_web_apps(
 ) -> dict[str, Any]:
     """Incrementally discover, analyze, deduplicate, stack, and index all Project Web Apps."""
     t0 = time.perf_counter()
-    ensure_migrations(conn)
+    db_k = _conn_db_key(conn)
+    if (db_k not in _OVERRIDE_COLS_READY_DBS and db_k not in _RO_SCHEMA_CHECKED_DBS) or db_k.startswith("mem:"):
+        try:
+            ensure_migrations(conn)
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower() and not db_k.startswith("mem:"):
+                _RO_SCHEMA_CHECKED_DBS.add(db_k)
+        _ensure_web_app_override_columns(conn)
 
     existing_rows: dict[str, sqlite3.Row] = {
         str(r["abs_path"]).lower(): r
         for r in conn.execute("SELECT * FROM web_apps;").fetchall()
     }
+    human_pinned_ids: set[str] = set()
+    try:
+        for orow in conn.execute(
+            "SELECT app_id, is_pinned, COALESCE(override_origin, 'human') AS override_origin FROM web_app_overrides WHERE is_pinned = 1;"
+        ).fetchall():
+            if str(orow["override_origin"] or "human").lower() == "human":
+                human_pinned_ids.add(str(orow["app_id"]))
+    except sqlite3.OperationalError:
+        pass
     conv_by_id, conv_by_fname = _build_conversation_lookup(conn)
     candidates = _discover_candidate_html_files(conn)
+
+    # Load workspace/project domain & root-path metadata so `search_docs` ALWAYS stamps the true workspace_id & domain
+    ws_to_group, groups_by_id = _load_workspace_group_maps(conn)
+    ws_meta_by_id: dict[str, dict[str, str]] = {}
+    ws_root_entries: list[tuple[str, str]] = []
+    try:
+        for wr in conn.execute("SELECT id, root_path, domain, group_id FROM workspaces;").fetchall():
+            wid = str(wr["id"] or "").strip()
+            r_norm = _norm_fs_dir_key(wr["root_path"])
+            wdom = str(wr["domain"] or "").strip().lower()
+            wgid = str(wr["group_id"] or "").strip()
+            if wid:
+                ws_meta_by_id[wid] = {"root_norm": r_norm, "domain": wdom, "group_id": wgid}
+                if r_norm:
+                    ws_root_entries.append((r_norm, wid))
+    except sqlite3.OperationalError:
+        try:
+            for wr in conn.execute("SELECT id, root_path FROM workspaces;").fetchall():
+                wid = str(wr["id"] or "").strip()
+                r_norm = _norm_fs_dir_key(wr["root_path"])
+                if wid:
+                    ws_meta_by_id[wid] = {"root_norm": r_norm, "domain": "", "group_id": ""}
+                    if r_norm:
+                        ws_root_entries.append((r_norm, wid))
+        except sqlite3.OperationalError:
+            pass
+    ws_root_entries.sort(key=lambda x: len(x[0]), reverse=True)
+
+    proj_meta_by_id: dict[str, dict[str, str]] = {}
+    try:
+        for pr in conn.execute("SELECT id, workspace_id, domain, group_id FROM projects;").fetchall():
+            pid = str(pr["id"] or "").strip()
+            if pid:
+                proj_meta_by_id[pid] = {
+                    "workspace_id": str(pr["workspace_id"] or "").strip(),
+                    "domain": str(pr["domain"] or "").strip().lower(),
+                    "group_id": str(pr["group_id"] or "").strip(),
+                }
+    except sqlite3.OperationalError:
+        try:
+            for pr in conn.execute("SELECT id, workspace_id FROM projects;").fetchall():
+                pid = str(pr["id"] or "").strip()
+                if pid:
+                    proj_meta_by_id[pid] = {
+                        "workspace_id": str(pr["workspace_id"] or "").strip(),
+                        "domain": "",
+                        "group_id": "",
+                    }
+        except sqlite3.OperationalError:
+            pass
+
+    existing_search_docs: dict[str, tuple[str, str, str]] = {}
+    try:
+        for sr in conn.execute(
+            "SELECT entity_id, workspace_id, project_id, domain FROM search_docs WHERE entity_kind = 'web_app';"
+        ).fetchall():
+            existing_search_docs[str(sr["entity_id"])] = (
+                str(sr["workspace_id"] or ""),
+                str(sr["project_id"] or ""),
+                str(sr["domain"] or ""),
+            )
+    except sqlite3.OperationalError:
+        pass
+
+    def _resolve_app_workspace_and_domain(
+        *,
+        abs_p_arg: Path,
+        source_origin_arg: str,
+        cand_ws_id: str | None,
+        proj_id_arg: str | None,
+    ) -> tuple[str, str]:
+        pmeta = proj_meta_by_id.get(proj_id_arg or "", {})
+        abs_norm = _norm_fs_dir_key(abs_p_arg)
+
+        # 1. Resolve true workspace_id (candidate -> project -> longest root_path match -> origin fallback)
+        eff_ws = (cand_ws_id or "").strip() or pmeta.get("workspace_id", "")
+        if not eff_ws and abs_norm:
+            for r_norm, wid in ws_root_entries:
+                if _path_matches_dir_prefix(abs_norm, r_norm):
+                    eff_ws = wid
+                    break
+        if not eff_ws:
+            eff_ws = DEFAULT_CORPUS_WORKSPACE_ID if source_origin_arg == "workspace" else source_origin_arg
+
+        # 2. Resolve true domain (project -> workspace -> workspace_group -> path group -> research fallback)
+        eff_dom = pmeta.get("domain", "")
+        if not eff_dom or eff_dom == "all":
+            eff_dom = ws_meta_by_id.get(eff_ws, {}).get("domain", "")
+        if not eff_dom or eff_dom == "all":
+            gid = pmeta.get("group_id", "") or ws_meta_by_id.get(eff_ws, {}).get("group_id", "") or ws_to_group.get(eff_ws, "")
+            gdom = str(groups_by_id.get(gid, {}).get("domain") or "").strip().lower()
+            if gdom and gdom != "all":
+                eff_dom = gdom
+        if (not eff_dom or eff_dom == "all") and abs_norm and groups_by_id:
+            for ginfo in groups_by_id.values():
+                if any(_path_matches_dir_prefix(abs_norm, gp) for gp in (ginfo.get("paths") or ())):
+                    gdom = str(ginfo.get("domain") or "").strip().lower()
+                    if gdom and gdom != "all":
+                        eff_dom = gdom
+                        break
+        if not eff_dom or eff_dom == "all":
+            eff_dom = "research"
+
+        return eff_ws, eff_dom
 
     now_iso = utc_now_iso()
     seen_ids: set[str] = set()
@@ -847,6 +1072,8 @@ def sync_web_apps(
         analysis = _analyze_html_app(abs_p, rel_p, source_origin, proj_id)
         if analysis["is_scraped"]:
             continue
+        if not analysis["is_interactive_app"] and app_id not in human_pinned_ids:
+            continue
 
         proj_id = _infer_project_from_path_and_text(rel_p, analysis["title"], proj_id)
 
@@ -858,11 +1085,16 @@ def sync_web_apps(
             sess_id,
         )
 
-        # Check preview cache status on disk
+        # Check preview cache status on disk — NEVER treat a blank white PNG as ready!
         cached_png = preview_cache_path(sha256_hex, app_id=app_id)
-        if not force_previews and cached_png.exists() and cached_png.stat().st_size > 1024:
+        prev_status_old = str(prev["preview_status"] or "") if prev else ""
+        if not force_previews and cached_png.exists() and cached_png.stat().st_size > 1024 and not is_cached_preview_blank(cached_png):
             preview_path_s = str(cached_png)
             preview_status = "ready"
+            preview_updated = str(prev["preview_updated_at"] or now_iso) if prev else now_iso
+        elif not force_previews and unchanged_file and prev_status_old == "blank":
+            preview_path_s = ""
+            preview_status = "blank"
             preview_updated = str(prev["preview_updated_at"] or now_iso) if prev else now_iso
         else:
             preview_path_s = ""
@@ -890,6 +1122,20 @@ def sync_web_apps(
             added += 1
         elif is_changed:
             updated += 1
+
+        eff_ws_id, eff_domain = _resolve_app_workspace_and_domain(
+            abs_p_arg=abs_p,
+            source_origin_arg=source_origin,
+            cand_ws_id=cand.get("workspace_id"),
+            proj_id_arg=proj_id,
+        )
+        sd_prev = existing_search_docs.get(app_id)
+        sd_stale = (
+            sd_prev is None
+            or sd_prev[0] != eff_ws_id
+            or sd_prev[1] != (proj_id or "")
+            or sd_prev[2] != eff_domain
+        )
 
         if is_changed:
             conn.execute(
@@ -957,7 +1203,8 @@ def sync_web_apps(
                 ),
             )
 
-            # Upsert into unified `search_docs` so brain/codex/workspace web apps are searchable via Ctrl+K
+        # Upsert into unified `search_docs` with true workspace_id & domain (self-heals stale stamps even when file unchanged)
+        if is_changed or sd_stale:
             try:
                 body_text = " ".join(
                     x
@@ -975,9 +1222,9 @@ def sync_web_apps(
                     conn,
                     entity_kind="web_app",
                     entity_id=app_id,
-                    workspace_id=DEFAULT_CORPUS_WORKSPACE_ID if source_origin == "workspace" else source_origin,
+                    workspace_id=eff_ws_id,
                     project_id=proj_id or "",
-                    domain="research",
+                    domain=eff_domain,
                     modality="doc",
                     title=analysis["title"],
                     subtitle=analysis["app_kind_label"],
@@ -995,13 +1242,19 @@ def sync_web_apps(
             except Exception:
                 pass
 
-    # Mark disappeared files as missing
+    # Mark disappeared or newly rejected non-app rows as missing & purge ALL stale/orphaned web_app search_docs
     missing_count = 0
     for prev in existing_rows.values():
         pid = str(prev["id"])
         if pid not in seen_ids and int(prev["is_missing"] or 0) == 0:
             conn.execute("UPDATE web_apps SET is_missing = 1, indexed_at = ? WHERE id = ?;", (now_iso, pid))
             missing_count += 1
+    for stale_sd_id in existing_search_docs:
+        if stale_sd_id not in seen_ids:
+            try:
+                conn.execute("DELETE FROM search_docs WHERE entity_kind = 'web_app' AND entity_id = ?;", (stale_sd_id,))
+            except Exception:
+                pass
 
     conn.commit()
 
@@ -1081,10 +1334,348 @@ def _version_sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _norm_fs_dir_key(raw_path: str | Path | None) -> str:
+    s = strip_win_extended_prefix(str(raw_path or "")).strip()
+    if not s:
+        return ""
+    return s.replace("\\", "/").rstrip("/").lower()
+
+
+def _path_matches_dir_prefix(path_norm: str, dir_norm: str) -> bool:
+    if not path_norm or not dir_norm:
+        return False
+    return path_norm == dir_norm or path_norm.startswith(dir_norm + "/")
+
+
+def _load_workspace_group_maps(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """Return `(ws_id -> group_id, groups_by_id)` combining `workspace_groups` config (`workspace_ids` + `paths`) and DB."""
+    ws_rows: list[tuple[str, str, str]] = []
+    try:
+        for wr in conn.execute("SELECT id, root_path, group_id FROM workspaces;").fetchall():
+            ws_rows.append(
+                (
+                    str(wr["id"] or "").strip(),
+                    _norm_fs_dir_key(wr["root_path"]),
+                    str(wr["group_id"] or "").strip(),
+                )
+            )
+    except sqlite3.OperationalError:
+        try:
+            for wr in conn.execute("SELECT id, root_path FROM workspaces;").fetchall():
+                ws_rows.append((str(wr["id"] or "").strip(), _norm_fs_dir_key(wr["root_path"]), ""))
+        except sqlite3.OperationalError:
+            pass
+
+    ws_to_group: dict[str, str] = {}
+    groups_by_id: dict[str, dict[str, Any]] = {}
+
+    for wid, _rpath, wgid in ws_rows:
+        if wid and wgid:
+            ws_to_group[wid] = wgid
+
+    try:
+        cfg_fn = getattr(_cfg, "get_workspace_groups", None) or getattr(_cfg, "get_workspace_groups_config", None)
+        if callable(cfg_fn):
+            wg = cfg_fn() or {}
+            for g in wg.get("groups") or []:
+                if not isinstance(g, dict):
+                    continue
+                g_id = str(g.get("id") or "").strip()
+                if not g_id:
+                    continue
+                g_dom = str(g.get("domain") or "").strip().lower()
+                wids = {str(w).strip() for w in (g.get("workspace_ids") or []) if str(w).strip()}
+                g_paths = [_norm_fs_dir_key(p) for p in (g.get("paths") or []) if str(p or "").strip()]
+                g_paths = [p for p in g_paths if p]
+                for wid, rpath, _wgid in ws_rows:
+                    if not wid or not rpath:
+                        continue
+                    if any(_path_matches_dir_prefix(rpath, gp) or _path_matches_dir_prefix(gp, rpath) for gp in g_paths):
+                        wids.add(wid)
+                for wid in wids:
+                    ws_to_group.setdefault(wid, g_id)
+                groups_by_id[g_id] = {
+                    "id": g_id,
+                    "domain": g_dom,
+                    "workspace_ids": wids,
+                    "paths": g_paths,
+                }
+    except Exception:
+        pass
+
+    return ws_to_group, groups_by_id
+
+
+def _resolve_group_scope_for_web_apps(
+    conn: sqlite3.Connection,
+    group_id: str | None,
+    *,
+    ws_to_group: dict[str, str] | None = None,
+    groups_by_id: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve workspace_ids, paths & project_ids belonging to `group_id` vs other groups for strict isolation."""
+    gid = (group_id or "").strip()
+    if not gid or gid.lower() == "all":
+        return None
+
+    if ws_to_group is None or groups_by_id is None:
+        ws_to_group, groups_by_id = _load_workspace_group_maps(conn)
+
+    grp_ws: set[str] = set()
+    other_ws: set[str] = set()
+    grp_paths: list[str] = []
+    other_paths: list[str] = []
+    grp_projs: set[str] = set()
+    other_projs: set[str] = set()
+    is_research_group = gid.lower() in ("research", "graduate-studies", "default")
+
+    for g_id, ginfo in groups_by_id.items():
+        if g_id == gid:
+            grp_ws.update(ginfo.get("workspace_ids") or ())
+            grp_paths.extend(ginfo.get("paths") or ())
+            g_dom = str(ginfo.get("domain") or "").lower()
+            if g_dom == "research":
+                is_research_group = True
+            elif g_dom:
+                is_research_group = False
+        else:
+            other_ws.update(ginfo.get("workspace_ids") or ())
+            other_paths.extend(ginfo.get("paths") or ())
+
+    for wid, wgid in ws_to_group.items():
+        if wgid == gid:
+            grp_ws.add(wid)
+        elif wgid:
+            other_ws.add(wid)
+
+    try:
+        for pr in conn.execute("SELECT id, workspace_id, group_id, domain FROM projects;").fetchall():
+            pid = str(pr["id"] or "").strip()
+            pwid = str(pr["workspace_id"] or "").strip()
+            pgid = str(pr["group_id"] or "").strip()
+            if pgid == gid or (pwid and pwid in grp_ws):
+                grp_projs.add(pid)
+            elif (pgid and pgid != gid) or (pwid and pwid in other_ws):
+                other_projs.add(pid)
+    except sqlite3.OperationalError:
+        pass
+
+    return {
+        "group_id": gid,
+        "is_research_group": is_research_group,
+        "workspace_ids": grp_ws,
+        "other_workspace_ids": other_ws - grp_ws,
+        "group_paths": list(dict.fromkeys(grp_paths)),
+        "other_paths": [p for p in dict.fromkeys(other_paths) if p not in grp_paths],
+        "project_ids": grp_projs,
+        "other_project_ids": other_projs - grp_projs,
+    }
+
+
+def _norm_title_for_stack(title: str) -> str:
+    s = unicodedata.normalize("NFKC", title or "").strip().lower()
+    return " ".join(s.split())
+
+
+def _norm_stem_for_stack(abs_path: Path, rel_path: str) -> tuple[str, bool]:
+    """Return `(normalized_stem, is_generic_entry)`."""
+    raw_stem = unicodedata.normalize("NFKC", abs_path.stem).strip().lower()
+    stripped = _RE_STACK_SUFFIX.sub("", raw_stem).strip("_- ")
+    clean = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", stripped).strip("_") or raw_stem
+    if clean in _GENERIC_ENTRY_STEMS:
+        rel_parts = [p.lower() for p in rel_path.replace("\\", "/").split("/") if p]
+        parent_chain = [p for p in rel_parts[:-1] if p not in _GENERIC_PARENT_DIRS and p != "dist"]
+        identity = "__".join(parent_chain[-2:]) if parent_chain else abs_path.parent.name.lower()
+        identity = re.sub(r"[^a-z0-9\u4e00-\u9fff_]+", "-", identity).strip("-") or clean
+        return identity, True
+    return clean, False
+
+
+def _dom_feature_vec(features: dict[str, Any]) -> tuple[float, ...]:
+    return (
+        math.log1p(float(features.get("n_canvas", 0))),
+        math.log1p(float(features.get("n_svg", 0))),
+        math.log1p(float(features.get("n_input", 0))),
+        math.log1p(float(features.get("n_button", 0))),
+        math.log1p(float(features.get("n_ev", 0))),
+        math.log1p(float(features.get("eff_js_bytes", 0)) / 1000.0),
+    )
+
+
+def _cosine_sim(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    union = len(a | b)
+    return inter / union if union else 0.0
+
+
+def _is_delimited_prefix(short: str, long: str, sep_chars: str) -> bool:
+    if not short or len(short) >= len(long):
+        return False
+    if not long.startswith(short):
+        return False
+    nxt = long[len(short) :].lstrip()
+    if not nxt:
+        return False
+    return nxt[0] in sep_chars or long[len(short)] in sep_chars
+
+
+def _can_stack_pair_meta(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Domain-agnostic syntactic + DOM-structural predicate deciding whether A and B are sibling versions."""
+    if a["group_id"] != b["group_id"]:
+        return False
+    if a["project_id"] and b["project_id"] and a["project_id"] != b["project_id"]:
+        return False
+
+    if a["stack_key"] and a["stack_key"] == b["stack_key"]:
+        return True
+
+    ta, tb = a["norm_title"], b["norm_title"]
+    sa, gen_a = a["norm_stem"], a["is_generic"]
+    sb, gen_b = b["norm_stem"], b["is_generic"]
+
+    dir_a, dir_b = a["dir_norm"], b["dir_norm"]
+    same_dir = bool(dir_a and dir_a == dir_b)
+    same_parent_tree = same_dir or (
+        bool(dir_a and dir_b)
+        and (dir_a.startswith(dir_b + "/") or dir_b.startswith(dir_a + "/"))
+    )
+
+    ids_a: set[str] = a["dom_ids"]
+    ids_b: set[str] = b["dom_ids"]
+    id_jacc = _jaccard(ids_a, ids_b)
+    vec_cos = _cosine_sim(a["feat_vec"], b["feat_vec"])
+
+    if ta and tb and ta == tb and len(ta) >= 6:
+        if same_parent_tree or id_jacc >= 0.45 or vec_cos >= 0.88:
+            return True
+
+    if ta and tb:
+        short_t, long_t = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+        if len(short_t) >= 6 and (len(short_t) / len(long_t)) >= 0.48:
+            if _is_delimited_prefix(short_t, long_t, "·—–|:-：( "):
+                if same_parent_tree or id_jacc >= 0.40 or vec_cos >= 0.90:
+                    return True
+
+    if same_dir and not gen_a and not gen_b:
+        if sa == sb and len(sa) >= 4:
+            return True
+        short_s, long_s = (sa, sb) if len(sa) <= len(sb) else (sb, sa)
+        if len(short_s) >= 5 and (len(short_s) / len(long_s)) >= 0.50:
+            if _is_delimited_prefix(short_s, long_s, "_-. ") and (id_jacc >= 0.35 or vec_cos >= 0.90):
+                return True
+
+    if len(ids_a & ids_b) >= 4 and id_jacc >= 0.72 and vec_cos >= 0.95:
+        return True
+
+    return False
+
+
+def _consolidate_sibling_stack_keys(items: list[dict[str, Any]]) -> None:
+    """Domain-agnostic Union-Find consolidation for sibling/versioned WebApps (zero hardcoded mode words)."""
+    eligible = [it for it in items if not it.get("custom_stack_key")]
+    n = len(eligible)
+    if n < 2:
+        return
+
+    metas: list[dict[str, Any]] = []
+    for it in eligible:
+        abs_str = str(it.get("abs_path") or "")
+        abs_p = Path(strip_win_extended_prefix(abs_str))
+        rel_str = str(it.get("rel_path") or it.get("name") or abs_p.name)
+
+        dom_ids_raw = it.get("_dom_ids")
+        if dom_ids_raw is None:
+            dom_ids_raw = it.get("dom_ids")
+        features_raw = it.get("_features")
+        if features_raw is None:
+            features_raw = it.get("features")
+
+        if (dom_ids_raw is None or features_raw is None) and abs_str and os.path.isfile(str(abs_p)):
+            cls = classify_html_document(
+                abs_p,
+                rel_path=rel_str,
+                source_origin=str(it.get("source_origin") or "workspace"),
+            )
+            if dom_ids_raw is None:
+                dom_ids_raw = cls.get("dom_ids") or ()
+            if features_raw is None:
+                features_raw = cls.get("features") or {}
+
+        norm_stem, is_gen = _norm_stem_for_stack(abs_p, rel_str)
+        metas.append(
+            {
+                "group_id": str(it.get("workspace_group_id") or ""),
+                "project_id": str(it.get("project_id") or ""),
+                "stack_key": str(it.get("stack_key") or ""),
+                "norm_title": _norm_title_for_stack(str(it.get("title") or "")),
+                "norm_stem": norm_stem,
+                "is_generic": is_gen,
+                "dir_norm": _norm_fs_dir_key(abs_p.parent),
+                "dom_ids": set(dom_ids_raw or ()),
+                "feat_vec": _dom_feature_vec(features_raw or {}),
+            }
+        )
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            parent[ry] = rx
+
+    for i in range(n):
+        mi = metas[i]
+        for j in range(i + 1, n):
+            if _find(i) == _find(j):
+                continue
+            if _can_stack_pair_meta(mi, metas[j]):
+                _union(i, j)
+
+    comps: dict[int, list[int]] = {}
+    for i in range(n):
+        comps.setdefault(_find(i), []).append(i)
+
+    for idxs in comps.values():
+        if len(idxs) < 2:
+            continue
+        # Deterministic canonical anchor: prefer non-generic entry with shortest clean title & filename
+        anchor_i = min(
+            idxs,
+            key=lambda idx: (
+                1 if metas[idx]["is_generic"] else 0,
+                len(metas[idx]["norm_title"]) if metas[idx]["norm_title"] else 9999,
+                len(str(eligible[idx].get("name") or "")),
+                str(eligible[idx].get("stack_key") or ""),
+            ),
+        )
+        canonical_key = str(eligible[anchor_i].get("stack_key") or eligible[anchor_i].get("id") or "")
+        for idx in idxs:
+            eligible[idx]["stack_key"] = canonical_key
+
+
 def list_project_web_apps(
     conn: sqlite3.Connection,
     *,
     project_id: str | None = None,
+    group_id: str | None = None,
+    workspace_id: str | None = None,
     query: str | None = None,
     tag: str | None = None,
     source_origin: str | None = None,
@@ -1093,7 +1684,14 @@ def list_project_web_apps(
     auto_sync_if_empty: bool = True,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    ensure_migrations(conn)
+    db_k = _conn_db_key(conn)
+    if (db_k not in _OVERRIDE_COLS_READY_DBS and db_k not in _RO_SCHEMA_CHECKED_DBS) or db_k.startswith("mem:"):
+        try:
+            ensure_migrations(conn)
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower() and not db_k.startswith("mem:"):
+                _RO_SCHEMA_CHECKED_DBS.add(db_k)
+        _ensure_web_app_override_columns(conn)
 
     cnt_row = conn.execute("SELECT COUNT(*) AS c FROM web_apps WHERE is_missing = 0;").fetchone()
     if auto_sync_if_empty and (not cnt_row or int(cnt_row["c"] or 0) == 0):
@@ -1104,34 +1702,145 @@ def list_project_web_apps(
             "id": str(r["id"]),
             "name": str(r["name"] or r["id"]),
             "short_label": str(r["short_label"] or r["name"] or r["id"]),
+            "workspace_id": str(r["workspace_id"] or "") if "workspace_id" in r.keys() else "",
         }
-        for r in conn.execute("SELECT id, name, short_label FROM projects;").fetchall()
+        for r in conn.execute("SELECT id, name, short_label, workspace_id FROM projects;").fetchall()
     }
 
-    rows = conn.execute(
-        """
-        SELECT w.*,
-               o.custom_title, o.custom_project_id, o.user_tags_json, o.user_note,
-               o.is_pinned AS ov_pinned, o.is_canonical AS ov_canonical, o.is_hidden AS ov_hidden
-        FROM web_apps w
-        LEFT JOIN web_app_overrides o ON o.app_id = w.id
-        WHERE w.is_missing = 0
-        ORDER BY w.updated_at DESC, w.name ASC;
-        """
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            """
+            SELECT w.*,
+                   f.workspace_id AS file_workspace_id,
+                   o.custom_title, o.custom_project_id, o.user_tags_json, o.user_note,
+                   o.is_pinned AS ov_pinned, o.is_canonical AS ov_canonical, o.is_hidden AS ov_hidden,
+                   COALESCE(o.override_origin, 'human') AS ov_origin,
+                   o.custom_stack_key AS ov_stack_key
+            FROM web_apps w
+            LEFT JOIN files f ON f.id = w.file_id
+            LEFT JOIN web_app_overrides o ON o.app_id = w.id
+            WHERE w.is_missing = 0
+            ORDER BY w.updated_at DESC, w.name ASC;
+            """
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            """
+            SELECT w.*,
+                   NULL AS file_workspace_id,
+                   o.custom_title, o.custom_project_id, o.user_tags_json, o.user_note,
+                   o.is_pinned AS ov_pinned, o.is_canonical AS ov_canonical, o.is_hidden AS ov_hidden,
+                   'human' AS ov_origin,
+                   NULL AS ov_stack_key
+            FROM web_apps w
+            LEFT JOIN web_app_overrides o ON o.app_id = w.id
+            WHERE w.is_missing = 0
+            ORDER BY w.updated_at DESC, w.name ASC;
+            """
+        ).fetchall()
 
-    # Step 1: Hydrate raw items & verify live preview status from cache
+    ws_to_group, groups_by_id = _load_workspace_group_maps(conn)
+    ws_root_list: list[tuple[str, str]] = []
+    try:
+        for wr in conn.execute("SELECT id, root_path FROM workspaces;").fetchall():
+            wid = str(wr["id"] or "").strip()
+            r_norm = _norm_fs_dir_key(wr["root_path"])
+            if wid and r_norm:
+                ws_root_list.append((r_norm, wid))
+        ws_root_list.sort(key=lambda x: len(x[0]), reverse=True)
+    except sqlite3.OperationalError:
+        pass
+    group_scope = _resolve_group_scope_for_web_apps(
+        conn, group_id, ws_to_group=ws_to_group, groups_by_id=groups_by_id
+    )
+    ws_filter = (workspace_id or "").strip()
+
+    # Ensure preview cache directory exists once before per-row loop
+    APP_PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+    profile_vis_map = get_taxonomy_rules().get("project_visual_identity") or {}
+
+    # Step 1: Hydrate raw items, enforce structural purity + blank-preview guard, & verify preview status
     raw_items: list[dict[str, Any]] = []
+    previews_blank_filtered = 0
     for r in rows:
         app_id = str(r["id"])
         sha = str(r["sha256"] or "")
+        abs_str = str(r["abs_path"] or "")
+        rel_str = str(r["rel_path"] or "")
+        abs_clean = strip_win_extended_prefix(abs_str)
+        abs_p = Path(abs_clean)
+        origin = str(r["source_origin"] or "workspace")
+        is_pinned = bool(int(r["ov_pinned"] or 0))
+        ov_origin = str(r["ov_origin"] or "human").lower()
+        is_human_pinned = is_pinned and ov_origin == "human"
+
+        # Structural purity safety net: never leak vendored/static-doc/static-report HTML into AppsHub
+        # unless explicitly human-pinned (`human > agent > auto`)!
+        cls_live: dict[str, Any] | None = None
+        if not is_human_pinned:
+            if is_excluded_webapp_path(rel_path=rel_str, abs_path=abs_str)[0]:
+                continue
+            if os.path.isfile(abs_clean):
+                cls_live = classify_html_document(abs_p, rel_path=rel_str, source_origin=origin)
+                if not cls_live["is_interactive_app"]:
+                    continue
+            elif str(r["app_kind"] or "") == "visual_report":
+                continue
+
         raw_title = str(r["title"] or r["name"])
         custom_title = str(r["custom_title"]).strip() if r["custom_title"] else None
         eff_title = custom_title or raw_title
 
         custom_proj = str(r["custom_project_id"]).strip() if r["custom_project_id"] else None
         eff_proj_id = custom_proj if custom_proj is not None else (str(r["project_id"]) if r["project_id"] else None)
-        p_ident = _get_project_identity(eff_proj_id, project_rows)
+        p_ident = _get_project_identity(eff_proj_id, project_rows, profile_vis=profile_vis_map)
+
+        abs_norm_l = _norm_fs_dir_key(abs_clean)
+        eff_ws_id = (
+            str(r["file_workspace_id"] or "").strip()
+            or (project_rows.get(eff_proj_id, {}).get("workspace_id", "") if eff_proj_id else "")
+        )
+        if not eff_ws_id and abs_norm_l:
+            for r_norm, wid in ws_root_list:
+                if _path_matches_dir_prefix(abs_norm_l, r_norm):
+                    eff_ws_id = wid
+                    break
+        if not eff_ws_id and origin == "workspace":
+            eff_ws_id = DEFAULT_CORPUS_WORKSPACE_ID
+        eff_group_id = ws_to_group.get(eff_ws_id, "")
+        if not eff_group_id and groups_by_id:
+            for g_id_cand, ginfo in groups_by_id.items():
+                if any(_path_matches_dir_prefix(abs_norm_l, gp) for gp in (ginfo.get("paths") or ())):
+                    eff_group_id = g_id_cand
+                    break
+
+        # Workspace / Group isolation filter
+        if ws_filter and eff_ws_id != ws_filter:
+            continue
+        if group_scope is not None:
+            g_ws = group_scope["workspace_ids"]
+            o_ws = group_scope["other_workspace_ids"]
+            g_pr = group_scope["project_ids"]
+            o_pr = group_scope["other_project_ids"]
+            g_paths = group_scope["group_paths"]
+            o_paths = group_scope["other_paths"]
+            in_grp_path = any(_path_matches_dir_prefix(abs_norm_l, gp) for gp in g_paths)
+            in_other_path = any(_path_matches_dir_prefix(abs_norm_l, op) for op in o_paths)
+            if group_scope["is_research_group"]:
+                if (
+                    (eff_ws_id and eff_ws_id in o_ws)
+                    or (eff_proj_id and eff_proj_id in o_pr)
+                    or (in_other_path and not in_grp_path)
+                ):
+                    continue
+            else:
+                in_grp = (
+                    (eff_ws_id and eff_ws_id in g_ws)
+                    or (eff_proj_id and eff_proj_id in g_pr)
+                    or in_grp_path
+                )
+                if not in_grp:
+                    continue
 
         auto_tags: list[str] = []
         try:
@@ -1152,36 +1861,69 @@ def list_project_web_apps(
 
         merged_tags = list(dict.fromkeys([*user_tags, *auto_tags]))
 
-        is_pinned = bool(int(r["ov_pinned"] or 0))
         is_canonical = bool(int(r["ov_canonical"])) if r["ov_canonical"] is not None else bool(int(r["is_canonical"] or 0))
         is_hidden = bool(int(r["ov_hidden"] or 0))
         is_verified = bool(int(r["is_verified"] or 0))
 
-        # Reconcile preview status with disk cache
+        # Reconcile preview status with disk cache AND blank-image check (single stat per candidate)
         prev_status = str(r["preview_status"] or "pending")
         prev_path = str(r["preview_path"] or "")
-        cached_png = preview_cache_path(sha, app_id=app_id)
-        if cached_png.exists() and cached_png.stat().st_size > 1024:
-            prev_status = "ready"
-            prev_path = str(cached_png)
-        elif prev_status == "ready" and (not prev_path or not Path(prev_path).exists()):
-            prev_status = "pending"
+        cache_key = (sha or "").strip().lower()[:16] or hashlib.sha1((app_id or "app").encode("utf-8")).hexdigest()[:16]
+        cached_png = APP_PREVIEWS_DIR / f"{cache_key}.png"
+        try:
+            cached_sz = cached_png.stat().st_size
+        except OSError:
+            cached_sz = 0
+        if cached_sz > 1024:
+            if is_cached_preview_blank(cached_png):
+                prev_status = "blank"
+                prev_path = ""
+            else:
+                prev_status = "ready"
+                prev_path = str(cached_png)
+        else:
+            prev_sz = 0
+            if prev_path:
+                try:
+                    prev_sz = os.path.getsize(prev_path)
+                except OSError:
+                    prev_sz = 0
+            if prev_sz > 1024:
+                if is_cached_preview_blank(prev_path):
+                    prev_status = "blank"
+                    prev_path = ""
+                else:
+                    prev_status = "ready"
+            elif prev_status == "ready":
+                prev_status = "pending"
+
+        # Never surface verified blank white preview apps unless explicitly hidden-included or human-pinned
+        if prev_status == "blank" and not is_human_pinned and not include_hidden:
+            previews_blank_filtered += 1
+            continue
 
         sess_id = str(r["source_session_id"]) if r["source_session_id"] else None
         sess_title = str(r["source_session_title"] or "").strip() or None
         sess_uri = _session_uri_from_id(sess_id)
-        origin = str(r["source_origin"] or "workspace")
-        name = str(r["name"] or Path(str(r["abs_path"])).name)
+        name = str(r["name"] or abs_p.name)
         ver_qs = sha[:8] if sha else "1"
         preview_url = f"/api/apps/web/preview/{app_id}?v={ver_qs}"
         serve_url = f"/api/apps/serve/{app_id}/{quote(name)}"
 
-        # Recompute stack_key when custom_project_id changed or use stored stack_key
-        stack_key = str(r["stack_key"] or "")
-        if custom_proj is not None and custom_proj != (str(r["project_id"]) if r["project_id"] else ""):
+        # Use live-reclassified kind if DB still had stale `visual_report` on an interactive SVG tool
+        eff_app_kind = str(r["app_kind"] or "web_app")
+        if cls_live is not None and eff_app_kind == "visual_report" and cls_live.get("is_interactive_app"):
+            eff_app_kind = str(cls_live.get("app_kind") or "interactive_tool")
+        eff_app_kind_label = WEB_APP_KIND_LABELS.get(eff_app_kind, str(r["app_kind_label"] or "交互网页应用"))
+
+        # Recompute canonical stack_key cleanly (fixing old `stack-general-index` & cross-dir variants)
+        custom_stack_key = str(r["ov_stack_key"]).strip() if r["ov_stack_key"] else None
+        if custom_stack_key:
+            stack_key = custom_stack_key
+        else:
             stack_key, _ = _compute_stack_key_and_title(
-                Path(str(r["abs_path"])),
-                str(r["rel_path"] or ""),
+                abs_p,
+                rel_str,
                 eff_title,
                 eff_proj_id,
                 sess_id,
@@ -1191,13 +1933,15 @@ def list_project_web_apps(
             {
                 "id": app_id,
                 "file_id": str(r["file_id"]) if r["file_id"] else None,
+                "workspace_id": eff_ws_id or None,
+                "workspace_group_id": eff_group_id or None,
                 "name": name,
                 "title": eff_title,
                 "raw_title": raw_title,
                 "custom_title": custom_title,
                 "summary": str(r["summary"] or ""),
-                "app_kind": str(r["app_kind"] or "web_app"),
-                "app_kind_label": str(r["app_kind_label"] or WEB_APP_KIND_LABELS.get(str(r["app_kind"] or ""), "项目网页")),
+                "app_kind": eff_app_kind,
+                "app_kind_label": eff_app_kind_label,
                 "source_origin": origin,
                 "source_origin_label": SOURCE_ORIGIN_LABELS.get(origin, "本地工作区"),
                 "project_id": p_ident["project_id"],
@@ -1209,8 +1953,8 @@ def list_project_web_apps(
                 "source_session_id": sess_id,
                 "source_session_title": sess_title,
                 "source_session_uri": sess_uri,
-                "rel_path": str(r["rel_path"] or ""),
-                "abs_path": str(r["abs_path"] or ""),
+                "rel_path": rel_str,
+                "abs_path": abs_str,
                 "sha256": sha,
                 "size_bytes": int(r["size_bytes"] or 0),
                 "created_at": str(r["created_at"] or ""),
@@ -1221,6 +1965,8 @@ def list_project_web_apps(
                 "tags": merged_tags,
                 "user_note": str(r["user_note"] or ""),
                 "stack_key": stack_key,
+                "custom_stack_key": custom_stack_key,
+                "override_origin": ov_origin if (r["ov_pinned"] is not None or r["ov_hidden"] is not None or custom_title or custom_proj or custom_stack_key) else None,
                 "duplicate_count": 0,
                 "duplicate_paths": [],
                 "is_pinned": is_pinned,
@@ -1232,6 +1978,8 @@ def list_project_web_apps(
                 "thumb_url": preview_url,
                 "preview_status": prev_status,
                 "preview_updated_at": str(r["preview_updated_at"] or "") or None,
+                "_dom_ids": cls_live.get("dom_ids") if cls_live is not None else None,
+                "_features": cls_live.get("features") if cls_live is not None else None,
             }
         )
 
@@ -1268,6 +2016,12 @@ def list_project_web_apps(
             if any(g["preview_status"] == "ready" for g in grp):
                 primary["preview_status"] = "ready"
         deduped_all.append(primary)
+
+    # Step 2b: Domain-agnostic Union-Find sibling/variant stack consolidation
+    _consolidate_sibling_stack_keys(deduped_all)
+    for it in deduped_all:
+        it.pop("_dom_ids", None)
+        it.pop("_features", None)
 
     # Global unfiltered hidden count and facet summaries (before query/project/tag filter)
     hidden_count_total = sum(1 for x in deduped_all if x["is_hidden"])
@@ -1329,14 +2083,13 @@ def list_project_web_apps(
     for sk, versions in stack_buckets.items():
         versions.sort(key=_version_sort_key)
         prim = versions[0]
-        _, default_stitle = _compute_stack_key_and_title(
-            Path(prim["abs_path"]),
-            prim["rel_path"],
-            prim["title"],
-            prim["project_id"],
-            prim["source_session_id"],
-        )
-        stack_title = prim["custom_title"] or (default_stitle if len(versions) > 1 else prim["title"])
+        if prim["custom_title"]:
+            stack_title = prim["custom_title"]
+        elif len(versions) > 1:
+            shortest_v_title = min((v["title"] for v in versions if v.get("title")), key=len, default=prim["title"])
+            stack_title = _clean_stack_title(shortest_v_title) or shortest_v_title
+        else:
+            stack_title = prim["title"]
         union_tags: list[str] = []
         for v in versions:
             for t in v["tags"]:
@@ -1459,6 +2212,7 @@ def list_project_web_apps(
             "previews_ready": previews_ready,
             "previews_pending": previews_pending,
             "previews_failed": previews_failed,
+            "previews_blank_filtered": previews_blank_filtered,
         },
         "preview_queue": worker_status,
         "stacks": stacks,
@@ -1472,29 +2226,46 @@ def patch_web_app(
     *,
     custom_title: str | None = None,
     custom_project_id: str | None = None,
+    custom_stack_key: str | None = None,
     user_tags: list[str] | None = None,
     user_note: str | None = None,
     is_pinned: bool | None = None,
     is_canonical: bool | None = None,
     is_hidden: bool | None = None,
+    origin: str = "human",
     fields_set: set[str] | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Persist human-AI curation overrides for a Project Web App in `web_app_overrides`."""
-    ensure_migrations(conn)
+    """Persist human-AI curation overrides for a Project Web App (`human > agent > auto`)."""
+    db_k = _conn_db_key(conn)
+    if (db_k not in _OVERRIDE_COLS_READY_DBS and db_k not in _RO_SCHEMA_CHECKED_DBS) or db_k.startswith("mem:"):
+        try:
+            ensure_migrations(conn)
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower() and not db_k.startswith("mem:"):
+                _RO_SCHEMA_CHECKED_DBS.add(db_k)
+        _ensure_web_app_override_columns(conn)
     row = conn.execute("SELECT * FROM web_apps WHERE id = ? OR file_id = ? LIMIT 1;", (app_id, app_id)).fetchone()
     if row is None:
         raise KeyError(f"Web app not found: {app_id}")
 
     real_id = str(row["id"])
+    eff_origin = "agent" if str(origin or "").strip().lower() == "agent" else "human"
     stack_key = str(row["stack_key"] or "")
     prev_ov = conn.execute("SELECT * FROM web_app_overrides WHERE app_id = ?;", (real_id,)).fetchone()
+    prev_origin = (
+        str(prev_ov["override_origin"] or "human").lower()
+        if (prev_ov is not None and "override_origin" in prev_ov.keys())
+        else ("human" if prev_ov is not None else "")
+    )
+    human_protected = bool(prev_ov is not None and prev_origin == "human" and eff_origin == "agent")
 
     fset = fields_set if fields_set is not None else {
         k
         for k, v in (
             ("custom_title", custom_title),
             ("custom_project_id", custom_project_id),
+            ("custom_stack_key", custom_stack_key),
             ("user_tags", user_tags),
             ("user_note", user_note),
             ("is_pinned", is_pinned),
@@ -1504,16 +2275,29 @@ def patch_web_app(
         if v is not None
     }
 
+    blocked_fields: list[str] = []
+
+    def _can_write(field_name: str, prev_val: Any) -> bool:
+        if human_protected and prev_val is not None:
+            blocked_fields.append(field_name)
+            return False
+        return True
+
     new_title = prev_ov["custom_title"] if prev_ov else None
-    if "custom_title" in fset:
+    if "custom_title" in fset and _can_write("custom_title", new_title):
         new_title = (custom_title or "").strip() or None
 
     new_proj = prev_ov["custom_project_id"] if prev_ov else None
-    if "custom_project_id" in fset:
+    if "custom_project_id" in fset and _can_write("custom_project_id", new_proj):
         new_proj = (custom_project_id or "").strip() or None
 
+    prev_sk = prev_ov["custom_stack_key"] if (prev_ov and "custom_stack_key" in prev_ov.keys()) else None
+    new_stack_key = prev_sk
+    if "custom_stack_key" in fset and _can_write("custom_stack_key", prev_sk):
+        new_stack_key = (custom_stack_key or "").strip() or None
+
     new_tags_json = prev_ov["user_tags_json"] if prev_ov else None
-    if "user_tags" in fset:
+    if "user_tags" in fset and _can_write("user_tags", new_tags_json):
         if user_tags is None:
             new_tags_json = None
         else:
@@ -1521,74 +2305,92 @@ def patch_web_app(
             new_tags_json = json.dumps(cleaned, ensure_ascii=False)
 
     new_note = prev_ov["user_note"] if prev_ov else None
-    if "user_note" in fset:
+    if "user_note" in fset and _can_write("user_note", new_note):
         new_note = (user_note or "").strip()
 
     new_pinned = prev_ov["is_pinned"] if prev_ov else None
-    if "is_pinned" in fset:
+    if "is_pinned" in fset and _can_write("is_pinned", new_pinned):
         new_pinned = None if is_pinned is None else (1 if is_pinned else 0)
 
     new_canon = prev_ov["is_canonical"] if prev_ov else None
-    if "is_canonical" in fset:
+    if "is_canonical" in fset and _can_write("is_canonical", new_canon):
         new_canon = None if is_canonical is None else (1 if is_canonical else 0)
 
     new_hidden = prev_ov["is_hidden"] if prev_ov else None
-    if "is_hidden" in fset:
+    if "is_hidden" in fset and _can_write("is_hidden", new_hidden):
         new_hidden = None if is_hidden is None else (1 if is_hidden else 0)
 
+    stored_origin = "human" if (eff_origin == "human" or prev_origin == "human") else "agent"
     now_iso = utc_now_iso()
 
     # Promoting a version to canonical demotes sibling versions in the same stack cleanly
-    if "is_canonical" in fset and is_canonical is True and stack_key:
+    eff_sk_for_demote = new_stack_key or stack_key
+    if "is_canonical" in fset and is_canonical is True and eff_sk_for_demote and not human_protected:
         sibs = conn.execute(
             "SELECT id FROM web_apps WHERE stack_key = ? AND id != ?;",
-            (stack_key, real_id),
+            (eff_sk_for_demote, real_id),
         ).fetchall()
         for s in sibs:
             sid = str(s["id"])
             conn.execute(
                 """
-                INSERT INTO web_app_overrides (app_id, is_canonical, updated_at)
-                VALUES (?, 0, ?)
-                ON CONFLICT(app_id) DO UPDATE SET is_canonical = 0, updated_at = excluded.updated_at;
+                INSERT INTO web_app_overrides (app_id, is_canonical, override_origin, updated_at)
+                VALUES (?, 0, ?, ?)
+                ON CONFLICT(app_id) DO UPDATE SET
+                    is_canonical = CASE WHEN web_app_overrides.override_origin = 'human' AND excluded.override_origin = 'agent' THEN web_app_overrides.is_canonical ELSE 0 END,
+                    updated_at = excluded.updated_at;
                 """,
-                (sid, now_iso),
+                (sid, stored_origin, now_iso),
             )
 
     conn.execute(
         """
         INSERT INTO web_app_overrides (
-            app_id, custom_title, custom_project_id, user_tags_json, user_note,
-            is_pinned, is_canonical, is_hidden, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            app_id, custom_title, custom_project_id, custom_stack_key, user_tags_json, user_note,
+            is_pinned, is_canonical, is_hidden, override_origin, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(app_id) DO UPDATE SET
             custom_title = excluded.custom_title,
             custom_project_id = excluded.custom_project_id,
+            custom_stack_key = excluded.custom_stack_key,
             user_tags_json = excluded.user_tags_json,
             user_note = excluded.user_note,
             is_pinned = excluded.is_pinned,
             is_canonical = excluded.is_canonical,
             is_hidden = excluded.is_hidden,
+            override_origin = excluded.override_origin,
             updated_at = excluded.updated_at;
         """,
         (
             real_id,
             new_title,
             new_proj,
+            new_stack_key,
             new_tags_json,
             new_note,
             new_pinned,
             new_canon,
             new_hidden,
+            stored_origin,
             now_iso,
         ),
     )
+    # If human explicitly pinned an item previously marked missing, restore visibility cleanly
+    if eff_origin == "human" and new_pinned == 1 and int(row["is_missing"] or 0) == 1:
+        conn.execute("UPDATE web_apps SET is_missing = 0 WHERE id = ?;", (real_id,))
     conn.commit()
 
     full = list_project_web_apps(conn, include_hidden=True, limit=300, auto_sync_if_empty=False, db_path=db_path)
     app_rec = next((x for x in full["items"] if x["id"] == real_id), None)
     stack_rec = next((st for st in full["stacks"] if any(v["id"] == real_id for v in st["versions"])), None)
-    return {"ok": True, "app": app_rec, "stack": stack_rec}
+    return {
+        "ok": True,
+        "app": app_rec,
+        "stack": stack_rec,
+        "override_origin": stored_origin,
+        "blocked_by_human": bool(blocked_fields),
+        "blocked_fields": blocked_fields,
+    }
 
 
 def resolve_web_app_file(
@@ -1687,9 +2489,9 @@ def resolve_web_app_preview(
     stored_p = Path(str(row["preview_path"])) if row["preview_path"] else None
 
     hit: Path | None = None
-    if stored_p and stored_p.exists() and stored_p.stat().st_size > 1024:
+    if stored_p and stored_p.exists() and stored_p.stat().st_size > 1024 and not is_cached_preview_blank(stored_p):
         hit = stored_p
-    elif cached_p.exists() and cached_p.stat().st_size > 1024:
+    elif cached_p.exists() and cached_p.stat().st_size > 1024 and not is_cached_preview_blank(cached_p):
         hit = cached_p
 
     if hit is not None:
@@ -1697,10 +2499,19 @@ def resolve_web_app_preview(
         etag = f'"{sha[:12] or aid}-{st.st_size}-{int(st.st_mtime)}"'
         return {"found": True, "status": "ready", "path": hit, "etag": etag}
 
+    cur_status = str(row["preview_status"] or "pending")
+    if cur_status == "blank":
+        return {
+            "found": True,
+            "status": "blank",
+            "path": None,
+            "etag": None,
+            "browser_available": detect_headless_browser() is not None,
+        }
+
     # Not yet rendered — queue asynchronously without blocking HTTP request
     worker = get_preview_worker(db_path)
     worker.enqueue([aid], force=False)
-    cur_status = str(row["preview_status"] or "pending")
     if cur_status not in ("pending", "rendering", "failed"):
         cur_status = "pending"
     return {

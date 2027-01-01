@@ -1692,9 +1692,16 @@ def index_media_for_workspace(
         if excluded:
             continue
         ext_l = str(row["ext"]).lower()
+        row_dom = str(row["domain"] or "research").lower()
         norm_rel = "/" + rel_path.replace("\\", "/").lower() + "/"
         is_raw_micro = ext_l in MICROSCOPY_RAW_EXTS
         is_pub_fig = any(m in norm_rel for m in _HIGH_VALUE_FIG_MARKERS)
+
+        # General-domain workspaces: skip bulk UI screenshots, APK drawables, and loose raster assets
+        # so software/general workspaces never pollute the scientific microscopy & PPT media feed.
+        if row_dom == "general" and not is_raw_micro:
+            if not (is_pub_fig or (int(row["is_canonical"] or 0) == 1 and ext_l in (".svg", ".psd"))):
+                continue
 
         # Avoid wasting compute on 20k generic Diffusion/EP* or COMSOL/outputs sweep PNGs unless prioritized
         if not is_raw_micro and not is_pub_fig:
@@ -3734,17 +3741,22 @@ def _get_organic_corpus_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     proj_meta: dict[str, dict[str, Any]] = {}
     children_of: dict[str, list[str]] = {}
     proj_family: dict[str, str] = {}
-    for pr in conn.execute("SELECT id, parent_id, name, short_label FROM projects;").fetchall():
+    for pr in conn.execute("SELECT id, parent_id, name, short_label, domain FROM projects;").fetchall():
         pid_k = str(pr["id"])
         par_k = str(pr["parent_id"]) if pr["parent_id"] else None
         proj_meta[pid_k] = {
             "name": str(pr["name"] or pid_k),
             "short_label": str(pr["short_label"] or pr["name"] or pid_k),
             "parent_id": par_k,
+            "domain": str(pr["domain"] or "research").lower(),
         }
         proj_family[pid_k] = par_k or pid_k
         if par_k:
             children_of.setdefault(par_k, []).append(pid_k)
+    ws_domain_map: dict[str, str] = {
+        str(wr["id"]): str(wr["domain"] or "research").lower()
+        for wr in conn.execute("SELECT id, domain FROM workspaces;").fetchall()
+    }
 
     try:
         rows = conn.execute(
@@ -4028,6 +4040,7 @@ def _get_organic_corpus_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
                 "file_id": str(r["file_id"]),
                 "workspace_id": str(r["workspace_id"]),
                 "project_id": pid,
+                "domain": (proj_meta[pid]["domain"] if pid and pid in proj_meta else ws_domain_map.get(str(r["workspace_id"]), "research")),
                 "rel_path": rel_path,
                 "abs_path": str(r["abs_path"] or ""),
                 "name": name,
@@ -4124,6 +4137,10 @@ def build_organic_media_view(
     *,
     project_id: str | None = None,
     include_children: bool = True,
+    workspace_id: str | None = None,
+    workspace_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
+    domain: str | None = None,
     q: str | None = None,
     signal: str = "all",
     modality: str = "all",
@@ -4149,6 +4166,10 @@ def build_organic_media_view(
     q_low = (q or "").strip().lower()
     mod_filter = (modality or "all").strip().lower()
     sig_filter = (signal or "all").strip().lower()
+    dom_filter = (domain or "all").strip().lower()
+    has_group_filter = workspace_ids is not None or project_ids is not None
+    ws_id_set = workspace_ids or set()
+    proj_id_set = project_ids or set()
 
     fov_map: dict[str, dict[str, Any]] = {}
     matched_raw_count = 0
@@ -4157,6 +4178,17 @@ def build_organic_media_view(
     for c in snap["items"]:
         if included_set is not None and c["project_id"] not in included_set:
             continue
+        if workspace_id and c.get("workspace_id") != workspace_id:
+            continue
+        if has_group_filter and not ((c.get("workspace_id") in ws_id_set) or (c.get("project_id") in proj_id_set)):
+            continue
+        if dom_filter and dom_filter != "all":
+            c_dom = str(c.get("domain") or "research").lower()
+            if dom_filter == "research":
+                if c_dom not in ("research", "coursework", "personal"):
+                    continue
+            elif c_dom != dom_filter:
+                continue
         if mod_filter and mod_filter != "all" and c["modality"] != mod_filter:
             continue
         if q_low and q_low not in c["_hay"]:
@@ -4490,11 +4522,20 @@ def build_organic_media_view(
         key=lambda x: (-int(x["multi_channel_fovs"]), -int(x["fov_count"]), -int(x["asset_count"])),
     )
 
+    has_scope_filter = bool(
+        project_id
+        or workspace_id
+        or has_group_filter
+        or (dom_filter and dom_filter != "all")
+        or q_low
+        or mod_filter != "all"
+        or has_caption
+    )
     return {
         "total_assets": total_assets,
         "total_assets_all": total_assets_all,
-        "total_raw_assets": matched_raw_count if (project_id or q_low or mod_filter != "all" or has_caption) else snap["total_raw_assets"],
-        "deduped_count": matched_dedup_count if (project_id or q_low or mod_filter != "all" or has_caption) else snap["deduped_count"],
+        "total_raw_assets": matched_raw_count if has_scope_filter else snap["total_raw_assets"],
+        "deduped_count": matched_dedup_count if has_scope_filter else snap["deduped_count"],
         "total_fovs": total_fovs,
         "total_fovs_all": total_fovs_all,
         "multi_channel_fovs": multi_channel_fovs,

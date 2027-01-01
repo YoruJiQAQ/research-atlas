@@ -290,8 +290,7 @@ def run_reconcile(
             fs_results: dict[str, Any] = {}
             for r in ws_rows:
                 ws_id = str(r["id"])
-                if ws_id == default_corpus_ws:
-                    seed_projects(conn, ws_id)
+                seed_projects(conn, ws_id)
                 fs_results[ws_id] = scan_workspace(conn, ws_id, extract_text=True)
             stats["fs"] = fs_results
 
@@ -299,7 +298,7 @@ def run_reconcile(
         if sc in ("all", "agents"):
             # Ensure profile projects exist even when running agents-only on fresh DB
             if conn.execute("SELECT COUNT(*) AS c FROM projects;").fetchone()["c"] == 0:
-                seed_projects(conn, default_corpus_ws)
+                seed_projects(conn)
             stats["agents"] = index_all_agents(conn)
 
         # 3. Optional multimodal media & PPTX slide indexer (runs on media, all+run_media, or targeted fs+run_media)

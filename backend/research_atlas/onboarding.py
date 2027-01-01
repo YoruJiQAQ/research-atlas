@@ -30,6 +30,7 @@ from .config import (
     normalize_optional_skills,
     normalize_workspace_groups,
     save_settings,
+    should_skip_dir,
     strip_win_extended_prefix,
 )
 from .schema import ensure_migrations, make_stable_id, utc_now_iso
@@ -677,17 +678,22 @@ def discover_local_project_dirs(
 
     for dr in dsh_candidate_roots:
         _register_candidate(dr, "dsh")
-        # Scan `<dsh_root>/data/workspace/*` or `<dsh_root>/workspaces/*` cleanly
+        # Register `<dsh_root>/data/workspace` (or `<dsh_root>/workspaces`) itself AND clean child projects
         for sub_rel in (("data", "workspace"), ("workspaces",)):
             ws_dir = dr.joinpath(*sub_rel)
             if ws_dir.exists() and ws_dir.is_dir() and not is_reparse_point(ws_dir):
                 if str(ws_dir) not in dsh_roots:
                     dsh_roots.append(str(ws_dir))
+                _register_candidate(ws_dir, "dsh")
                 try:
                     for entry in sorted(os.scandir(ws_dir), key=lambda e: e.name.lower()):
                         if is_secret_or_credential_path(entry.path):
                             continue
-                        if entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.startswith((".", "_")):
+                                continue
+                            if should_skip_dir(entry.name, entry.name)[0]:
+                                continue
                             _register_candidate(entry.path, "dsh")
                 except OSError:
                     pass
@@ -742,11 +748,19 @@ def discover_local_project_dirs(
         already_indexed = any(key == ik or key.startswith(ik + "/") for ik in indexed_root_keys)
         file_count_est, markers, suggested_group = _quick_inspect_directory(p)
         is_self = key == self_repo_key
+        disp_name = p.name or str(p)
+        if (
+            primary_src == "dsh"
+            and p.name.lower() == "workspace"
+            and p.parent.name.lower() == "data"
+            and _looks_like_dsh_root(p.parent.parent)
+        ):
+            disp_name = f"{p.parent.parent.name} Workspace"
 
         candidates.append(
             {
                 "path": str(p),
-                "name": p.name or str(p),
+                "name": disp_name,
                 "source": primary_src,
                 "sources": src_list,
                 "exists": True,
@@ -924,12 +938,14 @@ def _normalize_selected_dirs(raw_dirs: Any) -> list[dict[str, str]]:
             source = "custom"
             group_id = ""
             domain = "general"
+            ws_id = ""
         elif isinstance(item, dict):
             raw_path = str(item.get("path") or "").strip()
             name = str(item.get("name") or "").strip() or Path(raw_path).name or raw_path
             source = str(item.get("source") or "custom").strip().lower()
             group_id = str(item.get("group_id") or "").strip()
             domain = str(item.get("domain") or "general").strip().lower()
+            ws_id = str(item.get("workspace_id") or item.get("id") or "").strip()
         else:
             continue
         if not raw_path:
@@ -949,6 +965,7 @@ def _normalize_selected_dirs(raw_dirs: Any) -> list[dict[str, str]]:
                 "source": source,
                 "group_id": group_id,
                 "domain": domain,
+                "workspace_id": ws_id,
             }
         )
     return out
@@ -1066,19 +1083,34 @@ def generate_agent_init_prompt(payload: dict[str, Any]) -> dict[str, Any]:
         else "- (All optional companion skills are enabled.)"
     )
 
+    gen_group_sample = next((g for g in norm_groups if g.get("domain") == "general"), None)
+    res_group_sample = next((g for g in norm_groups if g.get("domain") == "research"), None)
+    sample_gen_gid = (
+        str(gen_group_sample["id"])
+        if (mode == "grouped" and gen_group_sample is not None)
+        else (str(norm_groups[0]["id"]) if (mode == "grouped" and norm_groups) else "")
+    )
+    sample_res_gid = (
+        str(res_group_sample["id"])
+        if (mode == "grouped" and res_group_sample is not None)
+        else (str(norm_groups[-1]["id"]) if (mode == "grouped" and norm_groups) else "")
+    )
+
     sample_schema = json.dumps(
         {
-            "version": "1.0",
+            "schema_version": 1,
+            "workspace_id": "primary-workspace",
             "projects": [
                 {
                     "id": "my-web-app",
+                    "workspace_id": "my-general-workspace",
                     "parent_id": None,
                     "name": "Web Dashboard Application",
                     "short_label": "Web App",
                     "summary": "Frontend and backend source code for the main web application.",
                     "status": "active",
                     "domain": "general",
-                    "group_id": norm_groups[0]["id"] if (mode == "grouped" and norm_groups) else "",
+                    "group_id": sample_gen_gid,
                     "ownership": "own_primary",
                     "is_pinned": 1,
                     "tags": ["typescript", "fastapi", "web"],
@@ -1086,14 +1118,31 @@ def generate_agent_init_prompt(payload: dict[str, Any]) -> dict[str, Any]:
                     "paths": [["my-web-app", "primary", 100]],
                 },
                 {
+                    "id": "my-cli-tooling",
+                    "workspace_id": "my-general-workspace",
+                    "parent_id": None,
+                    "name": "Automation CLI Tooling",
+                    "short_label": "CLI Tools",
+                    "summary": "Companion command-line scripts and shared utilities in the same general workspace.",
+                    "status": "active",
+                    "domain": "general",
+                    "group_id": sample_gen_gid,
+                    "ownership": "own_primary",
+                    "is_pinned": 0,
+                    "tags": ["python", "cli"],
+                    "open_loops": ["Add regression smoke test"],
+                    "paths": [["my-cli-tooling", "primary", 100]],
+                },
+                {
                     "id": "data-analysis-study",
+                    "workspace_id": "primary-workspace",
                     "parent_id": None,
                     "name": "Experimental Data Analysis Study",
                     "short_label": "Data Study",
                     "summary": "Analysis notebooks, datasets, figures, and manuscript drafts.",
                     "status": "active",
                     "domain": "research",
-                    "group_id": norm_groups[-1]["id"] if (mode == "grouped" and norm_groups) else "",
+                    "group_id": sample_res_gid,
                     "ownership": "own_primary",
                     "is_pinned": 0,
                     "tags": ["python", "analysis", "report"],
@@ -1101,27 +1150,37 @@ def generate_agent_init_prompt(payload: dict[str, Any]) -> dict[str, Any]:
                     "paths": [["data-analysis-study", "primary", 100]],
                 },
             ],
-            "edges": [
+            "knowledge_edges": [
                 {
                     "source_id": "my-web-app",
-                    "target_id": "data-analysis-study",
+                    "target_id": "my-cli-tooling",
                     "edge_type": "supports",
-                    "label": "Shared visualization pipeline",
+                    "label": "Intra-group shared build pipeline",
                     "weight": 0.8,
                 }
             ],
+            "classification_rules": {},
         },
         ensure_ascii=False,
         indent=2,
     )
 
+    check_gids = [str(g["id"]) for g in norm_groups] if (mode == "grouped" and norm_groups) else ["all"]
+    verify_group_lines_zh = "\n".join(
+        f"     - 分组 `{gid}`：`GET {API_BASE_URL}/api/graph?group_id={gid}`、`GET {API_BASE_URL}/api/overview?group_id={gid}`、`GET {API_BASE_URL}/api/projects?group_id={gid}`"
+        for gid in check_gids
+    )
+    verify_group_lines_en = "\n".join(
+        f"     - Group `{gid}`: `GET {API_BASE_URL}/api/graph?group_id={gid}`, `GET {API_BASE_URL}/api/overview?group_id={gid}`, `GET {API_BASE_URL}/api/projects?group_id={gid}`"
+        for gid in check_gids
+    )
     prompt_zh = f"""# Research Atlas 项目目录初始化指令
 
-请作为本地知识与项目整理 Agent，帮我完成 Research Atlas 的首次项目结构初始化。
+请作为本地知识与项目整理 Agent，帮我完成 Research Atlas 的多工作区项目结构初始化（严格增量合并、不破坏已有配置）。
 
 ## 1. 安全边界（必须严格遵守）
 - **只读原则**：以下用户目录**严格只读**，严禁移动、重命名、修改或删除其中的任何文件。
-- **隐私与凭据隔离**：严禁打开或读取 `.env`、`dsh-ssh.json`、`secrets.json`、`*credentials*`、`*recovery-codes*`、`*.pem`、`*.key`、`id_rsa` 等敏感文件。
+- **隐私与凭据隔离**：严禁打开或读取 `.env`、`dsh-ssh.json`、`secrets.json`、`*credentials*`、`*recovery-codes*`、`*.pem`、`*.key`、`*.keystore`、`*.jks`、`id_rsa`、浏览器历史或 Cookie 数据库等敏感文件。
 - **索引数据位置**：仅允许写入本地应用目录 `%LOCALAPPDATA%\\ResearchAtlas\\`（macOS/Linux 为 `~/.research-atlas/`）。
 
 ## 2. 本次纳入索引的目录
@@ -1148,27 +1207,34 @@ def generate_agent_init_prompt(payload: dict[str, Any]) -> dict[str, Any]:
 {install_cmd}
 ```
 
-## 5. 执行步骤
-1. **只读巡检顶层结构**：查看上述每个目录的 1–2 层子目录、README、Git 仓库或主要文档类型，识别出清晰的逻辑项目与父子课题关系（跳过 `node_modules`、`.venv`、`.git`、临时目录和单篇论文/纯缓存目录）。
-2. **写入项目分类配置**：将整理好的项目清单与关联关系写入 `%LOCALAPPDATA%\\ResearchAtlas\\taxonomy_profile.json`，格式如下：
+## 5. 执行步骤（增量合并与噪音隔离规范）
+1. **只读巡检顶层结构与噪音识别**：
+   - 先检查 `GET {API_BASE_URL}/api/workspaces` 确认各物理工作区的准确 `id`、`root_path`、`domain` 与 `group_id`。
+   - 查看每个目录的 1–2 层子目录、README、项目清单（`package.json`、`pyproject.toml`、`Cargo.toml`、`go.mod` 等）或主要文档，识别出清晰的独立逻辑项目。
+   - **严格排除噪音目录与临时文件**：严禁将备份目录（`*-backup*`、`*-cleanup-backup*`）、临时/测试输出目录（`tmp/`、`mineru-test-out/`、`output/`、`dl/`、`inbox/`、`captures/`）、隐藏点目录（`.*`）、下划线前缀缓存/dump 目录（`_*`）、SDK/编译/反编译目录（`node_modules`、`.venv`、`android-sdk`、`gradle-home`、`smali*`）以及工作区根目录散落的临时抓包/日志/截图（`_*.json`、`_*.log`、`_*.tmp`、`_pg*.png`、`*.db-wal`、`*.db-shm`、`_*.ps1`）识别为独立项目。
+2. **增量合并写入 `taxonomy_profile.json`（严禁整文件覆盖）**：
+   - **先读取**已有的 `%LOCALAPPDATA%\\ResearchAtlas\\taxonomy_profile.json`（如存在）；**原样完整保留**其中所有既有工作区的 `projects`、`knowledge_edges`/`edges` 与 `classification_rules`（绝不删除或改写已有项目）。
+   - 仅为新增工作区追加项目条目，且**每条项目必须显式填写**准确的 `"workspace_id"`、`"group_id"` 与 `"domain"`（独立工作区项目不要跨组混入其他分组）。示例结构：
 ```json
 {sample_schema}
 ```
-3. **触发索引构建**：运行以下任一方式完成扫描与建库：
+3. **触发索引构建**：运行以下任一方式完成增量扫描与建库：
    - CLI：`python -m research_atlas reconcile`
    - 或调用本地 API：`POST {API_BASE_URL}/api/index/trigger`（JSON Body：`{{"scope": "all"}}`）
-4. **验证初始化结果**：
-   - 检查 `GET {API_BASE_URL}/api/health` 确认服务状态为 `ok` 且文件/项目计数正常；
-   - 检查 `GET {API_BASE_URL}/api/projects?domain=all` 确认识别出的项目与分组均已生效，并向我简要汇报各目录识别结果。
+4. **验证健康状态与分组隔离**：
+   - 检查 `GET {API_BASE_URL}/api/health` 确认服务状态为 `ok` 且工作区/项目/文件计数正常；
+   - 检查 `GET {API_BASE_URL}/api/workspaces` 确认所有物理工作区均已注册；
+   - 逐组检查以下接口，确认各分组完全独立、零跨组串线、零临时/备份噪音，然后向我简要汇报识别结果：
+{verify_group_lines_zh}
 """
 
     prompt_en = f"""# Research Atlas Workspace Initialization Instructions
 
-Act as a local workspace organization agent to initialize Research Atlas for my selected directories.
+Act as a local workspace organization agent to initialize or expand Research Atlas for my selected directories using strict additive merging.
 
 ## 1. Strict Safety Rules
 - **Read-Only Source Directories**: Treat all selected user directories as STRICTLY READ-ONLY. Never move, rename, edit, or delete user files.
-- **Secret & Credential Guard**: NEVER open or read `.env`, `dsh-ssh.json`, `secrets.json`, `*credentials*`, `*recovery-codes*`, `*.pem`, `*.key`, `id_rsa`, or any password/token file.
+- **Secret & Credential Guard**: NEVER open or read `.env`, `dsh-ssh.json`, `secrets.json`, `*credentials*`, `*recovery-codes*`, `*.pem`, `*.key`, `*.keystore`, `*.jks`, `id_rsa`, or browser history/cookie SQLite databases.
 - **State Location**: Write generated configuration only inside `%LOCALAPPDATA%\\ResearchAtlas\\` (or `~/.research-atlas/` on macOS/Linux).
 
 ## 2. Selected Directories to Index
@@ -1195,18 +1261,24 @@ When installing or syncing the local Agent plugin/skills, run ONLY this exact co
 {install_cmd}
 ```
 
-## 5. Step-by-Step Procedure
-1. **Read-Only Structure Inspection**: Inspect the top 1–2 levels of each selected directory (READMEs, repo manifests, docs) to identify logical projects and parent/child groupings. Skip `node_modules`, `.venv`, `.git`, temporary folders, and raw paper/cache dumps.
-2. **Write Taxonomy Profile**: Save the structured project taxonomy to `%LOCALAPPDATA%\\ResearchAtlas\\taxonomy_profile.json` using this schema:
+## 5. Step-by-Step Procedure (Additive Merge & Noise Isolation)
+1. **Read-Only Structure Inspection & Noise Filtering**:
+   - First query `GET {API_BASE_URL}/api/workspaces` to get the exact `id`, `root_path`, `domain`, and `group_id` of every registered physical workspace.
+   - Inspect the top 1–2 levels of each selected directory (READMEs, repo manifests, core deliverables) to identify real standalone projects and merge obvious sibling variants cleanly.
+   - **Exclude Noise, Backups, Temp & Scratch Dumps**: Do NOT create projects for backup dirs (`*-backup*`, `*-cleanup-backup*`), temp/test outputs (`tmp/`, `mineru-test-out/`, `output/`, `dl/`, `inbox/`, `captures/`), hidden dot-dirs (`.*`), leading-underscore cache/profile/dump dirs (`_*`), dependency/SDK/decompile trees (`node_modules`, `.venv`, `android-sdk`, `gradle-home`, `smali*`), or loose workspace-root scratch dumps (`_*.json`, `_*.log`, `_*.tmp`, `_pg*.png`, `*.db-wal`, `*.db-shm`, `_*.ps1`).
+2. **Additively Merge `taxonomy_profile.json` (NEVER Wipe Existing Projects)**:
+   - **Read existing** `%LOCALAPPDATA%\\ResearchAtlas\\taxonomy_profile.json` first if it exists; **preserve ALL existing `projects`, `knowledge_edges`/`edges`, and `classification_rules` untouched**.
+   - Append only the new workspace's projects, and **explicitly set `"workspace_id"`, `"group_id"`, and `"domain"` on every project entry** so independent workspace groups stay strictly isolated. Reference schema:
 ```json
 {sample_schema}
 ```
 3. **Trigger Indexing & Reconciliation**: Run either:
    - CLI: `python -m research_atlas reconcile`
    - Or REST API: `POST {API_BASE_URL}/api/index/trigger` with body `{{"scope": "all"}}`
-4. **Verify Health & Projects**:
-   - Call `GET {API_BASE_URL}/api/health` and confirm `status == "ok"` with updated workspace/project/file counts.
-   - Call `GET {API_BASE_URL}/api/projects?domain=all` to verify all projects and groups appear cleanly, then report a concise summary.
+4. **Verify Health & Strict Group Isolation**:
+   - Call `GET {API_BASE_URL}/api/health` and `GET {API_BASE_URL}/api/workspaces` to confirm `status == "ok"` and all physical workspaces are registered.
+   - Verify EVERY configured group has zero cross-group leakage and zero scratch/backup noise, then report a concise summary:
+{verify_group_lines_en}
 """
 
     return {
@@ -1228,24 +1300,146 @@ When installing or syncing the local Agent plugin/skills, run ONLY this exact co
 
 
 def configure_onboarding(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
-    """Persist selected directories, grouping mode/groups, optional module toggles, and optional companion skills."""
+    """Non-destructively persist selected directories, grouping mode/groups, optional module toggles, and optional companion skills.
+
+    Guarantees:
+    - Existing `workspaces` rows, `projects`, and `taxonomy_profile.json` are NEVER wiped or disabled.
+    - Every path listed in `selected_dirs` OR `groups[*].paths` is persisted in BOTH `settings.json` AND SQLite `workspaces`.
+    - When already initialized, additive calls merge existing `workspace_groups.groups` and preserve existing
+      `optional_modules` / `optional_skills` / `enable_embeddings` unless explicitly overridden.
+    - Updates `projects.group_id` for every workspace assigned to a group so strict group isolation takes effect immediately.
+    """
     ensure_migrations(conn)
+
+    cur_settings = load_settings()
+    was_completed = bool(cur_settings.get("onboarding_completed", False))
+    cur_ws_groups = get_workspace_groups(cur_settings)
 
     selected_dirs = _normalize_selected_dirs(payload.get("selected_dirs"))
     mode = "grouped" if str(payload.get("mode") or "unified").strip().lower() == "grouped" else "unified"
-    optional_modules = normalize_optional_modules(payload.get("optional_modules"))
-    optional_skills = normalize_optional_skills(payload.get("optional_skills"))
+
+    raw_opt_mods = payload.get("optional_modules")
+    if isinstance(raw_opt_mods, dict) and len(raw_opt_mods) > 0:
+        base_mods = normalize_optional_modules(cur_settings.get("optional_modules")) if was_completed else dict(DEFAULT_OPTIONAL_MODULES)
+        for mk, mv in raw_opt_mods.items():
+            if mk in DEFAULT_OPTIONAL_MODULES and mv is not None:
+                base_mods[mk] = bool(mv)
+        optional_modules = normalize_optional_modules(base_mods)
+        fastembed_explicitly_disabled = raw_opt_mods.get("fastembed") is False
+    elif was_completed:
+        optional_modules = normalize_optional_modules(cur_settings.get("optional_modules"))
+        fastembed_explicitly_disabled = False
+    else:
+        optional_modules = normalize_optional_modules(raw_opt_mods)
+        fastembed_explicitly_disabled = True
+
+    raw_opt_skills = payload.get("optional_skills")
+    if isinstance(raw_opt_skills, dict) and len(raw_opt_skills) > 0:
+        base_skills = normalize_optional_skills(cur_settings.get("optional_skills")) if was_completed else dict(DEFAULT_OPTIONAL_SKILLS)
+        for sk, sv in raw_opt_skills.items():
+            if sk in DEFAULT_OPTIONAL_SKILLS and sv is not None:
+                base_skills[sk] = bool(sv)
+        optional_skills = normalize_optional_skills(base_skills)
+    elif was_completed:
+        optional_skills = normalize_optional_skills(cur_settings.get("optional_skills"))
+    else:
+        optional_skills = normalize_optional_skills(raw_opt_skills)
+
     raw_groups = payload.get("groups")
-    ws_groups = normalize_workspace_groups(
+    replace_groups = bool(payload.get("replace_groups", False))
+    incoming_groups = normalize_workspace_groups(
         {
             "mode": mode,
-            "active_group_id": "all",
+            "active_group_id": str(payload.get("active_group_id") or cur_ws_groups.get("active_group_id") or "all"),
             "groups": raw_groups if isinstance(raw_groups, list) else [],
         }
     )
 
+    # Merge existing saved groups non-destructively when in grouped mode unless replace_groups=True
+    merged_groups: list[dict[str, Any]] = []
+    merged_by_id: dict[str, dict[str, Any]] = {}
+    if mode == "grouped" and not replace_groups:
+        for eg in cur_ws_groups.get("groups") or []:
+            eg_copy = {
+                "id": str(eg["id"]),
+                "name": str(eg["name"]),
+                "color": str(eg["color"]),
+                "domain": str(eg["domain"]),
+                "paths": list(eg.get("paths") or []),
+            }
+            merged_groups.append(eg_copy)
+            merged_by_id[eg_copy["id"]] = eg_copy
+
+    for ig in incoming_groups["groups"]:
+        gid = str(ig["id"])
+        if gid in merged_by_id:
+            tgt = merged_by_id[gid]
+            tgt["name"] = str(ig["name"])
+            tgt["color"] = str(ig["color"])
+            tgt["domain"] = str(ig["domain"])
+            for gp in ig.get("paths") or []:
+                if gp not in tgt["paths"]:
+                    tgt["paths"].append(gp)
+        else:
+            ig_copy = {
+                "id": gid,
+                "name": str(ig["name"]),
+                "color": str(ig["color"]),
+                "domain": str(ig["domain"]),
+                "paths": list(ig.get("paths") or []),
+            }
+            merged_groups.append(ig_copy)
+            merged_by_id[gid] = ig_copy
+
+    valid_group_ids = {g["id"] for g in merged_groups}
+    req_active_gid = str(payload.get("active_group_id") or "").strip()
+    if mode != "grouped":
+        eff_active_gid = "all"
+    elif req_active_gid and (req_active_gid == "all" or req_active_gid in valid_group_ids):
+        eff_active_gid = req_active_gid
+    elif str(cur_ws_groups.get("active_group_id") or "") in valid_group_ids:
+        eff_active_gid = str(cur_ws_groups["active_group_id"])
+    else:
+        eff_active_gid = "all"
+
+    ws_groups = normalize_workspace_groups(
+        {
+            "mode": mode,
+            "active_group_id": eff_active_gid,
+            "groups": merged_groups if mode == "grouped" else [],
+        }
+    )
+
     group_by_id = {g["id"]: g for g in ws_groups["groups"]}
-    for d in selected_dirs:
+    # Build unified directory list: `selected_dirs` PLUS any path declared in `groups[*].paths`
+    dirs_to_persist: list[dict[str, str]] = list(selected_dirs)
+    seen_dir_keys: set[str] = set()
+    for d in dirs_to_persist:
+        np_d = _normalize_dir_path(d["path"])
+        seen_dir_keys.add(_path_key(np_d) if np_d is not None else d["path"].replace("\\", "/").rstrip("/").lower())
+
+    if mode == "grouped":
+        for g in ws_groups["groups"]:
+            gdom = str(g.get("domain") or "general")
+            if gdom not in ("general", "research", "coursework", "infra"):
+                gdom = "general"
+            for gp in list(g.get("paths") or []):
+                np_g = _normalize_dir_path(gp)
+                gkey = _path_key(np_g) if np_g is not None else gp.replace("\\", "/").rstrip("/").lower()
+                if gkey not in seen_dir_keys:
+                    seen_dir_keys.add(gkey)
+                    dirs_to_persist.append(
+                        {
+                            "path": gp,
+                            "name": (np_g.name if np_g is not None and np_g.name else Path(gp).name or g["name"]),
+                            "source": "custom",
+                            "group_id": g["id"],
+                            "domain": gdom,
+                            "workspace_id": "",
+                        }
+                    )
+
+    for d in dirs_to_persist:
         gid = d["group_id"]
         if mode == "grouped" and gid and gid in group_by_id:
             if d["path"] not in group_by_id[gid]["paths"]:
@@ -1255,23 +1449,29 @@ def configure_onboarding(conn: sqlite3.Connection, payload: dict[str, Any]) -> d
                 if gdom in ("general", "research", "coursework", "infra"):
                     d["domain"] = gdom
 
-    # Map existing workspaces by normalized root_path
-    existing_rows = conn.execute("SELECT id, root_path, kind FROM workspaces;").fetchall()
-    existing_by_path: dict[str, str] = {}
+    # Map existing workspaces by normalized root_path (NEVER delete or disable existing workspaces!)
+    existing_rows = conn.execute(
+        "SELECT id, label, root_path, kind, domain, group_id, enabled FROM workspaces;"
+    ).fetchall()
+    existing_by_path: dict[str, sqlite3.Row] = {}
     has_primary_corpus = False
     for r in existing_rows:
         if str(r["kind"]) == "corpus":
             has_primary_corpus = True
         np = _normalize_dir_path(str(r["root_path"] or ""))
         if np is not None:
-            existing_by_path[_path_key(np)] = str(r["id"])
+            existing_by_path[_path_key(np)] = r
+
+    proj_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(projects);").fetchall()}
+    has_proj_gid = "group_id" in proj_cols
 
     now = utc_now_iso()
     workspaces_added = 0
     workspaces_updated = 0
     persisted_workspaces: list[dict[str, Any]] = []
+    touched_ws_ids: set[str] = set()
 
-    for d in selected_dirs:
+    for d in dirs_to_persist:
         norm_p = _normalize_dir_path(d["path"])
         if norm_p is None:
             continue
@@ -1284,18 +1484,27 @@ def configure_onboarding(conn: sqlite3.Connection, payload: dict[str, Any]) -> d
         syncthing = 1 if (norm_p / ".stfolder").exists() else 0
 
         if pkey in existing_by_path:
-            ws_id = existing_by_path[pkey]
+            ex_row = existing_by_path[pkey]
+            ws_id = str(ex_row["id"])
+            # Preserve existing label if caller only supplied a generic folder name via group path
+            eff_label = label or str(ex_row["label"])
             conn.execute(
                 """
                 UPDATE workspaces
                 SET label = ?, domain = ?, group_id = ?, enabled = 1, syncthing_detected = ?
                 WHERE id = ?;
                 """,
-                (label, dom, gid, syncthing, ws_id),
+                (eff_label, dom, gid, syncthing, ws_id),
             )
+            if has_proj_gid:
+                conn.execute(
+                    "UPDATE projects SET group_id = ? WHERE workspace_id = ?;",
+                    (gid, ws_id),
+                )
             workspaces_updated += 1
         else:
-            slug = re.sub(r"[^a-z0-9\-]+", "-", label.lower()).strip("-")[:32]
+            req_ws_id = re.sub(r"[^a-z0-9\-]+", "-", str(d.get("workspace_id") or "").lower()).strip("-")[:40]
+            slug = req_ws_id or re.sub(r"[^a-z0-9\-]+", "-", label.lower()).strip("-")[:32]
             ws_id = slug or make_stable_id("ws", str(norm_p), length=12)
             # Ensure unique workspace ID
             if conn.execute("SELECT 1 FROM workspaces WHERE id = ?;", (ws_id,)).fetchone() is not None:
@@ -1310,9 +1519,10 @@ def configure_onboarding(conn: sqlite3.Connection, payload: dict[str, Any]) -> d
                 """,
                 (ws_id, label, str(norm_p), ws_kind, dom, gid, syncthing, now),
             )
-            existing_by_path[pkey] = ws_id
+            existing_by_path[pkey] = conn.execute("SELECT id, label, root_path, kind, domain, group_id, enabled FROM workspaces WHERE id = ?;", (ws_id,)).fetchone()
             workspaces_added += 1
 
+        touched_ws_ids.add(ws_id)
         persisted_workspaces.append(
             {
                 "id": ws_id,
@@ -1323,27 +1533,82 @@ def configure_onboarding(conn: sqlite3.Connection, payload: dict[str, Any]) -> d
             }
         )
 
+    # Non-destructive backfill: if in grouped mode and an existing corpus workspace wasn't in payload
+    # (e.g., additive apply adding only the new workspace), attach it to a matching domain group if ungrouped
+    # so existing research projects stay cleanly grouped and isolated!
+    if mode == "grouped" and ws_groups["groups"]:
+        group_by_domain = {}
+        for g in ws_groups["groups"]:
+            group_by_domain.setdefault(str(g.get("domain") or "general"), g)
+        for r in existing_rows:
+            ex_id = str(r["id"])
+            if ex_id in touched_ws_ids or str(r["kind"]) not in ("corpus", "external_corpus") or int(r["enabled"] or 0) != 1:
+                continue
+            ex_gid = str(r["group_id"] or "").strip()
+            ex_root = str(r["root_path"] or "").strip()
+            ex_dom = str(r["domain"] or "general").strip().lower()
+            if not ex_gid and ex_dom in group_by_domain:
+                target_g = group_by_domain[ex_dom]
+                ex_gid = str(target_g["id"])
+                conn.execute("UPDATE workspaces SET group_id = ? WHERE id = ?;", (ex_gid, ex_id))
+                if has_proj_gid:
+                    conn.execute("UPDATE projects SET group_id = ? WHERE workspace_id = ?;", (ex_gid, ex_id))
+                if ex_root and ex_root not in target_g["paths"]:
+                    target_g["paths"].append(ex_root)
+            elif ex_gid and ex_gid in group_by_id:
+                if has_proj_gid:
+                    conn.execute(
+                        "UPDATE projects SET group_id = ? WHERE workspace_id = ? AND COALESCE(group_id, '') = '';",
+                        (ex_gid, ex_id),
+                    )
+                if ex_root and ex_root not in group_by_id[ex_gid]["paths"]:
+                    group_by_id[ex_gid]["paths"].append(ex_root)
+
     conn.commit()
 
-    # Persist settings cleanly
+    # Collect ALL active corpus workspaces from SQLite so settings.json mirrors SQLite 1:1 (non-destructively)
+    all_corpus_rows = conn.execute(
+        """
+        SELECT id, label, root_path, kind, domain, group_id, read_only, enabled
+        FROM workspaces
+        WHERE kind IN ('corpus', 'external_corpus')
+        ORDER BY created_at ASC, id ASC;
+        """
+    ).fetchall()
+    settings_workspaces: list[dict[str, Any]] = [
+        {
+            "id": str(wr["id"]),
+            "label": str(wr["label"]),
+            "root_path": str(wr["root_path"]),
+            "kind": str(wr["kind"]),
+            "domain": str(wr["domain"] or "general"),
+            "group_id": str(wr["group_id"] or ""),
+            "read_only": bool(int(wr["read_only"] or 1)),
+            "enabled": bool(int(wr["enabled"] or 1)),
+        }
+        for wr in all_corpus_rows
+        if str(wr["root_path"] or "").strip()
+    ]
+
+    # Persist settings cleanly (BOTH SQLite `workspaces` AND `settings.json` stay in sync)
     settings_patch: dict[str, Any] = {
         "onboarding_completed": True,
         "optional_modules": optional_modules,
         "optional_skills": optional_skills,
         "workspace_groups": ws_groups,
+        "workspaces": settings_workspaces,
     }
-    if not optional_modules.get("fastembed", False):
+    if fastembed_explicitly_disabled:
         settings_patch["enable_embeddings"] = False
     if persisted_workspaces:
-        cur_s = load_settings()
-        if not str(cur_s.get("default_corpus_root") or "").strip():
+        if not str(cur_settings.get("default_corpus_root") or "").strip():
             settings_patch["default_corpus_root"] = persisted_workspaces[0]["root_path"]
             settings_patch["default_corpus_workspace_id"] = persisted_workspaces[0]["id"]
     save_settings(settings_patch)
 
     init_prompt = generate_agent_init_prompt(
         {
-            "selected_dirs": selected_dirs,
+            "selected_dirs": dirs_to_persist,
             "mode": mode,
             "groups": ws_groups["groups"],
             "optional_modules": optional_modules,

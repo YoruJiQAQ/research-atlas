@@ -294,11 +294,39 @@ SKIP_DIR_NAMES: frozenset[str] = frozenset(
         ".tmp_pdfium",
         ".codex-build",
         ".dsh-vision-router",
+        ".mse-plot-build",
+        ".playwright-mcp",
+        ".gradle",
+        ".pnpm-store",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".parcel-cache",
+        ".cache",
+        ".pio",
         "src_dump",
+        "tmp",
+        "_tmp",
+        "mineru-test-out",
+        "mineru_test_out",
+        "android-sdk",
+        "gradle-home",
+        "ndk-bundle",
+        "smali",
     }
 )
 
-SKIP_DIR_PREFIXES: tuple[str, ...] = (".chart-data-",)
+SKIP_DIR_PREFIXES: tuple[str, ...] = (".chart-data-", "smali_classes", "tm-payload-", "tm-restore-")
+
+_RE_SKIP_DIR_GENERIC = re.compile(
+    r"(?:-(?:cleanup-)?backup(?:$|[-_\d])"
+    r"|_(?:cleanup_)?backup(?:$|[_\-\d])"
+    r"|^_.*(?:_prof|_tmp|_cache|_dump|_bak|_backup)$"
+    r"|(?:^|[_\-])(?:chrome|edge|browser)[_\-]?prof(?:ile)?$"
+    r"|^node\d{2}$"
+    r"|-test-out(?:$|[-_\d]))",
+    re.IGNORECASE,
+)
 
 # Generic vendored / package build subpaths skipped during file crawl
 VENDORED_SKIP_SUBPATHS: tuple[str, ...] = (
@@ -307,6 +335,18 @@ VENDORED_SKIP_SUBPATHS: tuple[str, ...] = (
 )
 
 SKIP_FILENAME_PREFIXES: tuple[str, ...] = ("~$", "~syncthing~", "~wrl")
+SKIP_FILENAME_SUFFIXES: tuple[str, ...] = (
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite-journal",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".smali",
+    ".dex",
+)
 SKIP_FILENAME_EXACT: frozenset[str] = frozenset(
     {"desktop.ini", "thumbs.db", ".ds_store", ".stignore"}
 )
@@ -331,10 +371,44 @@ PRIVACY_FILENAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "secret_exposure",
     ),
-    (re.compile(r"\.(pem|key|p12|pfx)$", re.IGNORECASE), "secret_exposure"),
+    (re.compile(r"\.(pem|key|p12|pfx|keystore|jks)$", re.IGNORECASE), "secret_exposure"),
     (re.compile(r"(^|[\\/])id_(rsa|ed25519|ecdsa|dsa)$", re.IGNORECASE), "secret_exposure"),
     (re.compile(r"(^|[\\/])(secrets|credentials|dsh-ssh)\.json$", re.IGNORECASE), "secret_exposure"),
     (re.compile(r"(^|[\\/])\.?credentials(\.[^\\/]+)?$", re.IGNORECASE), "secret_exposure"),
+    # Generic cookie, credential, secret header/config & numbered account dump files (keeps *.example/*.template/*.sample benign)
+    (re.compile(r"(^|[\\/])[^\\/]*cookies?[^\\/]*\.(?:txt|json|csv|ini|dat)$", re.IGNORECASE), "secret_exposure"),
+    (
+        re.compile(
+            r"(^|[\\/])(?:[^\\/]*[_\-\.])?(?:cred|creds|credential|credentials)(?:[_\-\.][^\\/]*)?\.(?:md|txt|json|yaml|yml|ini|toml|env|cfg|conf)$",
+            re.IGNORECASE,
+        ),
+        "secret_exposure",
+    ),
+    (
+        re.compile(
+            r"(^|[\\/])secrets?\.(?:h|hpp|hh|py|ts|js|mjs|cjs|json|yaml|yml|toml|ini|cfg|conf|txt|md)$",
+            re.IGNORECASE,
+        ),
+        "secret_exposure",
+    ),
+    (re.compile(r"(^|[\\/])acct\d+\.txt$", re.IGNORECASE), "secret_exposure"),
+    # Browser cookies, browsing history, and local credential SQLite dumps
+    (
+        re.compile(
+            r"(^|[\\/])(?:_?app_?cookies|cookies|login[\s_]*data|web[\s_]*data|"
+            r"_?(?:edge|chrome|browser|firefox)[_\-]?h(?:ist(?:ory)?)?|"
+            r"_?h[_\-](?:edge|chrome|browser)|_?tmp[_\-]?hist(?:ory)?)\.db(?:-(?:wal|shm|journal))?$",
+            re.IGNORECASE,
+        ),
+        "secret_exposure",
+    ),
+    (
+        re.compile(
+            r"(?:^|[\\/])(?:default|profile\s*\d+)[\\/](?:history|cookies|login[\s_]*data|web[\s_]*data)(?:-(?:wal|shm|journal))?$",
+            re.IGNORECASE,
+        ),
+        "secret_exposure",
+    ),
 )
 
 _RE_SCIENTIFIC_PASSPORT = re.compile(
@@ -390,6 +464,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "optional_modules": dict(DEFAULT_OPTIONAL_MODULES),
     "optional_skills": dict(DEFAULT_OPTIONAL_SKILLS),
     "workspace_groups": dict(DEFAULT_WORKSPACE_GROUPS),
+    "workspaces": [],
     "privacy_exclude_patterns": [],
     "dsh_rag_store_dir": "",
     "mineru_desktop_exe": "",
@@ -529,6 +604,10 @@ def should_skip_dir(name: str, rel_path: str) -> tuple[bool, str | None]:
     for prefix in SKIP_DIR_PREFIXES:
         if lower_name.startswith(prefix):
             return True, f"skip_prefix:{prefix}"
+    if lower_name.startswith(".") and len(lower_name) > 1:
+        return True, f"hidden_dot_dir:{lower_name}"
+    if _RE_SKIP_DIR_GENERIC.search(lower_name):
+        return True, f"skip_pattern:{lower_name}"
     if is_vendored_skip_dir(rel_path):
         return True, "vendored_dump"
     return False, None
@@ -542,9 +621,50 @@ def should_skip_filename(name: str) -> tuple[bool, str | None]:
     for prefix in SKIP_FILENAME_PREFIXES:
         if lower_name.startswith(prefix):
             return True, "office_lock" if prefix == "~$" else "temp_file"
+    if lower_name.endswith(SKIP_FILENAME_SUFFIXES) or (lower_name.startswith("_") and lower_name.endswith(".tmp")):
+        return True, "temp_file"
     if SYNC_CONFLICT_MARKER in lower_name:
         return True, "sync_conflict"
     return False, None
+
+
+_ROOT_SCRATCH_DUMP_EXTS: frozenset[str] = frozenset(
+    {
+        ".json", ".log", ".tmp", ".png", ".jpg", ".jpeg", ".webp",
+        ".ps1", ".js", ".mjs", ".cjs", ".py", ".txt", ".html", ".htm",
+        ".csv", ".tsv", ".xml", ".sql", ".bak", ".out", ".err",
+    }
+)
+
+
+def is_workspace_scratch_dump(
+    rel_posix: str,
+    name: str,
+    ext: str,
+    ws_domain: str = "general",
+) -> bool:
+    """Return True if a file is a workspace-root scratch dump or general-workspace runtime log.
+
+    Generic, zero-PII rule:
+    - Workspace-root leading-underscore scratch dumps (`_*.json`, `_*.log`, `_*.tmp`, `_pg*.png`, `_bs_*.png`, `_*.ps1`, `_*.js`, etc.).
+    - Workspace-root bare `*.log` / `*.tmp` files.
+    - General-workspace (`ws_domain != 'research'`) `*.log` runtime log files at any depth.
+    """
+    norm_rel = (rel_posix or "").replace("\\", "/").strip("/")
+    low_name = (name or "").strip().lower()
+    low_ext = (ext or "").strip().lower()
+    if low_ext and not low_ext.startswith("."):
+        low_ext = f".{low_ext}"
+    if not low_ext and "." in low_name:
+        low_ext = "." + low_name.rsplit(".", 1)[-1]
+    is_root = "/" not in norm_rel
+    if is_root and low_name.startswith("_") and low_ext in _ROOT_SCRATCH_DUMP_EXTS:
+        return True
+    if is_root and low_ext in (".log", ".tmp"):
+        return True
+    if (ws_domain or "general").strip().lower() != "research" and low_ext == ".log":
+        return True
+    return False
 
 
 def is_path_under_roots(target: str | Path, allowed_roots: Iterable[str | Path]) -> bool:
@@ -585,6 +705,9 @@ def load_settings() -> dict[str, Any]:
                         merged["optional_skills"] = normalize_optional_skills(v)
                     elif k == "workspace_groups":
                         merged["workspace_groups"] = normalize_workspace_groups(v)
+                    elif k == "workspaces":
+                        if isinstance(v, list):
+                            merged["workspaces"] = [dict(item) for item in v if isinstance(item, dict) and str(item.get("root_path") or "").strip()]
                     elif k == "privacy_exclude_patterns":
                         if isinstance(v, list):
                             merged["privacy_exclude_patterns"] = [
@@ -628,6 +751,8 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
             current["optional_skills"] = skills
         elif k == "workspace_groups" and isinstance(v, dict):
             current["workspace_groups"] = normalize_workspace_groups(v)
+        elif k == "workspaces" and isinstance(v, list):
+            current["workspaces"] = [dict(item) for item in v if isinstance(item, dict) and str(item.get("root_path") or "").strip()]
         elif k == "privacy_exclude_patterns" and isinstance(v, list):
             current["privacy_exclude_patterns"] = [str(x).strip() for x in v if str(x or "").strip()]
         elif k in DEFAULT_SETTINGS:

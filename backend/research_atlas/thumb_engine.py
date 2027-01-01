@@ -81,6 +81,7 @@ _ALPHA_BG_TUPLE = (255, 255, 255)
 _INFLIGHT_GUARD = threading.Lock()
 _INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
 _PDF_PAGE_COUNT_CACHE: dict[str, int] = {}
+_PPTX_SLIDE_COUNT_CACHE: dict[tuple[str, int, int], int] = {}
 _PDF_DOC_CACHE_GUARD = threading.Lock()
 _PDF_DOC_CACHE: dict[str, tuple[int, threading.Lock, Any]] = {}
 
@@ -145,6 +146,256 @@ def get_pdf_page_count(abs_path: Path | str) -> int | None:
     except Exception:
         return None
     return None
+
+
+def get_pptx_slide_count(abs_path: Path | str) -> int | None:
+    """Fast (<1 ms, stat-memoized) OOXML ZIP slide counter for `.pptx` (and ZIP-based `.ppt`)."""
+    import zipfile
+
+    key = str(abs_path or "")
+    if not key:
+        return None
+    p = Path(key)
+    try:
+        st = p.stat()
+        if st.st_size <= 0:
+            return None
+        ckey = (str(p).lower(), int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
+
+    cached = _PPTX_SLIDE_COUNT_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+
+    try:
+        with p.open("rb") as fh:
+            if fh.read(4) != b"PK\x03\x04":
+                return None
+        with zipfile.ZipFile(str(p), "r") as zf:
+            cnt = sum(
+                1
+                for n in zf.namelist()
+                if n.startswith("ppt/slides/slide") and n.endswith(".xml")
+            )
+        if cnt > 0:
+            if len(_PPTX_SLIDE_COUNT_CACHE) > 4096:
+                _PPTX_SLIDE_COUNT_CACHE.clear()
+            _PPTX_SLIDE_COUNT_CACHE[ckey] = cnt
+            return cnt
+    except Exception:
+        return None
+    return None
+
+
+def get_document_page_count(
+    conn: sqlite3.Connection | None,
+    file_id: str,
+    abs_path: Path | str,
+    ext_l: str,
+    *,
+    db_page_count: int | None = None,
+) -> int | None:
+    """Resolve accurate unlimited total page/slide/sheet count across PDF, Office docs, PPTX/PPT, TIFF, IPYNB, OPJU."""
+    e = normalize_ext(ext_l, str(abs_path))
+    p = Path(str(abs_path or ""))
+    db_pc = int(db_page_count) if (db_page_count is not None and int(db_page_count) > 0) else None
+
+    if e == ".pdf":
+        live_pc = get_pdf_page_count(p) if p.is_file() else None
+        return live_pc or db_pc
+    if e in OFFICE_PAGED_DOC_EXTS:
+        if p.is_file():
+            live_pc = get_office_doc_page_count(p, file_id=file_id)
+            if live_pc and live_pc > 0:
+                return live_pc
+        return db_pc or 1
+    if e == ".pptx":
+        db_slides = 0
+        if conn is not None and file_id:
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM ppt_slides WHERE file_id = ?;",
+                    (file_id,),
+                ).fetchone()
+                db_slides = int(row[0] or 0) if row else 0
+            except Exception:
+                db_slides = 0
+        zip_slides = get_pptx_slide_count(p) if p.is_file() else None
+        best = max(db_slides, int(zip_slides or 0), int(db_pc or 0))
+        return best if best > 0 else None
+    if e == ".ppt":
+        zip_slides = get_pptx_slide_count(p) if p.is_file() else None
+        if zip_slides and zip_slides > 0:
+            return zip_slides
+        return db_pc or 1
+    if e in (".xlsx", ".xlsm", ".xls", ".ods"):
+        if p.is_file():
+            sheets = extract_spreadsheet_sheets_preview(p, e)
+            if sheets:
+                return len(sheets)
+        return db_pc
+    if e in (".opju", ".oggu", ".opj"):
+        if p.is_file():
+            pngs, _ = extract_origin_previews_and_meta(p)
+            if pngs:
+                return len(pngs)
+        return db_pc
+    if e == ".ipynb":
+        if p.is_file():
+            figs, _ = extract_ipynb_figures_and_outline(p)
+            if figs:
+                return len(figs)
+        return db_pc
+    if e in (".tif", ".tiff"):
+        if db_pc and db_pc > 1:
+            return db_pc
+        if p.is_file():
+            try:
+                with Image.open(str(p)) as pim:
+                    nf = int(getattr(pim, "n_frames", 1) or 1)
+                    if nf > 1:
+                        return nf
+            except Exception:
+                pass
+        return db_pc
+    return db_pc
+
+
+def list_document_preview_pages(
+    conn: sqlite3.Connection | None,
+    file_id: str,
+    *,
+    abs_path: Path | str,
+    ext_l: str,
+    name: str = "",
+    db_page_count: int | None = None,
+    width: int = 420,
+    offset: int = 0,
+    limit: int = 0,
+) -> dict[str, Any]:
+    """Return unlimited `1..N` preview page descriptors for PPTX, PPT, PDF, DOCX/Office, XLSX, OPJU, IPYNB, TIFF.
+
+    When `limit == 0` (default), returns ALL `1..N` pages without any 4/8/60 cap; optional `offset` + `limit`
+    allows windowed pagination for very large documents while preserving exact `total_pages`.
+    """
+    e = normalize_ext(ext_l, name or str(abs_path))
+    p = Path(str(abs_path or ""))
+    w = max(120, min(int(width), 1600))
+    total_pages = get_document_page_count(conn, file_id, p, e, db_page_count=db_page_count) or 0
+    off = max(0, int(offset))
+    lim = max(0, int(limit))
+
+    all_pages: list[dict[str, Any]] = []
+    slide_thumbs: list[dict[str, Any]] = []
+    pdf_pages: list[dict[str, Any]] = []
+
+    if e == ".pptx":
+        titles_by_no: dict[int, str] = {}
+        if conn is not None and file_id:
+            try:
+                srows = conn.execute(
+                    "SELECT slide_no, title FROM ppt_slides WHERE file_id = ? ORDER BY slide_no ASC;",
+                    (file_id,),
+                ).fetchall()
+                for sr in srows:
+                    sno = int(sr["slide_no"])
+                    st = re.sub(r"\s+", " ", str(sr["title"] or "")).strip()[:90]
+                    if st and not re.match(r"^\d{1,3}$", st):
+                        titles_by_no[sno] = st
+                if srows:
+                    total_pages = max(total_pages, int(srows[-1]["slide_no"]), len(srows))
+            except Exception:
+                pass
+        if total_pages <= 0:
+            total_pages = 1
+        for sno in range(1, total_pages + 1):
+            stitle = titles_by_no.get(sno) or (
+                (Path(name).stem[:90] if sno == 1 and name else "") or f"Slide #{sno}"
+            )
+            url = f"/api/slides/{file_id}/{sno}/thumb"
+            slide_thumbs.append(
+                {
+                    "slide_no": sno,
+                    "page_no": sno,
+                    "label": f"P{sno:02d}",
+                    "title": stitle,
+                    "thumb_url": url,
+                }
+            )
+            all_pages.append(
+                {
+                    "page_no": sno,
+                    "slide_no": sno,
+                    "label": f"P{sno:02d}",
+                    "title": stitle,
+                    "thumb_url": url,
+                }
+            )
+    elif e == ".ppt":
+        total_pages = max(1, total_pages)
+        for sno in range(1, total_pages + 1):
+            url = f"/api/files/{file_id}/thumb?w={w}&page={sno}&v={THUMB_CACHE_GEN}"
+            rec = {
+                "slide_no": sno,
+                "page_no": sno,
+                "label": f"P{sno:02d}",
+                "title": f"Slide #{sno}",
+                "thumb_url": url,
+            }
+            slide_thumbs.append(rec)
+            all_pages.append(rec)
+    elif e == ".pdf" or e in OFFICE_PAGED_DOC_EXTS:
+        if total_pages > 0:
+            for p_i in range(1, total_pages + 1):
+                rec = {
+                    "page_no": p_i,
+                    "label": f"P{p_i:02d}",
+                    "thumb_url": f"/api/files/{file_id}/thumb?w={w}&page={p_i}&v={THUMB_CACHE_GEN}",
+                }
+                pdf_pages.append(rec)
+                all_pages.append(rec)
+    elif e in (".xlsx", ".xlsm", ".xls", ".ods"):
+        sheets = extract_spreadsheet_sheets_preview(p, e) if p.is_file() else []
+        total_pages = len(sheets) if sheets else total_pages
+        for s_i, sh in enumerate(sheets, start=1):
+            all_pages.append(
+                {
+                    "page_no": s_i,
+                    "label": str(sh.get("name") or f"Sheet{s_i}")[:24],
+                    "thumb_url": f"/api/files/{file_id}/thumb?w={w}&page={s_i}&v={THUMB_CACHE_GEN}",
+                }
+            )
+    elif e in (".opju", ".oggu", ".opj", ".ipynb", ".tif", ".tiff") and total_pages > 1:
+        for p_i in range(1, total_pages + 1):
+            all_pages.append(
+                {
+                    "page_no": p_i,
+                    "label": f"#{p_i}",
+                    "thumb_url": f"/api/files/{file_id}/thumb?w={w}&page={p_i}&v={THUMB_CACHE_GEN}",
+                }
+            )
+
+    if lim > 0:
+        sliced_pages = all_pages[off : off + lim]
+        sliced_pdf = pdf_pages[off : off + lim]
+        sliced_slides = slide_thumbs[off : off + lim]
+        has_more = (off + lim) < len(all_pages)
+    else:
+        sliced_pages = all_pages[off:] if off > 0 else all_pages
+        sliced_pdf = pdf_pages[off:] if off > 0 else pdf_pages
+        sliced_slides = slide_thumbs[off:] if off > 0 else slide_thumbs
+        has_more = False
+
+    return {
+        "total_pages": total_pages,
+        "offset": off,
+        "limit": lim,
+        "has_more": has_more,
+        "pages": sliced_pages,
+        "pdf_pages": sliced_pdf,
+        "slide_thumbs": sliced_slides,
+    }
 
 
 def _has_pyvips() -> bool:
@@ -224,7 +475,7 @@ def infer_preview_kind(ext: str | None, fallback_name: str = "") -> str:
 # Disk cache generation + browser cache-bust tag for every `/api/files/{id}/thumb` image.
 # Bump this whenever the rendering of an existing file changes, so stale `.webp` files on disk
 # and in the browser are never served again.
-THUMB_CACHE_GEN = "6"
+THUMB_CACHE_GEN = "7"
 
 
 def make_file_thumb_url(
@@ -768,7 +1019,7 @@ def _build_office_doc_story_fallback_pdf(abs_path: Path, ext_l: str, dest_pdf: P
                                     html_parts.append(f"<p>{esc}</p>")
                                 added_blocks += 1
                             for mp in p_imgs[:3]:
-                                if len(loaded_imgs) < 24 and mp not in loaded_imgs:
+                                if len(loaded_imgs) < 48 and mp not in loaded_imgs:
                                     try:
                                         raw_im = zf.read(mp)
                                         with Image.open(io.BytesIO(raw_im)) as pim:
@@ -806,7 +1057,7 @@ def _build_office_doc_story_fallback_pdf(abs_path: Path, ext_l: str, dest_pdf: P
                             if t_rows:
                                 html_parts.append("<table>" + "".join(t_rows) + "</table>")
                                 added_blocks += 1
-                        if added_blocks >= 450:
+                        if added_blocks >= 2000:
                             break
         elif ext_l == ".odt" and abs_path.is_file():
             with zipfile.ZipFile(str(abs_path), "r") as zf:
@@ -860,7 +1111,7 @@ def _build_office_doc_story_fallback_pdf(abs_path: Path, ext_l: str, dest_pdf: P
         writer = pymupdf.DocumentWriter(bio_pdf)
         more = 1
         page_guard = 0
-        while more and page_guard < 80:
+        while more and page_guard < 300:
             page_guard += 1
             dev = writer.begin_page(mediabox)
             more, _ = story.place(where)
@@ -2014,7 +2265,7 @@ def extract_origin_previews_and_meta(abs_path: Path) -> tuple[list[bytes], list[
         pos = 0
         sig_png = b"\x89PNG\r\n\x1a\n"
         sig_end = b"IEND\xaeB`\x82"
-        while len(pngs) < 8:
+        while len(pngs) < 64:
             p0 = buf.find(sig_png, pos)
             if p0 == -1:
                 break
@@ -2139,7 +2390,7 @@ def extract_ipynb_figures_and_outline(abs_path: Path) -> tuple[list[bytes], dict
                     if isinstance(data_d, dict):
                         for mime in ("image/png", "image/jpeg"):
                             b64_v = data_d.get(mime)
-                            if b64_v and len(figs) < 8:
+                            if b64_v and len(figs) < 64:
                                 b64_s = "".join(b64_v) if isinstance(b64_v, list) else str(b64_v)
                                 try:
                                     figs.append(base64.b64decode(b64_s))
@@ -2875,10 +3126,10 @@ def _render_legacy_ppt_to_webp(
                     )
 
         # OLE2 binary `.ppt`: scan embedded PNG / JPEG streams inside `Pictures`!
-        buf = abs_path.read_bytes()[:8 * 1024 * 1024]
+        buf = abs_path.read_bytes()[:16 * 1024 * 1024]
         imgs_found: list[bytes] = []
         p0 = 0
-        while len(imgs_found) < 12:
+        while len(imgs_found) < 120:
             i_png = buf.find(b"\x89PNG\r\n\x1a\n", p0)
             if i_png == -1:
                 break
@@ -2889,7 +3140,7 @@ def _render_legacy_ppt_to_webp(
                 imgs_found.append(buf[i_png : i_end + 8])
             p0 = i_end + 8
         j0 = 0
-        while len(imgs_found) < 12:
+        while len(imgs_found) < 120:
             i_jpg = buf.find(b"\xff\xd8\xff", j0)
             if i_jpg == -1:
                 break
@@ -2901,7 +3152,9 @@ def _render_legacy_ppt_to_webp(
             j0 = i_jend + 2
 
         if imgs_found:
-            chosen_b = imgs_found[min(max(1, page_no), len(imgs_found)) - 1]
+            if page_no > len(imgs_found):
+                return False
+            chosen_b = imgs_found[max(1, page_no) - 1]
             with Image.open(io.BytesIO(chosen_b)) as im_o:
                 rgb = _to_white_rgb(im_o)
                 if rgb.width > target_w:
@@ -2991,68 +3244,135 @@ def render_image_preview_pil(
     )
 
 
-def _render_html_showcase_card_to_webp(
+def _render_honest_html_doc_card_to_webp(
     abs_path: Path,
     fname_s: str,
     rel_path: str,
     target_w: int,
     dest_path: Path,
 ) -> bool:
-    """Render a crisp 2x-supersampled publication-white preview card for standalone scientific HTML showcases/viewers."""
-    import html as html_lib
+    """Honest fallback preview card for `.html` files when headless Chromium capture is unavailable.
 
-    title_txt = ""
-    headings: list[str] = []
-    tech_tags: list[str] = []
-    size_mb = 0.0
-    try:
-        size_mb = abs_path.stat().st_size / (1024.0 * 1024.0)
-        raw_head = abs_path.read_bytes()[:49152].decode("utf-8", errors="replace")
-        m_title = re.search(r"<title[^>]*>(.*?)</title>", raw_head, re.IGNORECASE | re.DOTALL)
-        if m_title:
-            title_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", m_title.group(1)))
-            title_txt = re.sub(r"\s+", " ", title_txt).strip()
-        stripped = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_head, flags=re.IGNORECASE | re.DOTALL)
-        for hm in re.finditer(r"<h[123][^>]*>(.*?)</h[123]>", stripped, re.IGNORECASE | re.DOTALL):
-            h_clean = html_lib.unescape(re.sub(r"<[^>]+>", " ", hm.group(1)))
-            h_clean = re.sub(r"\s+", " ", h_clean).strip()
-            if h_clean and len(h_clean) >= 3 and h_clean != title_txt and h_clean not in headings:
-                headings.append(h_clean[:44])
-            if len(headings) >= 3:
-                break
-        head_low = raw_head.lower()
-        if any(k in head_low for k in ("three.min.js", "three.js", "webgl", "three.", "orbitcontrols")):
-            tech_tags.append("WebGL / Three.js 3D")
-        if any(k in head_low for k in ("haadf", "hrtem", "stem", "tem", "电镜")):
-            tech_tags.append("模拟电镜 / 晶带轴对照")
-        if any(k in head_low for k in ("plotly", "chart.js", "echarts", "d3.")):
-            tech_tags.append("交互式科学曲线")
-        if not tech_tags:
-            tech_tags.append("交互式科研展示网页")
-    except Exception:
-        pass
+    Displays ONLY genuine `<title>`, headings (`<h1>..<h3>`), and visible body excerpt from the file.
+    NEVER fabricates `3D WEB`, `模拟电镜`, `晶带轴对照`, or `模块 1/2/3` placeholders!
+    """
+    from .webapp_previews import extract_html_document_outline
 
-    is_3d = any(k in (fname_s + " " + title_txt).lower() for k in ("3d", "webgl", "tem", "showcase", "viewer", "daylight"))
-    badge_txt = "3D WEB" if is_3d else "HTML"
-    badge_rgb = (13, 148, 136) if is_3d else (79, 70, 229)
+    outline = extract_html_document_outline(abs_path)
+    title_txt = str(outline.get("title") or "").strip()
+    headings = [str(h).strip() for h in (outline.get("headings") or []) if str(h).strip()]
+    excerpts = [str(x).strip() for x in (outline.get("excerpt_lines") or []) if str(x).strip()]
+    size_bytes = int(outline.get("size_bytes") or 0)
+    size_lbl = (
+        f"{size_bytes / (1024.0 * 1024.0):.1f} MiB"
+        if size_bytes >= 1024 * 1024
+        else f"{max(1, size_bytes // 1024)} KiB"
+    )
+
     display_title = title_txt or Path(fname_s).stem
-    subtitle_txt = " · ".join(tech_tags[:2]) + (f" · {size_mb:.1f} MiB" if size_mb >= 0.1 else "")
-    rows: list[list[str]] = [["文件名", fname_s[:38]]]
-    for hi, h_s in enumerate(headings[:3], 1):
-        rows.append([f"模块 {hi}", h_s[:38]])
-    if len(rows) < 3:
-        rows.append(["交互方式", "点击直接调用本地浏览器打开"])
-    if rel_path:
-        rows.append(["位置", rel_path.replace("\\", "/")[-38:]])
+    subtitle_txt = f"HTML 文档 · {size_lbl}"
+    rows: list[list[str]] = [["文件名", fname_s[:40]]]
+    for h_s in headings[:3]:
+        rows.append(["标题", h_s[:40]])
+    for ex_s in excerpts[:2]:
+        if len(rows) >= 5:
+            break
+        rows.append(["摘要", ex_s[:42]])
+    if len(rows) < 3 and rel_path:
+        rows.append(["路径", rel_path.replace("\\", "/")[-40:]])
+
     return _render_custom_spec_card_to_webp(
-        badge_text=badge_txt,
-        badge_rgb=badge_rgb,
+        badge_text="HTML",
+        badge_rgb=(51, 65, 85),
         title_text=display_title[:34],
         subtitle_text=subtitle_txt[:56],
         rows=rows[:5],
         target_w=target_w,
         dest_path=dest_path,
     )
+
+
+# Backward-compatible alias (never fabricates `3D WEB / 模拟电镜`)
+_render_html_showcase_card_to_webp = _render_honest_html_doc_card_to_webp
+
+
+def _find_cached_webapp_screenshot(
+    conn: sqlite3.Connection,
+    file_id: str,
+    abs_path: Path,
+    file_size: int | None = None,
+) -> Path | None:
+    """Look up an existing verified non-blank headless browser screenshot for this `.html` file (<1 ms)."""
+    from .webapp_previews import is_cached_preview_blank, preview_cache_path
+
+    abs_norm = str(abs_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, sha256, size_bytes, preview_path, preview_status
+            FROM web_apps
+            WHERE file_id = ? OR LOWER(abs_path) = LOWER(?)
+            ORDER BY CASE WHEN preview_status = 'ready' THEN 0 ELSE 1 END, preview_updated_at DESC
+            LIMIT 4;
+            """,
+            (file_id, abs_norm),
+        ).fetchall()
+    except Exception:
+        rows = []
+
+    for r in rows:
+        if file_size is not None and int(r["size_bytes"] or 0) > 0 and int(r["size_bytes"]) != int(file_size):
+            continue
+        p_str = str(r["preview_path"] or "")
+        if p_str:
+            pp = Path(p_str)
+            if pp.exists() and pp.stat().st_size > 1024 and not is_cached_preview_blank(pp):
+                return pp
+        sha = str(r["sha256"] or "")
+        if sha:
+            cp = preview_cache_path(sha, app_id=str(r["id"] or ""))
+            if cp.exists() and cp.stat().st_size > 1024 and not is_cached_preview_blank(cp):
+                return cp
+    return None
+
+
+def _render_real_html_thumb_to_webp(
+    conn: sqlite3.Connection,
+    file_id: str,
+    abs_path: Path,
+    fname_s: str,
+    rel_path: str,
+    rtag: str,
+    file_size: int | None,
+    target_w: int,
+    dest_path: Path,
+) -> bool:
+    """Render a genuine webpage screenshot WebP for any `.html` file (cached screenshot -> bounded Chromium -> honest fallback)."""
+    from .webapp_previews import render_html_file_thumbnail_png
+
+    png_src = _find_cached_webapp_screenshot(conn, file_id, abs_path, file_size=file_size)
+    if png_src is None:
+        png_src = render_html_file_thumbnail_png(
+            abs_path,
+            cache_key=f"{file_id}:{rtag}",
+            title_hint=Path(fname_s).stem,
+            timeout_s=10.0,
+        )
+
+    if png_src is not None and png_src.exists():
+        try:
+            with Image.open(str(png_src)) as pim:
+                rgb = _to_white_rgb(pim)
+                if rgb.width > target_w:
+                    nh = max(1, round(rgb.height * target_w / float(max(1, rgb.width))))
+                    resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+                    rgb = rgb.resize((target_w, nh), resample)
+                if _save_pil_to_webp(rgb, dest_path, quality=85):
+                    return True
+        except Exception:
+            pass
+
+    return _render_honest_html_doc_card_to_webp(abs_path, fname_s, rel_path, target_w, dest_path)
 
 
 def ensure_universal_file_thumb(
@@ -3134,7 +3454,7 @@ def ensure_universal_file_thumb(
                 return doc_cache
         return None
 
-    # Standalone Interactive HTML Showcases / Scientific Web Reports (.html, .htm)
+    # HTML Files (.html, .htm): prefer real cached/headless browser screenshot, NEVER fake `3D WEB / 模拟电镜`!
     if ext_l in (".html", ".htm"):
         if not abs_path.exists() or not abs_path.is_file():
             return None
@@ -3146,7 +3466,18 @@ def ensure_universal_file_thumb(
         with lock_h:
             if html_cache.exists() and html_cache.stat().st_size > 0:
                 return html_cache
-            if _render_html_showcase_card_to_webp(abs_path, fname_s, rel_path, clamped_w, html_cache):
+            fsize_i = int(frow["size_bytes"]) if frow["size_bytes"] is not None else None
+            if _render_real_html_thumb_to_webp(
+                conn,
+                str(frow["id"]),
+                abs_path,
+                fname_s,
+                rel_path,
+                rtag_h,
+                fsize_i,
+                clamped_w,
+                html_cache,
+            ):
                 return html_cache
         return None
 
@@ -3226,6 +3557,11 @@ def ensure_universal_file_thumb(
 
     if ext_l == ".pptx":
         from .media_indexer import ensure_slide_page_thumb
+
+        # Strict bounds guard: return None (404) when page_no exceeds real slide count so 1..N rails never show ghost slides
+        known_slides = get_document_page_count(conn, file_id, abs_path, ext_l)
+        if known_slides is not None and known_slides > 0 and page_no > known_slides:
+            return None
 
         target_h = max(90, round(clamped_w * 202.0 / 360.0))
         if clamped_w == 360:

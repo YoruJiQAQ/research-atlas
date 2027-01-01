@@ -182,6 +182,9 @@ export default function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
   const autoPromptedOnboardingRef = useRef(false);
   const autoDomainInitRef = useRef(false);
+  const autoGroupInitRef = useRef(false);
+  const coreReqSeqRef = useRef(0);
+  const graphReqSeqRef = useRef(0);
 
   const [loadingCore, setLoadingCore] = useState(true);
   const [loadingGraph, setLoadingGraph] = useState(true);
@@ -545,101 +548,6 @@ export default function App() {
     return () => window.removeEventListener("atlas:jump-to-folder", onFolderJump);
   }, [workspaces, handleJumpToFolder, notify]);
 
-  const loadCoreData = useCallback(async () => {
-    setLoadingCore(true);
-    setBackendError(null);
-    const effectiveDomain = activeGroupId !== "all" ? "all" : domain;
-    const effectiveGroupId = activeGroupId !== "all" ? activeGroupId : undefined;
-    try {
-      const [h, obStatus, ov, projRes, wsRes] = await Promise.all([
-        atlasApi.getHealth(),
-        atlasApi.getOnboardingStatus().catch(() => null),
-        atlasApi.getOverview({
-          domain: effectiveDomain,
-          group_id: effectiveGroupId,
-          limit_active: 12,
-          limit_resurf: 4,
-        }),
-        atlasApi.getProjects({
-          domain: effectiveDomain,
-          group_id: effectiveGroupId,
-          sort: "s_main",
-        }),
-        atlasApi.getWorkspaces(),
-      ]);
-      setHealth(h);
-      if (obStatus) {
-        setOnboardingStatus(obStatus);
-        if (
-          !obStatus.onboarding_completed &&
-          obStatus.workspace_count === 0 &&
-          !autoPromptedOnboardingRef.current
-        ) {
-          autoPromptedOnboardingRef.current = true;
-          setOnboardingOpen(true);
-        }
-      }
-      setOverview(ov);
-      setAllProjects(projRes.items);
-      setWorkspaces(wsRes.items);
-
-      if (!autoDomainInitRef.current) {
-        autoDomainInitRef.current = true;
-        const corpusWs = wsRes.items.filter(
-          (w) => w.kind === "corpus" || w.kind === "external_corpus"
-        );
-        if (
-          domain === "research" &&
-          corpusWs.length > 0 &&
-          !corpusWs.some((w) => w.domain === "research")
-        ) {
-          setDomain("all");
-        }
-      }
-    } catch (err) {
-      setBackendError(
-        err instanceof Error
-          ? err.message
-          : "无法连接到 Research Atlas 本地 API (http://127.0.0.1:8765)"
-      );
-    } finally {
-      setLoadingCore(false);
-    }
-  }, [domain, activeGroupId]);
-
-  const loadGraphData = useCallback(async () => {
-    setLoadingGraph(true);
-    const effectiveDomain = activeGroupId !== "all" ? "all" : domain;
-    const effectiveGroupId = activeGroupId !== "all" ? activeGroupId : undefined;
-    try {
-      const g = await atlasApi.getGraph({
-        domain: effectiveDomain,
-        group_id: effectiveGroupId,
-        include_sessions: graphFilterMode === "sessions",
-        include_files: false,
-        limit_nodes: 120,
-      });
-      setGraph(g);
-    } catch {
-      // Handled by core banner if API offline
-    } finally {
-      setLoadingGraph(false);
-    }
-  }, [domain, activeGroupId, graphFilterMode]);
-
-  useEffect(() => {
-    void loadCoreData();
-  }, [loadCoreData]);
-
-  useEffect(() => {
-    void loadGraphData();
-  }, [loadGraphData]);
-
-  const projectMap = useMemo(
-    () => new Map(allProjects.map((p) => [p.id, p])),
-    [allProjects]
-  );
-
   const optionalModules = useMemo<OptionalModulesConfig>(
     () => ({
       ...DEFAULT_OPTIONAL_MODULES,
@@ -660,6 +568,181 @@ export default function App() {
     [onboardingStatus?.workspace_groups, health?.workspace_groups]
   );
 
+  const resolveDefaultGroupId = useCallback((wg: WorkspaceGroupsConfig | undefined): string => {
+    if (!wg || wg.mode !== "grouped" || wg.groups.length === 0) return "all";
+    if (
+      wg.active_group_id &&
+      wg.active_group_id !== "all" &&
+      wg.groups.some((g) => g.id === wg.active_group_id)
+    ) {
+      return wg.active_group_id;
+    }
+    const researchGrp = wg.groups.find(
+      (g) => g.domain === "research" || g.id === "research"
+    );
+    if (researchGrp) return researchGrp.id;
+    return wg.groups[0].id;
+  }, []);
+
+  const activeGroup = useMemo(
+    () =>
+      workspaceGroups.mode === "grouped" && activeGroupId !== "all"
+        ? workspaceGroups.groups.find((g) => g.id === activeGroupId) ?? null
+        : null,
+    [workspaceGroups, activeGroupId]
+  );
+
+  const effectiveQueryScope = useMemo(() => {
+    if (activeGroupId !== "all") {
+      const effDomain: "research" | "general" | "all" =
+        activeGroup?.domain === "research" ? "research" : "all";
+      return { domain: effDomain, groupId: activeGroupId };
+    }
+    return { domain, groupId: undefined as string | undefined };
+  }, [activeGroupId, activeGroup?.domain, domain]);
+
+  const handleGroupChange = useCallback(
+    (nextGroupId: string) => {
+      if (!nextGroupId || nextGroupId === "all") {
+        setActiveGroupId("all");
+        setDomain("all");
+        return;
+      }
+      const grp = workspaceGroups.groups.find((g) => g.id === nextGroupId);
+      setActiveGroupId(nextGroupId);
+      if (grp?.domain === "research") {
+        setDomain("research");
+      } else if (grp?.domain === "general") {
+        setDomain("general");
+      } else {
+        setDomain("all");
+      }
+    },
+    [workspaceGroups.groups]
+  );
+
+  const loadCoreData = useCallback(async () => {
+    const reqSeq = ++coreReqSeqRef.current;
+    setLoadingCore(true);
+    setBackendError(null);
+    const effectiveDomain = effectiveQueryScope.domain;
+    const effectiveGroupId = effectiveQueryScope.groupId;
+    try {
+      const [h, obStatus, ov, projRes, wsRes] = await Promise.all([
+        atlasApi.getHealth(),
+        atlasApi.getOnboardingStatus().catch(() => null),
+        atlasApi.getOverview({
+          domain: effectiveDomain,
+          group_id: effectiveGroupId,
+          limit_active: 12,
+          limit_resurf: 4,
+        }),
+        atlasApi.getProjects({
+          domain: effectiveDomain,
+          group_id: effectiveGroupId,
+          sort: "s_main",
+        }),
+        atlasApi.getWorkspaces(),
+      ]);
+      if (coreReqSeqRef.current !== reqSeq) return;
+      setHealth(h);
+      if (obStatus) {
+        setOnboardingStatus(obStatus);
+        if (
+          !obStatus.onboarding_completed &&
+          obStatus.workspace_count === 0 &&
+          !autoPromptedOnboardingRef.current
+        ) {
+          autoPromptedOnboardingRef.current = true;
+          setOnboardingOpen(true);
+        }
+      }
+      setOverview(ov);
+      setAllProjects(projRes.items);
+      setWorkspaces(wsRes.items);
+
+      const resolvedGroups = obStatus?.workspace_groups ?? h?.workspace_groups;
+      if (
+        !autoGroupInitRef.current &&
+        resolvedGroups?.mode === "grouped" &&
+        resolvedGroups.groups.length > 0
+      ) {
+        autoGroupInitRef.current = true;
+        autoDomainInitRef.current = true;
+        const defaultGid = resolveDefaultGroupId(resolvedGroups);
+        const defaultGrp = resolvedGroups.groups.find((g) => g.id === defaultGid);
+        setActiveGroupId(defaultGid);
+        setDomain(
+          defaultGrp?.domain === "research"
+            ? "research"
+            : defaultGrp?.domain === "general"
+              ? "general"
+              : "all"
+        );
+      } else if (!autoDomainInitRef.current) {
+        autoDomainInitRef.current = true;
+        const corpusWs = wsRes.items.filter(
+          (w) => w.kind === "corpus" || w.kind === "external_corpus"
+        );
+        if (
+          domain === "research" &&
+          corpusWs.length > 0 &&
+          !corpusWs.some((w) => w.domain === "research")
+        ) {
+          setDomain("all");
+        }
+      }
+    } catch (err) {
+      if (coreReqSeqRef.current !== reqSeq) return;
+      setBackendError(
+        err instanceof Error
+          ? err.message
+          : "无法连接到 Research Atlas 本地 API (http://127.0.0.1:8765)"
+      );
+    } finally {
+      if (coreReqSeqRef.current === reqSeq) {
+        setLoadingCore(false);
+      }
+    }
+  }, [domain, effectiveQueryScope.domain, effectiveQueryScope.groupId, resolveDefaultGroupId]);
+
+  const loadGraphData = useCallback(async () => {
+    const reqSeq = ++graphReqSeqRef.current;
+    setLoadingGraph(true);
+    const effectiveDomain = effectiveQueryScope.domain;
+    const effectiveGroupId = effectiveQueryScope.groupId;
+    try {
+      const g = await atlasApi.getGraph({
+        domain: effectiveDomain,
+        group_id: effectiveGroupId,
+        include_sessions: graphFilterMode === "sessions",
+        include_files: false,
+        limit_nodes: 120,
+      });
+      if (graphReqSeqRef.current !== reqSeq) return;
+      setGraph(g);
+    } catch {
+      // Handled by core banner if API offline
+    } finally {
+      if (graphReqSeqRef.current === reqSeq) {
+        setLoadingGraph(false);
+      }
+    }
+  }, [effectiveQueryScope.domain, effectiveQueryScope.groupId, graphFilterMode]);
+
+  useEffect(() => {
+    void loadCoreData();
+  }, [loadCoreData]);
+
+  useEffect(() => {
+    void loadGraphData();
+  }, [loadGraphData]);
+
+  const projectMap = useMemo(
+    () => new Map(allProjects.map((p) => [p.id, p])),
+    [allProjects]
+  );
+
   const hasGeneralProjects = useMemo(
     () =>
       workspaces.some((w) => w.domain === "general") ||
@@ -675,9 +758,13 @@ export default function App() {
       (workspaceGroups.mode !== "grouped" ||
         !workspaceGroups.groups.some((g) => g.id === activeGroupId))
     ) {
-      setActiveGroupId("all");
+      setActiveGroupId(
+        workspaceGroups.mode === "grouped" && workspaceGroups.groups.length > 0
+          ? resolveDefaultGroupId(workspaceGroups)
+          : "all"
+      );
     }
-  }, [activeGroupId, workspaceGroups]);
+  }, [activeGroupId, workspaceGroups, resolveDefaultGroupId]);
 
   const handleEnableComputeOps = useCallback(async () => {
     try {
@@ -705,6 +792,7 @@ export default function App() {
   const appStateRef = useRef({
     activeView,
     domain,
+    activeGroupId,
     graphFilterMode,
     drawerTarget,
     slideTarget,
@@ -714,6 +802,7 @@ export default function App() {
   appStateRef.current = {
     activeView,
     domain,
+    activeGroupId,
     graphFilterMode,
     drawerTarget,
     slideTarget,
@@ -736,6 +825,9 @@ export default function App() {
         if (!saved) return;
         setActiveView(saved.activeView);
         setDomain(saved.domain);
+        if (typeof saved.activeGroupId === "string") {
+          setActiveGroupId(saved.activeGroupId);
+        }
         setGraphFilterMode(saved.graphFilterMode);
         setDrawerTarget(saved.drawerTarget ?? null);
         setSlideTarget(saved.slideTarget ?? null);
@@ -887,7 +979,7 @@ export default function App() {
       } catch (err) {
         notify(
           "error",
-          "更新课题状态失败",
+          "更新项目状态失败",
           err instanceof Error ? err.message : undefined
         );
       }
@@ -1544,7 +1636,7 @@ export default function App() {
                   }}
                   workspaceGroups={workspaceGroups}
                   activeGroupId={activeGroupId}
-                  onGroupChange={setActiveGroupId}
+                  onGroupChange={handleGroupChange}
                   hasGeneralProjects={hasGeneralProjects}
                   onOpenOnboarding={() => setOnboardingOpen(true)}
                   graphFilterMode={graphFilterMode}
@@ -1590,6 +1682,8 @@ export default function App() {
               <MediaGallery
                 allProjects={allProjects}
                 initialProjectId={mediaProjectFilter}
+                activeGroupId={activeGroupId}
+                domain={effectiveQueryScope.domain}
                 theme={theme}
                 onOpenProject={(pid) => openProjectDrawer({ projectId: pid })}
                 onOpenAction={(kind, payload) => void handleOpenAction(kind, payload)}
@@ -1608,6 +1702,8 @@ export default function App() {
             >
               <SessionLocator
                 allProjects={allProjects}
+                activeGroupId={activeGroupId}
+                domain={effectiveQueryScope.domain}
                 jumpTarget={sessionJumpTarget}
                 onOpenProject={(pid) => openProjectDrawer({ projectId: pid })}
                 onOpenAction={(kind, payload) => void handleOpenAction(kind, payload)}
@@ -1626,6 +1722,7 @@ export default function App() {
                   isActive={activeView === "apps"}
                   theme={theme}
                   allProjects={allProjects}
+                  activeGroupId={activeGroupId}
                   optionalModules={optionalModules}
                   onEnableComputeOps={handleEnableComputeOps}
                   onOpenSettings={(t) => {
@@ -1648,6 +1745,7 @@ export default function App() {
             >
               <HygienePanel
                 allProjects={allProjects}
+                activeGroupId={activeGroupId}
                 onOpenProject={(pid) => openProjectDrawer({ projectId: pid })}
                 onOpenAction={(kind, payload) => void handleOpenAction(kind, payload)}
               />
@@ -1765,7 +1863,39 @@ export default function App() {
           theme={theme}
           initialStatus={onboardingStatus}
           onClose={() => setOnboardingOpen(false)}
-          onConfigured={async () => {
+          onConfigured={async (res) => {
+            setOnboardingStatus((prev) => ({
+              initialized: true,
+              onboarding_completed: true,
+              workspace_count: Math.max(
+                prev?.workspace_count ?? 0,
+                res.workspaces?.length ?? 0
+              ),
+              project_count: prev?.project_count ?? 0,
+              optional_modules: res.optional_modules,
+              optional_skills: res.optional_skills ?? prev?.optional_skills,
+              workspace_groups: res.workspace_groups,
+            }));
+            if (
+              res.workspace_groups?.mode === "grouped" &&
+              res.workspace_groups.groups.length > 0
+            ) {
+              autoGroupInitRef.current = true;
+              const nextGid =
+                activeGroupId !== "all" &&
+                res.workspace_groups.groups.some((g) => g.id === activeGroupId)
+                  ? activeGroupId
+                  : resolveDefaultGroupId(res.workspace_groups);
+              const nextGrp = res.workspace_groups.groups.find((g) => g.id === nextGid);
+              setActiveGroupId(nextGid);
+              setDomain(
+                nextGrp?.domain === "research"
+                  ? "research"
+                  : nextGrp?.domain === "general"
+                    ? "general"
+                    : "all"
+              );
+            }
             await Promise.all([loadCoreData(), loadGraphData()]);
           }}
           onNotify={notify}

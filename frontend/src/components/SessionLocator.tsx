@@ -115,6 +115,8 @@ function getCoordinateStatusMeta(status?: string | null): {
 
 interface SessionLocatorProps {
   allProjects: ProjectSummary[];
+  activeGroupId?: string;
+  domain?: "research" | "general" | "all";
   jumpTarget: SessionJumpTarget | null;
   onOpenProject: (projectId: string) => void;
   onOpenAction: (
@@ -126,6 +128,8 @@ interface SessionLocatorProps {
 
 export function SessionLocator({
   allProjects,
+  activeGroupId = "all",
+  domain = "research",
   jumpTarget,
   onOpenProject,
   onOpenAction,
@@ -235,6 +239,16 @@ export function SessionLocator({
     });
   }, []);
 
+  useEffect(() => {
+    if (projectFilter && !allProjects.some((p) => p.id === projectFilter)) {
+      setProjectFilter("");
+    }
+  }, [activeGroupId, allProjects, projectFilter]);
+
+  const effectiveGroupId = activeGroupId && activeGroupId !== "all" ? activeGroupId : undefined;
+  const effectiveSessionDomain: "research" | "general" | "all" =
+    effectiveGroupId && domain !== "research" ? "all" : domainFilter;
+
   // Run natural-language anchor locator
   const runLocate = useCallback(
     async (qText: string) => {
@@ -255,7 +269,8 @@ export function SessionLocator({
             q: trimmed,
             agent: agentFilter,
             project_id: projectFilter || undefined,
-            domain: domainFilter,
+            domain: effectiveSessionDomain,
+            group_id: effectiveGroupId,
             limit: 15,
           },
           ctrl.signal
@@ -267,7 +282,7 @@ export function SessionLocator({
         if (!ctrl.signal.aborted) setLocateLoading(false);
       }
     },
-    [agentFilter, projectFilter, domainFilter]
+    [agentFilter, projectFilter, effectiveSessionDomain, effectiveGroupId]
   );
 
   useEffect(() => {
@@ -286,18 +301,21 @@ export function SessionLocator({
       const res = await atlasApi.getSessions({
         agent: agentFilter,
         project_id: projectFilter || undefined,
-        domain: domainFilter,
+        domain: effectiveSessionDomain,
+        group_id: effectiveGroupId,
         q: listQuery.trim() || undefined,
         limit: 60,
         offset: 0,
       });
       setSessions(res.items);
       setTotalSessions(res.total);
-      setSelectedSessionId((prev) => prev ?? res.items[0]?.id ?? null);
+      setSelectedSessionId((prev) =>
+        prev && res.items.some((s) => s.id === prev) ? prev : res.items[0]?.id ?? null
+      );
     } finally {
       setLoadingList(false);
     }
-  }, [agentFilter, projectFilter, domainFilter, listQuery]);
+  }, [agentFilter, projectFilter, effectiveSessionDomain, effectiveGroupId, listQuery]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void fetchSessions(), 140);
